@@ -1,2 +1,6 @@
 /.iroh-blobs/
+/.iroh-doc-index
+/.iroh-doc-index-provider.json
+/.iroh-docs/
+/.iroh-endpoint.key
 /target/
