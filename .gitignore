@@ -3,4 +3,6 @@
 /.iroh-doc-index-provider.json
 /.iroh-docs/
 /.iroh-endpoint.key
+/.iroh-receiver/
+/.iroh-receiver.backup.*/
 /target/

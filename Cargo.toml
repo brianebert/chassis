@@ -6,6 +6,8 @@ edition = "2021"
 [dependencies]
 anyhow = "1"
 bytes = "1"
+futures-util = "0.3"
+hex = "0.4"
 iroh = "1"
 iroh-blobs = { version = "0.103", features = ["fs-store"] }
 iroh-docs = { version = "0.101", features = ["fs-store"] }

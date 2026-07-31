@@ -5,33 +5,42 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     str::FromStr,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use iroh::{endpoint::presets, protocol::Router as IrohRouter, Endpoint, SecretKey};
 use iroh_blobs::{
-    format::collection::Collection, store::fs::FsStore, BlobFormat, BlobsProtocol, Hash,
-    HashAndFormat, ALPN as BLOBS_ALPN,
+    api::downloader::{DownloadProgressItem, Shuffled},
+    format::collection::Collection,
+    hashseq::HashSeq,
+    store::fs::FsStore,
+    BlobFormat, BlobsProtocol, Hash, HashAndFormat, ALPN as BLOBS_ALPN,
 };
 use iroh_docs::{
     api::protocol::{AddrInfoOptions, ShareMode},
     protocol::Docs,
-    ALPN as DOCS_ALPN,
+    store::Query,
+    Capability, DocTicket, ALPN as DOCS_ALPN,
 };
 use iroh_gossip::{net::Gossip, ALPN as GOSSIP_ALPN};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::sync::Mutex;
 
 const STORE_DIR: &str = ".iroh-blobs";
 const DOCS_DIR: &str = ".iroh-docs";
+const RECEIVER_DIR: &str = ".iroh-receiver";
+const RECEIVER_IMPORT_STATE_FILE: &str = "import-state.json";
 const ENDPOINT_KEY_FILE: &str = ".iroh-endpoint.key";
 const DOC_INDEX_FILE: &str = ".iroh-doc-index";
 const PROVIDER_INFO_FILE: &str = ".iroh-doc-index-provider.json";
 const TSS_BASE_URL: &str = "http://127.0.0.1:4929";
 const CKEDITOR_URL: &str = "http://127.0.0.1:4929/tss/ckeditor.js";
 const DEFAULT_APP_COLLECTION_HASH: &str =
-    "6583fbd333345ccf67d6f8cab10ddbd9e4622f8d5cab3c01d716282ce6d92f7f";
+    "27cc1fdda1c0d8a5854365330042ad2c4afbb12f1cb90b94c5d5efa4a816f724";
 const DEFAULT_ROOT_PAGE_COLLECTION_HASH: &str =
     "7973548a44d175ffa241819065c515606cfab38638d072e512a0d18c48a7f1aa";
 const DEFAULT_PAGES_COLLECTION_HASH: &str =
@@ -298,12 +307,23 @@ refreshPageSelectInBackground();
 #[tokio::main]
 async fn main() -> Result<()> {
     let repo_root = repo_root()?;
+    let args = std::env::args().collect::<Vec<_>>();
+    if args.get(1).map(String::as_str) == Some("doc-index-import") {
+        let ticket = args
+            .get(2)
+            .context("usage: cargo run -- doc-index-import <doc-ticket>")?;
+        return import_doc_index(&repo_root, ticket).await;
+    }
+    if args.get(1).map(String::as_str) == Some("doc-index-receive") {
+        let listen = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:4949");
+        return receive_doc_index(&repo_root, listen).await;
+    }
+
     println!("opening bottom_up filesystem blob store");
     let store = FsStore::load(repo_root.join("bottom_up").join(STORE_DIR))
         .await
         .context("opening bottom_up filesystem blob store")?;
     println!("opened bottom_up filesystem blob store");
-    let args = std::env::args().collect::<Vec<_>>();
     if args.get(1).map(String::as_str) == Some("present") {
         return present_from_collections(&store, &args[2..]).await;
     }
@@ -505,6 +525,632 @@ async fn send_doc_index(repo_root: &Path, store: &FsStore) -> Result<()> {
     Ok(())
 }
 
+async fn import_doc_index(repo_root: &Path, ticket_text: &str) -> Result<()> {
+    println!("[1/7] starting receiver endpoint");
+    let receiver = start_receiver_node(repo_root).await?;
+
+    println!("[2/7] importing doc ticket");
+    let progress = Arc::new(Mutex::new(ImportProgress::default()));
+    let state = hydrate_doc_index_ticket(&receiver, ticket_text, &progress).await?;
+    println!(
+        "ready: imported {} pages and {} assets into {}",
+        state.page_count,
+        state.asset_count,
+        receiver.receiver_dir.display()
+    );
+    receiver.iroh_router.shutdown().await?;
+    Ok(())
+}
+
+async fn receive_doc_index(repo_root: &Path, listen: &str) -> Result<()> {
+    let receiver = Arc::new(start_receiver_node(repo_root).await?);
+    let import_state_path = receiver.receiver_dir.join(RECEIVER_IMPORT_STATE_FILE);
+    let progress = Arc::new(Mutex::new(ImportProgress {
+        step: "ready".to_string(),
+        detail: "Paste a read ticket to import TSS.".to_string(),
+        done: false,
+        error: None,
+    }));
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("binding receiver presenter on {listen}"))?;
+    println!("receiver presenter at http://{listen}/tss/");
+    loop {
+        tokio::select! {
+            result = listener.accept() => {
+                let (stream, _) = result.context("accepting receiver presenter connection")?;
+                let receiver = receiver.clone();
+                let progress = progress.clone();
+                let import_state_path = import_state_path.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = handle_receiver_request(receiver, progress, import_state_path, stream).await {
+                        eprintln!("receiver request failed: {error:?}");
+                    }
+                });
+            }
+            result = tokio::signal::ctrl_c() => {
+                result.context("waiting for Ctrl-C")?;
+                break;
+            }
+        }
+    }
+    receiver.iroh_router.shutdown().await?;
+    Ok(())
+}
+
+async fn start_receiver_node(repo_root: &Path) -> Result<ReceiverNode> {
+    let receiver_dir = repo_root.join("bottom_up").join(RECEIVER_DIR);
+    let blobs_dir = receiver_dir.join("blobs");
+    let docs_dir = receiver_dir.join("docs");
+    for directory in [&receiver_dir, &blobs_dir, &docs_dir] {
+        tokio::fs::create_dir_all(directory)
+            .await
+            .with_context(|| format!("creating {}", directory.display()))?;
+    }
+    let store = FsStore::load(blobs_dir)
+        .await
+        .context("opening receiver blob store")?;
+    let endpoint_secret = load_or_create_endpoint_secret(&receiver_dir).await?;
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(endpoint_secret)
+        .bind()
+        .await
+        .context("binding receiver Iroh endpoint")?;
+    let gossip = Gossip::builder().spawn(endpoint.clone());
+    let docs = Docs::persistent(docs_dir)
+        .spawn(endpoint.clone(), store.as_ref().clone(), gossip.clone())
+        .await
+        .context("spawning receiver Iroh docs protocol")?;
+    let iroh_router = IrohRouter::builder(endpoint.clone())
+        .accept(BLOBS_ALPN, BlobsProtocol::new(&store, None))
+        .accept(GOSSIP_ALPN, gossip)
+        .accept(DOCS_ALPN, docs.clone())
+        .spawn();
+    Ok(ReceiverNode {
+        receiver_dir,
+        store,
+        endpoint,
+        docs,
+        iroh_router,
+    })
+}
+
+async fn handle_receiver_request(
+    receiver: Arc<ReceiverNode>,
+    progress: Arc<Mutex<ImportProgress>>,
+    import_state_path: PathBuf,
+    stream: tokio::net::TcpStream,
+) -> Result<()> {
+    let mut reader = TokioBufReader::new(stream);
+    let mut request_line = String::new();
+    reader
+        .read_line(&mut request_line)
+        .await
+        .context("reading receiver request line")?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let path = parts
+        .next()
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .to_string();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .await
+            .context("reading receiver header")?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(value) = trimmed
+            .strip_prefix("Content-Length:")
+            .or_else(|| trimmed.strip_prefix("content-length:"))
+        {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body)
+            .await
+            .context("reading receiver request body")?;
+    }
+    let mut stream = reader.into_inner();
+
+    if method == "POST" && path == "/import" {
+        let ticket = form_value(&body, "ticket").context("POST /import requires ticket")?;
+        {
+            let mut progress = progress.lock().await;
+            *progress = ImportProgress {
+                step: "queued".to_string(),
+                detail: "Import queued.".to_string(),
+                done: false,
+                error: None,
+            };
+        }
+        let receiver_for_task = receiver.clone();
+        let progress_for_task = progress.clone();
+        tokio::spawn(async move {
+            match hydrate_doc_index_ticket(&receiver_for_task, &ticket, &progress_for_task).await {
+                Ok(state) => {
+                    if let Err(error) = persist_receiver_import_state(
+                        &receiver_for_task
+                            .receiver_dir
+                            .join(RECEIVER_IMPORT_STATE_FILE),
+                        &state,
+                    )
+                    .await
+                    {
+                        let mut progress = progress_for_task.lock().await;
+                        progress.error = Some(format!("failed to persist import state: {error:#}"));
+                        progress.done = false;
+                    }
+                }
+                Err(error) => {
+                    let mut progress = progress_for_task.lock().await;
+                    progress.step = "error".to_string();
+                    progress.detail = "Import failed.".to_string();
+                    progress.error = Some(format!("{error:#}"));
+                    progress.done = false;
+                }
+            }
+        });
+        return write_async_http_response(
+            &mut stream,
+            "303 See Other",
+            "text/plain; charset=utf-8",
+            b"see /progress\n",
+        )
+        .await;
+    }
+
+    if path == "/progress" {
+        let progress = progress.lock().await.clone();
+        return write_async_http_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            progress_page(&progress).as_bytes(),
+        )
+        .await;
+    }
+
+    if let Some(state) = load_receiver_import_state(&import_state_path).await? {
+        let response = route_presenter_request(
+            &receiver.store,
+            Hash::from_str(&state.app_collection_hash).context("parsing persisted app hash")?,
+            Hash::from_str(&state.root_page_collection_hash)
+                .context("parsing persisted root page hash")?,
+            Hash::from_str(&state.pages_collection_hash).context("parsing persisted pages hash")?,
+            &path,
+        )
+        .await;
+        return match response {
+            Ok((status, content_type, body)) => {
+                write_async_http_response(&mut stream, status, content_type, &body).await
+            }
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+
+    if path == "/" || path == "/tss" || path == "/tss/" {
+        return write_async_http_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            onboarding_page().as_bytes(),
+        )
+        .await;
+    }
+
+    write_async_http_response(
+        &mut stream,
+        "404 Not Found",
+        "text/plain; charset=utf-8",
+        b"not found\n",
+    )
+    .await
+}
+
+async fn hydrate_doc_index_ticket(
+    receiver: &ReceiverNode,
+    ticket_text: &str,
+    progress: &Arc<Mutex<ImportProgress>>,
+) -> Result<ReceiverImportState> {
+    update_progress(
+        progress,
+        "[2/7] importing doc ticket",
+        "Parsing and joining ticket.",
+    )
+    .await;
+    let ticket = DocTicket::from_str(ticket_text).context("parsing doc ticket")?;
+    let is_write_ticket = matches!(ticket.capability, Capability::Write(_));
+    let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+    if provider_ids.is_empty() {
+        anyhow::bail!("doc ticket has no provider nodes");
+    }
+    let doc = receiver
+        .docs
+        .import(ticket)
+        .await
+        .context("importing and syncing doc ticket")?;
+
+    update_progress(
+        progress,
+        "[3/7] waiting for doc index entries",
+        "Waiting for app/root/pages collection hashes.",
+    )
+    .await;
+    let app_entry = wait_for_doc_entry(&doc, "app.collection").await?;
+    let root_entry = wait_for_doc_entry(&doc, "root-page.collection").await?;
+    let pages_entry = wait_for_doc_entry(&doc, "pages.collection").await?;
+    let downloader = receiver.store.downloader(&receiver.endpoint);
+
+    update_progress(
+        progress,
+        "[4/7] fetching app shell",
+        "Fetching app collection.",
+    )
+    .await;
+    download_hash(
+        &receiver.store,
+        &downloader,
+        &provider_ids,
+        "app.collection",
+        app_entry.content_hash(),
+        BlobFormat::Raw,
+        BlobFormat::HashSeq,
+    )
+    .await?;
+    let app_collection = load_downloaded_collection(
+        &receiver.store,
+        &downloader,
+        &provider_ids,
+        "app.collection",
+        app_entry.content_hash(),
+    )
+    .await?;
+    let app_entries = collection_entries(&app_collection);
+    for name in ["index.html", "styles.css", "client.js"] {
+        let hash = collection_hash_by_name(&app_collection, name)?;
+        update_progress(
+            progress,
+            "[4/7] fetching app shell",
+            &format!("Fetching {name}."),
+        )
+        .await;
+        download_hash(
+            &receiver.store,
+            &downloader,
+            &provider_ids,
+            name,
+            hash,
+            BlobFormat::Raw,
+            BlobFormat::Raw,
+        )
+        .await?;
+    }
+
+    update_progress(
+        progress,
+        "[5/7] fetching pages collection",
+        "Fetching pages collection.",
+    )
+    .await;
+    download_hash(
+        &receiver.store,
+        &downloader,
+        &provider_ids,
+        "pages.collection",
+        pages_entry.content_hash(),
+        BlobFormat::Raw,
+        BlobFormat::HashSeq,
+    )
+    .await?;
+    let pages_collection = load_downloaded_collection(
+        &receiver.store,
+        &downloader,
+        &provider_ids,
+        "pages.collection",
+        pages_entry.content_hash(),
+    )
+    .await?;
+    let page_entries = collection_entries(&pages_collection)
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("page::"))
+        .collect::<Vec<_>>();
+
+    let mut asset_count = 0usize;
+    for (index, (page_name, page_hash)) in page_entries.iter().enumerate() {
+        update_progress(
+            progress,
+            "[6/7] fetching pages and assets",
+            &format!(
+                "{}/{} pages, {} assets. Fetching {page_name}.",
+                index,
+                page_entries.len(),
+                asset_count
+            ),
+        )
+        .await;
+        download_hash(
+            &receiver.store,
+            &downloader,
+            &provider_ids,
+            page_name,
+            *page_hash,
+            BlobFormat::Raw,
+            BlobFormat::HashSeq,
+        )
+        .await?;
+        let page_collection = load_downloaded_collection(
+            &receiver.store,
+            &downloader,
+            &provider_ids,
+            page_name,
+            *page_hash,
+        )
+        .await
+        .with_context(|| format!("loading {page_name} collection"))?;
+        for (entry_name, hash) in collection_entries(&page_collection) {
+            if entry_name == "presentation.html" || entry_name.starts_with("images::") {
+                download_hash(
+                    &receiver.store,
+                    &downloader,
+                    &provider_ids,
+                    &format!("{page_name}/{entry_name}"),
+                    hash,
+                    BlobFormat::Raw,
+                    BlobFormat::Raw,
+                )
+                .await?;
+                if entry_name.starts_with("images::") {
+                    asset_count += 1;
+                }
+            }
+        }
+    }
+
+    if is_write_ticket {
+        update_progress(
+            progress,
+            "[7/7] fetching editor",
+            "Write ticket detected; fetching ckeditor.js.",
+        )
+        .await;
+        if let Some(hash) = app_entries
+            .iter()
+            .find_map(|(name, hash)| (name == "ckeditor.js").then_some(*hash))
+        {
+            download_hash(
+                &receiver.store,
+                &downloader,
+                &provider_ids,
+                "ckeditor.js",
+                hash,
+                BlobFormat::Raw,
+                BlobFormat::Raw,
+            )
+            .await?;
+        }
+    } else {
+        update_progress(
+            progress,
+            "[7/7] finishing",
+            "Read ticket detected; skipping ckeditor.js.",
+        )
+        .await;
+    }
+
+    download_hash(
+        &receiver.store,
+        &downloader,
+        &provider_ids,
+        "root-page.collection",
+        root_entry.content_hash(),
+        BlobFormat::Raw,
+        BlobFormat::HashSeq,
+    )
+    .await?;
+    receiver
+        .store
+        .as_ref()
+        .sync_db()
+        .await
+        .context("syncing receiver blob store")?;
+    let state = ReceiverImportState {
+        app_collection_hash: app_entry.content_hash().to_string(),
+        root_page_collection_hash: root_entry.content_hash().to_string(),
+        pages_collection_hash: pages_entry.content_hash().to_string(),
+        doc_namespace: doc.id().to_string(),
+        page_count: page_entries.len(),
+        asset_count,
+    };
+    update_progress(
+        progress,
+        "ready",
+        &format!(
+            "Imported {} pages and {} assets.",
+            state.page_count, state.asset_count
+        ),
+    )
+    .await;
+    {
+        let mut progress = progress.lock().await;
+        progress.done = true;
+    }
+    Ok(state)
+}
+
+async fn update_progress(progress: &Arc<Mutex<ImportProgress>>, step: &str, detail: &str) {
+    println!("{step} {detail}");
+    let mut progress = progress.lock().await;
+    progress.step = step.to_string();
+    progress.detail = detail.to_string();
+    progress.error = None;
+}
+
+async fn persist_receiver_import_state(path: &Path, state: &ReceiverImportState) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(state).context("encoding receiver import state")?;
+    tokio::fs::write(path, bytes)
+        .await
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+async fn load_receiver_import_state(path: &Path) -> Result<Option<ReceiverImportState>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| format!("parsing {}", path.display())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+async fn wait_for_doc_entry(
+    doc: &iroh_docs::api::Doc,
+    key: &'static str,
+) -> Result<iroh_docs::Entry> {
+    for attempt in 1..=120u32 {
+        if let Some(entry) = doc
+            .get_one(Query::single_latest_per_key().key_exact(key))
+            .await
+            .with_context(|| format!("querying doc entry {key}"))?
+        {
+            return Ok(entry);
+        }
+        if attempt % 10 == 0 {
+            println!("[3/7] still waiting for {key} ({attempt}s)");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    anyhow::bail!("timed out waiting for doc entry {key}");
+}
+
+async fn download_hash(
+    store: &FsStore,
+    downloader: &iroh_blobs::api::downloader::Downloader,
+    provider_ids: &[iroh::EndpointId],
+    label: &str,
+    hash: Hash,
+    request_format: BlobFormat,
+    tag_format: BlobFormat,
+) -> Result<()> {
+    if store.get_bytes(hash).await.is_ok() {
+        store
+            .tags()
+            .create(HashAndFormat {
+                hash,
+                format: tag_format,
+            })
+            .await
+            .with_context(|| format!("tagging local {label}"))?;
+        println!("      {label}: already local {hash}");
+        return Ok(());
+    }
+    println!("      {label}: fetching {hash}");
+    let progress = downloader.download(
+        HashAndFormat {
+            hash,
+            format: request_format,
+        },
+        Shuffled::new(provider_ids.to_vec()),
+    );
+    let mut stream = progress
+        .stream()
+        .await
+        .with_context(|| format!("starting download for {label}"))?;
+    let mut last_reported = 0u64;
+    while let Some(item) = stream.next().await {
+        match item {
+            DownloadProgressItem::Progress(bytes) => {
+                if bytes.saturating_sub(last_reported) >= 256 * 1024 {
+                    println!("      {label}: {bytes} bytes");
+                    last_reported = bytes;
+                }
+            }
+            DownloadProgressItem::TryProvider { id, .. } => {
+                println!("      {label}: trying provider {id}");
+            }
+            DownloadProgressItem::ProviderFailed { id, .. } => {
+                println!("      {label}: provider failed {id}");
+            }
+            DownloadProgressItem::PartComplete { .. } => {}
+            DownloadProgressItem::DownloadError => {
+                anyhow::bail!("download error for {label} ({hash})");
+            }
+            DownloadProgressItem::Error(error) => {
+                return Err(anyhow::anyhow!(error)).with_context(|| format!("downloading {label}"));
+            }
+        }
+    }
+    store
+        .tags()
+        .create(HashAndFormat {
+            hash,
+            format: tag_format,
+        })
+        .await
+        .with_context(|| format!("tagging downloaded {label}"))?;
+    println!("      {label}: fetched {hash}");
+    Ok(())
+}
+
+async fn load_downloaded_collection(
+    store: &FsStore,
+    downloader: &iroh_blobs::api::downloader::Downloader,
+    provider_ids: &[iroh::EndpointId],
+    label: &str,
+    root: Hash,
+) -> Result<Collection> {
+    let root_bytes = store
+        .get_bytes(root)
+        .await
+        .with_context(|| format!("reading {label} collection root {root}"))?;
+    let hash_seq = HashSeq::try_from(root_bytes)
+        .map_err(|error| anyhow::anyhow!(error))
+        .with_context(|| format!("parsing {label} collection hash sequence"))?;
+    let meta_hash = hash_seq
+        .iter()
+        .next()
+        .with_context(|| format!("{label} collection hash sequence is empty"))?;
+    download_hash(
+        store,
+        downloader,
+        provider_ids,
+        &format!("{label}/metadata"),
+        meta_hash,
+        BlobFormat::Raw,
+        BlobFormat::Raw,
+    )
+    .await?;
+    Collection::load(root, store.as_ref())
+        .await
+        .map_err(|error| anyhow::anyhow!(error))
+        .with_context(|| format!("decoding {label} collection"))
+}
+
+fn collection_entries(collection: &Collection) -> Vec<(String, Hash)> {
+    collection
+        .iter()
+        .map(|(name, hash)| (name.clone(), *hash))
+        .collect()
+}
+
 async fn serve_presenter_until_ctrl_c(
     store: FsStore,
     app_hash: Hash,
@@ -605,6 +1251,11 @@ async fn write_async_http_response(
             "HTTP/1.1 302 Found\r\nlocation: /tss/\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
             body.len()
         )
+    } else if status == "303 See Other" {
+        format!(
+            "HTTP/1.1 303 See Other\r\nlocation: /progress\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
     } else {
         format!(
             "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -619,6 +1270,112 @@ async fn write_async_http_response(
         .write_all(body)
         .await
         .context("writing async response body")
+}
+
+fn onboarding_page() -> String {
+    r#"<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>tss receiver</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 52rem; }
+    textarea { box-sizing: border-box; min-height: 9rem; width: 100%; }
+    button { margin-top: 1rem; }
+  </style>
+</head>
+<body>
+  <h1>tss is not loaded yet</h1>
+  <form method="post" action="/import">
+    <label for="ticket">Read ticket</label>
+    <textarea id="ticket" name="ticket" autofocus></textarea>
+    <button type="submit">Import tss</button>
+  </form>
+</body>
+</html>
+"#
+    .to_string()
+}
+
+fn progress_page(progress: &ImportProgress) -> String {
+    let refresh = if progress.done || progress.error.is_some() {
+        ""
+    } else {
+        r#"<meta http-equiv="refresh" content="1">"#
+    };
+    let next = if progress.done {
+        r#"<p><a href="/tss/">Open tss</a></p>"#
+    } else {
+        ""
+    };
+    let error = progress
+        .error
+        .as_ref()
+        .map(|error| format!("<pre>{}</pre>", escape_html(error)))
+        .unwrap_or_default();
+    format!(
+        r#"<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {refresh}
+  <title>tss import progress</title>
+  <style>
+    body {{ font-family: system-ui, sans-serif; margin: 2rem; max-width: 52rem; }}
+    progress {{ width: 100%; }}
+  </style>
+</head>
+<body>
+  <h1>{}</h1>
+  <p>{}</p>
+  {error}
+  {next}
+</body>
+</html>
+"#,
+        escape_html(&progress.step),
+        escape_html(&progress.detail)
+    )
+}
+
+fn form_value(body: &[u8], key: &str) -> Result<String> {
+    let body = std::str::from_utf8(body).context("form body is not UTF-8")?;
+    for pair in body.split('&') {
+        let (candidate, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode_form(candidate)? == key {
+            return percent_decode_form(value);
+        }
+    }
+    anyhow::bail!("form field {key:?} not found")
+}
+
+fn percent_decode_form(value: &str) -> Result<String> {
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut chars = value.as_bytes().iter().copied();
+    while let Some(byte) = chars.next() {
+        match byte {
+            b'+' => bytes.push(b' '),
+            b'%' => {
+                let hi = chars.next().context("incomplete percent escape")?;
+                let lo = chars.next().context("incomplete percent escape")?;
+                let pair = [hi, lo];
+                let text = std::str::from_utf8(&pair).context("percent escape is not UTF-8")?;
+                bytes.push(u8::from_str_radix(text, 16).context("invalid percent escape")?);
+            }
+            byte => bytes.push(byte),
+        }
+    }
+    String::from_utf8(bytes).context("decoded form value is not UTF-8")
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 async fn set_collection_hash(
@@ -1174,4 +1931,30 @@ struct DocIndexProviderInfo {
     endpoint_addr: String,
     doc_namespace: String,
     read_ticket: String,
+}
+
+struct ReceiverNode {
+    receiver_dir: PathBuf,
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    iroh_router: iroh::protocol::Router,
+}
+
+#[derive(Clone, Default)]
+struct ImportProgress {
+    step: String,
+    detail: String,
+    done: bool,
+    error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReceiverImportState {
+    app_collection_hash: String,
+    root_page_collection_hash: String,
+    pages_collection_hash: String,
+    doc_namespace: String,
+    page_count: usize,
+    asset_count: usize,
 }
