@@ -21,6 +21,7 @@ use iroh_blobs::{
 };
 use iroh_docs::{
     api::protocol::{AddrInfoOptions, ShareMode},
+    engine::LiveEvent,
     protocol::Docs,
     store::Query,
     Capability, DocTicket, ALPN as DOCS_ALPN,
@@ -551,6 +552,11 @@ async fn receive_doc_index(repo_root: &Path, listen: &str) -> Result<()> {
         done: false,
         error: None,
     }));
+    if let Some(state) = load_receiver_import_state(&import_state_path).await? {
+        if let Some(ticket) = state.read_ticket.clone() {
+            spawn_receiver_live_sync(receiver.clone(), import_state_path.clone(), ticket);
+        }
+    }
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("binding receiver presenter on {listen}"))?;
@@ -677,7 +683,9 @@ async fn handle_receiver_request(
         let progress_for_task = progress.clone();
         tokio::spawn(async move {
             match hydrate_doc_index_ticket(&receiver_for_task, &ticket, &progress_for_task).await {
-                Ok(state) => {
+                Ok(mut state) => {
+                    state.read_ticket = Some(ticket.clone());
+                    state.write_ticket = Some(state.write_ticket.unwrap_or(false));
                     if let Err(error) = persist_receiver_import_state(
                         &receiver_for_task
                             .receiver_dir
@@ -689,6 +697,14 @@ async fn handle_receiver_request(
                         let mut progress = progress_for_task.lock().await;
                         progress.error = Some(format!("failed to persist import state: {error:#}"));
                         progress.done = false;
+                    } else {
+                        spawn_receiver_live_sync(
+                            receiver_for_task.clone(),
+                            receiver_for_task
+                                .receiver_dir
+                                .join(RECEIVER_IMPORT_STATE_FILE),
+                            ticket,
+                        );
                     }
                 }
                 Err(error) => {
@@ -979,6 +995,8 @@ async fn hydrate_doc_index_ticket(
         doc_namespace: doc.id().to_string(),
         page_count: page_entries.len(),
         asset_count,
+        read_ticket: None,
+        write_ticket: Some(is_write_ticket),
     };
     update_progress(
         progress,
@@ -1019,6 +1037,288 @@ async fn load_receiver_import_state(path: &Path) -> Result<Option<ReceiverImport
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+fn spawn_receiver_live_sync(
+    receiver: Arc<ReceiverNode>,
+    import_state_path: PathBuf,
+    ticket_text: String,
+) {
+    tokio::spawn(async move {
+        if let Err(error) = run_receiver_live_sync(receiver, import_state_path, ticket_text).await {
+            eprintln!("receiver live sync stopped: {error:?}");
+        }
+    });
+}
+
+async fn run_receiver_live_sync(
+    receiver: Arc<ReceiverNode>,
+    import_state_path: PathBuf,
+    ticket_text: String,
+) -> Result<()> {
+    let ticket = DocTicket::from_str(&ticket_text).context("parsing live sync doc ticket")?;
+    let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+    if provider_ids.is_empty() {
+        anyhow::bail!("live sync doc ticket has no provider nodes");
+    }
+    let doc = receiver
+        .docs
+        .import(ticket)
+        .await
+        .context("joining live sync doc ticket")?;
+    let mut events = doc.subscribe().await.context("subscribing to doc")?;
+    println!("receiver live sync subscribed to {}", doc.id());
+    while let Some(event) = events.next().await {
+        match event.context("reading doc live event")? {
+            LiveEvent::InsertRemote { entry, .. } => {
+                let key = std::str::from_utf8(entry.key())
+                    .context("remote doc entry key is not UTF-8")?;
+                if !matches!(
+                    key,
+                    "app.collection" | "root-page.collection" | "pages.collection"
+                ) {
+                    continue;
+                }
+                if let Err(error) = sync_changed_doc_index_entry(
+                    &receiver,
+                    &import_state_path,
+                    &provider_ids,
+                    key,
+                    entry.content_hash(),
+                )
+                .await
+                {
+                    eprintln!("receiver live sync failed for {key}: {error:?}");
+                }
+            }
+            LiveEvent::ContentReady { hash } => {
+                println!("receiver live sync content ready {hash}");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn sync_changed_doc_index_entry(
+    receiver: &ReceiverNode,
+    import_state_path: &Path,
+    provider_ids: &[iroh::EndpointId],
+    key: &str,
+    hash: Hash,
+) -> Result<()> {
+    let Some(mut state) = load_receiver_import_state(import_state_path).await? else {
+        return Ok(());
+    };
+    let current = match key {
+        "app.collection" => &state.app_collection_hash,
+        "root-page.collection" => &state.root_page_collection_hash,
+        "pages.collection" => &state.pages_collection_hash,
+        _ => return Ok(()),
+    };
+    if current == &hash.to_string() {
+        return Ok(());
+    }
+
+    println!("receiver live sync {key}: {current} -> {hash}");
+    let downloader = receiver.store.downloader(&receiver.endpoint);
+    match key {
+        "app.collection" => {
+            hydrate_app_collection_hash(
+                &receiver.store,
+                &downloader,
+                provider_ids,
+                hash,
+                state.write_ticket.unwrap_or(false),
+            )
+            .await?;
+            state.app_collection_hash = hash.to_string();
+        }
+        "root-page.collection" => {
+            hydrate_page_collection_hash(
+                &receiver.store,
+                &downloader,
+                provider_ids,
+                "root-page.collection",
+                hash,
+            )
+            .await?;
+            state.root_page_collection_hash = hash.to_string();
+        }
+        "pages.collection" => {
+            let (page_count, asset_count) = hydrate_pages_collection_hash(
+                &receiver.store,
+                &downloader,
+                provider_ids,
+                state.pages_collection_hash.as_str(),
+                hash,
+            )
+            .await?;
+            state.pages_collection_hash = hash.to_string();
+            state.page_count = page_count;
+            state.asset_count = asset_count;
+        }
+        _ => {}
+    }
+    receiver
+        .store
+        .as_ref()
+        .sync_db()
+        .await
+        .context("syncing receiver blob store after live update")?;
+    persist_receiver_import_state(import_state_path, &state).await?;
+    println!("receiver live sync persisted {key}: {hash}");
+    Ok(())
+}
+
+async fn hydrate_app_collection_hash(
+    store: &FsStore,
+    downloader: &iroh_blobs::api::downloader::Downloader,
+    provider_ids: &[iroh::EndpointId],
+    hash: Hash,
+    include_editor: bool,
+) -> Result<()> {
+    download_hash(
+        store,
+        downloader,
+        provider_ids,
+        "app.collection",
+        hash,
+        BlobFormat::Raw,
+        BlobFormat::HashSeq,
+    )
+    .await?;
+    let app_collection =
+        load_downloaded_collection(store, downloader, provider_ids, "app.collection", hash).await?;
+    for name in ["index.html", "styles.css", "client.js"] {
+        let entry_hash = collection_hash_by_name(&app_collection, name)?;
+        download_hash(
+            store,
+            downloader,
+            provider_ids,
+            name,
+            entry_hash,
+            BlobFormat::Raw,
+            BlobFormat::Raw,
+        )
+        .await?;
+    }
+    if include_editor {
+        if let Some(editor_hash) = collection_entries(&app_collection)
+            .into_iter()
+            .find_map(|(name, hash)| (name == "ckeditor.js").then_some(hash))
+        {
+            download_hash(
+                store,
+                downloader,
+                provider_ids,
+                "ckeditor.js",
+                editor_hash,
+                BlobFormat::Raw,
+                BlobFormat::Raw,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn hydrate_page_collection_hash(
+    store: &FsStore,
+    downloader: &iroh_blobs::api::downloader::Downloader,
+    provider_ids: &[iroh::EndpointId],
+    label: &str,
+    hash: Hash,
+) -> Result<usize> {
+    download_hash(
+        store,
+        downloader,
+        provider_ids,
+        label,
+        hash,
+        BlobFormat::Raw,
+        BlobFormat::HashSeq,
+    )
+    .await?;
+    let page_collection = load_downloaded_collection(store, downloader, provider_ids, label, hash)
+        .await
+        .with_context(|| format!("loading {label} collection"))?;
+    let mut asset_count = 0usize;
+    for (entry_name, entry_hash) in collection_entries(&page_collection) {
+        if entry_name == "presentation.html" || entry_name.starts_with("images::") {
+            download_hash(
+                store,
+                downloader,
+                provider_ids,
+                &format!("{label}/{entry_name}"),
+                entry_hash,
+                BlobFormat::Raw,
+                BlobFormat::Raw,
+            )
+            .await?;
+            if entry_name.starts_with("images::") {
+                asset_count += 1;
+            }
+        }
+    }
+    Ok(asset_count)
+}
+
+async fn hydrate_pages_collection_hash(
+    store: &FsStore,
+    downloader: &iroh_blobs::api::downloader::Downloader,
+    provider_ids: &[iroh::EndpointId],
+    old_pages_hash: &str,
+    new_pages_hash: Hash,
+) -> Result<(usize, usize)> {
+    download_hash(
+        store,
+        downloader,
+        provider_ids,
+        "pages.collection",
+        new_pages_hash,
+        BlobFormat::Raw,
+        BlobFormat::HashSeq,
+    )
+    .await?;
+    let new_pages_collection = load_downloaded_collection(
+        store,
+        downloader,
+        provider_ids,
+        "pages.collection",
+        new_pages_hash,
+    )
+    .await?;
+    let old_page_entries = match Hash::from_str(old_pages_hash) {
+        Ok(old_hash) => match Collection::load(old_hash, store.as_ref()).await {
+            Ok(collection) => collection_entries(&collection)
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+            Err(_) => std::collections::HashMap::new(),
+        },
+        Err(_) => std::collections::HashMap::new(),
+    };
+    let page_entries = collection_entries(&new_pages_collection)
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("page::"))
+        .collect::<Vec<_>>();
+    let mut asset_count = 0usize;
+    for (page_name, page_hash) in &page_entries {
+        if old_page_entries.get(page_name) == Some(page_hash) {
+            if let Ok(collection) = Collection::load(*page_hash, store.as_ref()).await {
+                asset_count += collection
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("images::"))
+                    .count();
+            }
+            continue;
+        }
+        let page_asset_count =
+            hydrate_page_collection_hash(store, downloader, provider_ids, page_name, *page_hash)
+                .await?;
+        asset_count += page_asset_count;
+    }
+    Ok((page_entries.len(), asset_count))
 }
 
 async fn wait_for_doc_entry(
@@ -1957,4 +2257,8 @@ struct ReceiverImportState {
     doc_namespace: String,
     page_count: usize,
     asset_count: usize,
+    #[serde(default)]
+    read_ticket: Option<String>,
+    #[serde(default)]
+    write_ticket: Option<bool>,
 }
