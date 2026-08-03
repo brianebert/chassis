@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap, HashSet},
     io::ErrorKind,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
@@ -36,22 +36,34 @@ const DOCS_DIR: &str = ".iroh-docs";
 const RECEIVER_DIR: &str = ".iroh-receiver";
 const RECEIVER_IMPORT_STATE_FILE: &str = "import-state.json";
 const ENDPOINT_KEY_FILE: &str = ".iroh-endpoint.key";
-const DOC_INDEX_FILE: &str = ".iroh-doc-index";
 const PROVIDER_INFO_FILE: &str = ".iroh-doc-index-provider.json";
-const TSS_BASE_URL: &str = "http://127.0.0.1:4929";
-const CKEDITOR_URL: &str = "http://127.0.0.1:4929/tss/ckeditor.js";
+const DATA_DIR_ENV: &str = "DATA_DIR";
+const LISTEN_ENV: &str = "BOTTOM_UP_LISTEN";
 const DEFAULT_APP_COLLECTION_HASH: &str =
-    "20bf5d9e571caf5678db4ba628796d40c9be66d77f648c96df09eeed5b56c0f5";
+    "55fdcd9242b25a2b8ae9943e32407995ba5adffcbd030595f1e7d41009bde0c4";
 const DEFAULT_ROOT_PAGE_COLLECTION_HASH: &str =
     "7973548a44d175ffa241819065c515606cfab38638d072e512a0d18c48a7f1aa";
 const DEFAULT_PAGES_COLLECTION_HASH: &str =
     "b50fbd6bfab138088aee076f13afee1b08d896fb4ff8308016cec2e980047aa2";
+const DEFAULT_CKEDITOR_HASH: &str =
+    "7fdc9cbd4e91adea8315239a3cbc61a5367a06a8c180f3480f57846dbaab575b";
 
+#[allow(dead_code)]
 const COLLECTION_CLIENT_JS: &str = r#"
-const ROOT = await fetch('/root.json').then(response => {
-  if(!response.ok) throw new Error(`Root returned HTTP ${response.status}`);
-  return response.json();
-});
+const API_BASE = new URL('.', window.location.href);
+
+function apiUrl(path){
+  return new URL(path, API_BASE).toString();
+}
+
+async function loadRootConfig(){
+  return fetch(apiUrl('root.json'), {cache: 'no-store'}).then(response => {
+    if(!response.ok) throw new Error(`Root returned HTTP ${response.status}`);
+    return response.json();
+  });
+}
+
+let ROOT = await loadRootConfig();
 const EDIT_LOCK = 'iroh-collection-presenter';
 const CAN_WRITE = !!ROOT.can_write;
 let rootLink = {namespace: ROOT.root_page_collection_hash, colName: 'root'};
@@ -60,6 +72,10 @@ let currentPage = null;
 let parentStack = [];
 let editor = null;
 let isEditing = false;
+let liveRefreshInFlight = false;
+let pendingRootConfig = null;
+window.collab ||= {};
+window.collab.saveData ||= async () => {};
 
 function responseJson(response, label){
   if(!response.ok) throw new Error(`${label} returned HTTP ${response.status}`);
@@ -76,7 +92,7 @@ function abbreviateAddress(address){
 }
 
 async function loadCollection(hash){
-  return fetch(`/collection/${encodeURIComponent(hash)}`, {cache: 'no-store'})
+  return fetch(apiUrl(`collection/${encodeURIComponent(hash)}`), {cache: 'no-store'})
     .then(response => responseJson(response, `Collection ${hash}`));
 }
 
@@ -89,7 +105,7 @@ function rewriteAssetRefs(html, entries){
   for(const [name, hash] of entries){
     if(!name.startsWith('images::')) continue;
     const imageName = name.slice('images::'.length);
-    const url = `/blob/${hash}/${encodeURIComponent(imageName)}`;
+    const url = apiUrl(`blob/${hash}/${encodeURIComponent(imageName)}`);
     rewritten = rewritten.replaceAll(`/tss-files/images/${imageName}`, url);
     rewritten = rewritten.replaceAll(`images/${imageName}`, url);
   }
@@ -101,7 +117,7 @@ async function loadPage(link){
   const entries = entryMap(collection);
   const presentationHash = entries.get('presentation.html');
   if(!presentationHash) throw new Error(`Page collection ${link.namespace} has no presentation.html`);
-  const html = await fetch(`/blob/${presentationHash}/presentation.html`, {cache: 'no-store'})
+  const html = await fetch(apiUrl(`blob/${presentationHash}/presentation.html`), {cache: 'no-store'})
     .then(response => responseText(response, `Presentation ${link.namespace}`));
   const links = {};
   for(const [name, hash] of entries){
@@ -180,8 +196,20 @@ async function createEditor(page){
 function setEditMode(editing){
   isEditing = editing;
   document.getElementById('editButton').hidden = editing;
-  document.getElementById('editSelect').hidden = !editing;
+  const editSelect = document.getElementById('editSelect');
+  editSelect.hidden = !editing;
   document.getElementById('saveButton').disabled = !editing || !CAN_WRITE;
+  if(!editing){
+    editSelect.value = '';
+    for(const element of document.querySelectorAll('.documentEdits'))
+      element.hidden = true;
+    document.getElementById('saveButton').onclick = () => saveCurrentPage().catch(reportError);
+    if(pendingRootConfig){
+      const next = pendingRootConfig;
+      pendingRootConfig = null;
+      applyRootConfig(next).catch(reportError);
+    }
+  }
 }
 
 function renderLinks(page){
@@ -238,6 +266,55 @@ async function populatePageSelect(){
 
 function refreshPageSelectInBackground(){
   populatePageSelect().catch(error => console.warn('TSS collection page selector population failed', error));
+}
+
+function rootConfigChanged(next){
+  return next.root_page_collection_hash !== ROOT.root_page_collection_hash ||
+    next.pages_collection_hash !== ROOT.pages_collection_hash ||
+    next.app_collection_hash !== ROOT.app_collection_hash;
+}
+
+async function resolveCurrentPathOnRoot(pathRows, nextRootHash){
+  let link = {namespace: nextRootHash, colName: 'root'};
+  const nextParentStack = [];
+  for(const row of pathRows.slice(1)){
+    const page = await loadPageMetadata(link);
+    const child = page.links?.[row.name];
+    if(!child) break;
+    nextParentStack.push(link);
+    link = child;
+  }
+  return {link, parentStack: nextParentStack};
+}
+
+async function applyRootConfig(next){
+  const pathRows = currentPath();
+  ROOT = next;
+  rootLink = {namespace: ROOT.root_page_collection_hash, colName: 'root'};
+  const resolved = await resolveCurrentPathOnRoot(pathRows, rootLink.namespace);
+  parentStack.length = 0;
+  parentStack.push(...resolved.parentStack);
+  await render(resolved.link);
+  refreshPageSelectInBackground();
+}
+
+async function checkForLiveRefresh(){
+  if(liveRefreshInFlight) return;
+  liveRefreshInFlight = true;
+  try {
+    const next = await loadRootConfig();
+    if(!rootConfigChanged(next)) return;
+    if(isEditing){
+      pendingRootConfig = next;
+      setOutput('archiveTicket', 'Remote update available after editing.');
+      return;
+    }
+    await applyRootConfig(next);
+  } catch(error) {
+    console.warn('TSS live refresh failed', error);
+  } finally {
+    liveRefreshInFlight = false;
+  }
 }
 
 async function render(link){
@@ -298,17 +375,27 @@ async function saveCurrentPage(){
   if(!CAN_WRITE) throw new Error('This copy was imported read-only.');
   const activeEditor = await createEditor(currentPage);
   const html = activeEditor.getData();
-  const response = await fetch('/save-page', {
+  const result = await postDocumentEdit('/save-page', {
+    page_hash: currentLink.namespace,
+    page_name: currentPage.colName || currentLink.colName || 'root',
+    html,
+    path: currentPath()
+  }, 'Save page');
+  await applyDocumentEditResult(result);
+  setOutput('archiveTicket', `Saved ${currentPage.colName || 'page'}`);
+}
+
+async function postDocumentEdit(endpoint, payload, label){
+  if(!CAN_WRITE) throw new Error('This copy was imported read-only.');
+  const response = await fetch(apiUrl(endpoint.replace(/^\//, '')), {
     method: 'POST',
     headers: {'content-type': 'application/json'},
-    body: JSON.stringify({
-      page_hash: currentLink.namespace,
-      page_name: currentPage.colName || currentLink.colName || 'root',
-      html,
-      path: currentPath()
-    })
+    body: JSON.stringify(payload)
   });
-  const result = await responseJson(response, 'Save page');
+  return responseJson(response, label);
+}
+
+async function applyDocumentEditResult(result){
   rootLink = {namespace: result.root_page_collection_hash, colName: 'root'};
   const newPath = result.path || [];
   parentStack.length = 0;
@@ -317,7 +404,58 @@ async function saveCurrentPage(){
   const last = newPath[newPath.length - 1] || {hash: result.page_collection_hash, name: currentPage.colName};
   await render({namespace: last.hash, colName: last.name});
   refreshPageSelectInBackground();
-  setOutput('archiveTicket', `Saved ${currentPage.colName || 'page'}`);
+}
+
+function selectedEditAction(){
+  return document.getElementById('editSelect').value;
+}
+
+function cleanName(id){
+  const value = document.getElementById(id).value.trim();
+  if(!value) throw new Error('Page name is required.');
+  if(/^home$/i.test(value) || /^up$/i.test(value)) throw new Error('Page name is reserved.');
+  if(value.includes('::')) throw new Error('Page name cannot contain ::.');
+  return value;
+}
+
+function cleanHash(id){
+  const value = document.getElementById(id).value.trim();
+  if(!value) throw new Error('Page address is required.');
+  return value;
+}
+
+async function runSelectedDocumentEdit(){
+  const action = selectedEditAction();
+  if(action === 'newPage'){
+    const name = cleanName('pageName');
+    const result = await postDocumentEdit('/add-child-page', {path: currentPath(), name}, 'Add child page');
+    await applyDocumentEditResult(result);
+    setOutput('archiveTicket', `Added ${name}`);
+  } else if(action === 'linkPage'){
+    const name = cleanName('linkName');
+    const hash = cleanHash('linkAddress');
+    const result = await postDocumentEdit('/link-page', {path: currentPath(), name, hash}, 'Link page');
+    await applyDocumentEditResult(result);
+    setOutput('archiveTicket', `Linked ${name}`);
+  } else if(action === 'unlinkPage'){
+    const name = cleanName('unlinkName');
+    const result = await postDocumentEdit('/unlink-page', {path: currentPath(), name}, 'Unlink page');
+    await applyDocumentEditResult(result);
+    setOutput('archiveTicket', `Unlinked ${name}`);
+  } else if(action === 'rmPage'){
+    if(parentStack.length === 0) throw new Error('The root page cannot be deleted.');
+    const hash = cleanHash('rmAddress');
+    const result = await postDocumentEdit('/delete-page', {path: currentPath(), hash}, 'Delete page');
+    await applyDocumentEditResult(result);
+    setOutput('archiveTicket', 'Deleted page link');
+  } else if(action === 'renamePage'){
+    const name = cleanName('newName');
+    const result = await postDocumentEdit('/rename-page', {path: currentPath(), name}, 'Rename page');
+    await applyDocumentEditResult(result);
+    setOutput('archiveTicket', `Renamed ${name}`);
+  } else {
+    await saveCurrentPage();
+  }
 }
 
 setBaseControls();
@@ -331,16 +469,23 @@ document.getElementById('editButton').onclick = async () => {
 };
 document.getElementById('saveButton').onclick = () => saveCurrentPage().catch(reportError);
 document.getElementById('editSelect').onchange = event => {
-  if(event.target.value !== 'edit') reportError(new Error('Only editing the current page is implemented in bottom_up.'));
+  for(const element of document.querySelectorAll('.documentEdits'))
+    element.hidden = element.id !== event.target.value;
+  document.getElementById('saveButton').onclick = () => runSelectedDocumentEdit().catch(reportError);
 };
 await render(rootLink);
 refreshPageSelectInBackground();
+setInterval(checkForLiveRefresh, 1500);
 "#;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let repo_root = repo_root()?;
     let args = std::env::args().collect::<Vec<_>>();
+    if args.len() == 1 {
+        let listen = std::env::var(LISTEN_ENV).unwrap_or_else(|_| "127.0.0.1:4939".to_string());
+        return serve_document_host(&repo_root, Box::leak(listen.into_boxed_str())).await;
+    }
     if args.get(1).map(String::as_str) == Some("doc-index-import") {
         let ticket = args
             .get(2)
@@ -351,89 +496,53 @@ async fn main() -> Result<()> {
         let listen = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:4949");
         return receive_doc_index(&repo_root, listen).await;
     }
+    if args.get(1).map(String::as_str) == Some("doc-index-send") {
+        return send_doc_index(&repo_root, Some(&args[2..]), "127.0.0.1:4939").await;
+    }
 
     println!("opening bottom_up filesystem blob store");
-    let store = FsStore::load(repo_root.join("bottom_up").join(STORE_DIR))
+    let runtime_dir = runtime_dir(&repo_root);
+    let store = FsStore::load(runtime_dir.join(STORE_DIR))
         .await
         .context("opening bottom_up filesystem blob store")?;
     println!("opened bottom_up filesystem blob store");
     if args.get(1).map(String::as_str) == Some("present") {
         return present_from_collections(&store, &args[2..]).await;
     }
-    if args.get(1).map(String::as_str) == Some("doc-index-send") {
-        return send_doc_index(&repo_root, &store).await;
+    if args.get(1).map(String::as_str) == Some("build-app") {
+        return build_app_collection(&repo_root, &store, args.get(2).map(String::as_str)).await;
+    }
+    if args.get(1).map(String::as_str) == Some("doc-index-set-app") {
+        let namespace = args
+            .get(2)
+            .context("usage: doc-index-set-app <namespace> [app-hash]")?;
+        let hash = Hash::from_str(
+            args.get(3)
+                .map(String::as_str)
+                .unwrap_or(DEFAULT_APP_COLLECTION_HASH),
+        )
+        .context("parsing app collection hash")?;
+        return set_doc_index_app_collection(&repo_root, &store, namespace, hash).await;
+    }
+    if args.get(1).map(String::as_str) == Some("doc-index-set-entries") {
+        let namespace = args.get(2).context(
+            "usage: doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash>",
+        )?;
+        let app_hash = Hash::from_str(args.get(3).context("missing app hash")?)
+            .context("parsing app collection hash")?;
+        let root_hash = Hash::from_str(args.get(4).context("missing root page hash")?)
+            .context("parsing root page collection hash")?;
+        let pages_hash = Hash::from_str(args.get(5).context("missing pages hash")?)
+            .context("parsing pages collection hash")?;
+        return set_doc_index_collection_entries(
+            &repo_root, &store, namespace, app_hash, root_hash, pages_hash,
+        )
+        .await;
     }
 
-    let mut app_collection = Collection::default();
-
-    add_file(
-        &store,
-        &mut app_collection,
-        "index.html",
-        repo_root.join("migration/tss-iroh/hierarchy_index.html"),
+    anyhow::bail!(
+        "usage: bottom_up [doc-index-receive [addr] | doc-index-import <ticket> | doc-index-send [namespace [name]] | doc-index-set-app <namespace> [hash] | doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash> | build-app [ckeditor-hash] | present [app root pages addr]]"
     )
-    .await?;
-    add_file(
-        &store,
-        &mut app_collection,
-        "styles.css",
-        repo_root.join("migration/tss-iroh/hierarchy_styles.css"),
-    )
-    .await?;
-    add_bytes(
-        &store,
-        &mut app_collection,
-        "client.js",
-        Bytes::from_static(COLLECTION_CLIENT_JS.as_bytes()),
-    )
-    .await?;
-    add_url(&store, &mut app_collection, "ckeditor.js", CKEDITOR_URL).await?;
-
-    let collection_tag = app_collection
-        .store(store.as_ref())
-        .await
-        .context("storing app collection")?;
-    store
-        .tags()
-        .create(collection_tag.hash_and_format())
-        .await
-        .context("tagging app collection")?;
-    println!("app collection hash: {}", collection_tag.hash());
-    verify_collection(&store, collection_tag.hash(), "app").await?;
-
-    let root = fetch_json::<RootLink>(&format!("{TSS_BASE_URL}/tss-files/hierarchy/root.json"))
-        .await
-        .context("fetching TSS root link")?;
-    let mut pages_collection = Collection::default();
-    let mut page_names = HashSet::new();
-    let page_hash = store_page_tree(
-        &store,
-        &mut pages_collection,
-        &mut page_names,
-        &root.namespace,
-        "root",
-        0,
-    )
-    .await?;
-    println!("root page collection hash: {page_hash}");
-    let pages_tag = pages_collection
-        .store(store.as_ref())
-        .await
-        .context("storing pages collection")?;
-    store
-        .tags()
-        .create(pages_tag.hash_and_format())
-        .await
-        .context("tagging pages collection")?;
-    println!("pages collection hash: {}", pages_tag.hash());
-    verify_collection(&store, pages_tag.hash(), "pages").await?;
-    store
-        .as_ref()
-        .sync_db()
-        .await
-        .context("syncing bottom_up blob store")?;
-
-    Ok(())
 }
 
 async fn present_from_collections(store: &FsStore, args: &[String]) -> Result<()> {
@@ -479,8 +588,55 @@ async fn present_from_collections(store: &FsStore, args: &[String]) -> Result<()
     Ok(())
 }
 
-async fn send_doc_index(repo_root: &Path, store: &FsStore) -> Result<()> {
-    let bottom_up_dir = repo_root.join("bottom_up");
+async fn build_app_collection(
+    repo_root: &Path,
+    store: &FsStore,
+    ckeditor_hash: Option<&str>,
+) -> Result<()> {
+    let ckeditor_hash = Hash::from_str(ckeditor_hash.unwrap_or(DEFAULT_CKEDITOR_HASH))
+        .context("parsing ckeditor hash")?;
+    store.get_bytes(ckeditor_hash).await.context(
+        "ckeditor blob is not local; pass a local ckeditor blob hash or import the app first",
+    )?;
+
+    let index_bytes = tokio::fs::read(repo_root.join("migration/tss-iroh/hierarchy_index.html"))
+        .await
+        .context("reading hierarchy_index.html")?;
+    let styles_bytes = tokio::fs::read(repo_root.join("migration/tss-iroh/hierarchy_styles.css"))
+        .await
+        .context("reading hierarchy_styles.css")?;
+
+    let mut collection = Collection::default();
+    let index_hash = add_raw_blob(store, Bytes::from(index_bytes), "index.html").await?;
+    let styles_hash = add_raw_blob(store, Bytes::from(styles_bytes), "styles.css").await?;
+    let client_hash = add_raw_blob(
+        store,
+        Bytes::from_static(COLLECTION_CLIENT_JS.as_bytes()),
+        "client.js",
+    )
+    .await?;
+    collection.push("index.html".to_string(), index_hash);
+    collection.push("styles.css".to_string(), styles_hash);
+    collection.push("client.js".to_string(), client_hash);
+    collection.push("ckeditor.js".to_string(), ckeditor_hash);
+    let app_hash = store_collection_hash(store, collection, "app").await?;
+    store
+        .as_ref()
+        .sync_db()
+        .await
+        .context("syncing app collection build")?;
+    println!("app collection hash: {app_hash}");
+    verify_collection(store, app_hash, "app").await?;
+    Ok(())
+}
+
+async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<()> {
+    println!("opening bottom_up filesystem blob store");
+    let bottom_up_dir = runtime_dir(repo_root);
+    let store = FsStore::load(bottom_up_dir.join(STORE_DIR))
+        .await
+        .context("opening bottom_up filesystem blob store")?;
+    println!("opened bottom_up filesystem blob store");
     let docs_dir = bottom_up_dir.join(DOCS_DIR);
     tokio::fs::create_dir_all(&docs_dir)
         .await
@@ -497,68 +653,285 @@ async fn send_doc_index(repo_root: &Path, store: &FsStore) -> Result<()> {
         .spawn(endpoint.clone(), store.as_ref().clone(), gossip.clone())
         .await
         .context("spawning Iroh docs protocol")?;
-    let doc = open_or_create_doc_index(&docs, &bottom_up_dir.join(DOC_INDEX_FILE)).await?;
+    let iroh_router = IrohRouter::builder(endpoint.clone())
+        .accept(BLOBS_ALPN, BlobsProtocol::new(&store, None))
+        .accept(GOSSIP_ALPN, gossip)
+        .accept(DOCS_ALPN, docs.clone())
+        .spawn();
+    let provider_path = bottom_up_dir.join(PROVIDER_INFO_FILE);
+    let provider = load_provider_info(&provider_path).await?;
+    spawn_provider_live_syncs(
+        store.clone(),
+        endpoint.clone(),
+        docs.clone(),
+        provider.clone(),
+        None,
+    );
+    if provider.doc_namespace.is_empty() {
+        println!("document host ready with no known documents");
+    } else {
+        println!(
+            "document host ready with {} known document(s)",
+            provider.doc_namespace.len()
+        );
+    }
+    println!("presenting documents at http://{listen}/");
+    serve_empty_host_until_ctrl_c(store, provider_path, endpoint, docs, listen).await?;
+    iroh_router.shutdown().await?;
+    Ok(())
+}
+
+async fn send_doc_index(
+    repo_root: &Path,
+    args: Option<&[String]>,
+    listen: &'static str,
+) -> Result<()> {
+    println!("opening bottom_up filesystem blob store");
+    let bottom_up_dir = runtime_dir(repo_root);
+    let store = FsStore::load(bottom_up_dir.join(STORE_DIR))
+        .await
+        .context("opening bottom_up filesystem blob store")?;
+    println!("opened bottom_up filesystem blob store");
+    let args = args.unwrap_or(&[]);
+    let docs_dir = bottom_up_dir.join(DOCS_DIR);
+    tokio::fs::create_dir_all(&docs_dir)
+        .await
+        .with_context(|| format!("creating {}", docs_dir.display()))?;
+
+    let endpoint_secret = load_or_create_endpoint_secret(&bottom_up_dir).await?;
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(endpoint_secret)
+        .bind()
+        .await
+        .context("binding Iroh endpoint")?;
+    let gossip = Gossip::builder().spawn(endpoint.clone());
+    let docs = Docs::persistent(docs_dir)
+        .spawn(endpoint.clone(), store.as_ref().clone(), gossip.clone())
+        .await
+        .context("spawning Iroh docs protocol")?;
+    let provider_path = bottom_up_dir.join(PROVIDER_INFO_FILE);
+    let mut provider = load_provider_info(&provider_path).await?;
+    let iroh_router = IrohRouter::builder(endpoint.clone())
+        .accept(BLOBS_ALPN, BlobsProtocol::new(&store, None))
+        .accept(GOSSIP_ALPN, gossip)
+        .accept(DOCS_ALPN, docs.clone())
+        .spawn();
+    if args.is_empty() && provider.doc_namespace.is_empty() {
+        println!("document host ready with no known documents");
+        println!("presenting documents at http://{listen}/");
+        serve_empty_host_until_ctrl_c(
+            store.clone(),
+            provider_path,
+            endpoint.clone(),
+            docs.clone(),
+            listen,
+        )
+        .await?;
+        iroh_router.shutdown().await?;
+        return Ok(());
+    }
+    let doc_name = args.get(1).cloned().unwrap_or_else(|| "tss".to_string());
+    let doc = if let Some(namespace_text) = args.first() {
+        let namespace = iroh_docs::NamespaceId::from_str(namespace_text)
+            .context("parsing document namespace")?;
+        docs.open(namespace)
+            .await?
+            .with_context(|| format!("document namespace {namespace} is not local"))?
+    } else if let Some((namespace_text, _)) = provider
+        .doc_namespace
+        .iter()
+        .find(|(_, doc)| doc.name == "tss")
+        .or_else(|| provider.doc_namespace.iter().next())
+    {
+        let namespace = iroh_docs::NamespaceId::from_str(namespace_text)
+            .context("parsing provider document namespace")?;
+        docs.open(namespace)
+            .await?
+            .with_context(|| format!("document namespace {namespace} is not local"))?
+    } else {
+        docs.create().await.context("creating initial tss doc")?
+    };
     let author = docs
         .author_default()
         .await
         .context("getting default author")?;
 
-    let app_hash = Hash::from_str(DEFAULT_APP_COLLECTION_HASH).context("parsing app hash")?;
-    let root_hash =
+    let default_app_hash =
+        Hash::from_str(DEFAULT_APP_COLLECTION_HASH).context("parsing app hash")?;
+    let default_root_hash =
         Hash::from_str(DEFAULT_ROOT_PAGE_COLLECTION_HASH).context("parsing root page hash")?;
-    let pages_hash = Hash::from_str(DEFAULT_PAGES_COLLECTION_HASH).context("parsing pages hash")?;
+    let default_pages_hash =
+        Hash::from_str(DEFAULT_PAGES_COLLECTION_HASH).context("parsing pages hash")?;
 
-    set_collection_hash(store, &doc, author, "app.collection", app_hash).await?;
-    set_collection_hash(store, &doc, author, "root-page.collection", root_hash).await?;
-    set_collection_hash(store, &doc, author, "pages.collection", pages_hash).await?;
+    let app_hash =
+        doc_hash_or_initialize(&store, &doc, author, "app.collection", default_app_hash).await?;
+    let root_hash = doc_hash_or_initialize(
+        &store,
+        &doc,
+        author,
+        "root-page.collection",
+        default_root_hash,
+    )
+    .await?;
+    let pages_hash =
+        doc_hash_or_initialize(&store, &doc, author, "pages.collection", default_pages_hash)
+            .await?;
 
     doc.start_sync(Vec::new())
         .await
         .context("starting document sync")?;
 
-    let iroh_router = IrohRouter::builder(endpoint.clone())
-        .accept(BLOBS_ALPN, BlobsProtocol::new(store, None))
-        .accept(GOSSIP_ALPN, gossip)
-        .accept(DOCS_ALPN, docs.clone())
-        .spawn();
-
-    let ticket = doc
+    let read_ticket = doc
         .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
         .await
         .context("sharing doc index read ticket")?;
-    let provider = DocIndexProviderInfo {
-        endpoint_id: endpoint.id().to_string(),
-        endpoint_addr: format!("{:?}", endpoint.addr()),
-        doc_namespace: doc.id().to_string(),
-        read_ticket: ticket.to_string(),
-    };
-    persist_doc_index_provider(&bottom_up_dir.join(PROVIDER_INFO_FILE), &provider).await?;
+    let write_ticket = doc
+        .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .context("sharing doc index write ticket")?;
+    let namespace = doc.id().to_string();
+    provider.endpoint_id = endpoint.id().to_string();
+    provider.endpoint_addr = format!("{:?}", endpoint.addr());
+    provider.doc_namespace.insert(
+        namespace.clone(),
+        ProviderDocumentInfo {
+            name: doc_name.clone(),
+            read_ticket: read_ticket.to_string(),
+            write_ticket: Some(write_ticket.to_string()),
+        },
+    );
+    persist_provider_info(&provider_path, &provider).await?;
 
     println!("doc index sender ready");
     println!("provider endpoint id: {}", provider.endpoint_id);
     println!("provider endpoint addr: {}", provider.endpoint_addr);
-    println!("doc namespace: {}", provider.doc_namespace);
-    println!("read ticket:\n{}", provider.read_ticket);
+    println!("doc namespace: {namespace}");
+    let provider_doc = provider
+        .doc_namespace
+        .get(&namespace)
+        .context("provider document was not persisted")?;
+    println!("document name: {}", provider_doc.name);
+    println!("read ticket:\n{}", provider_doc.read_ticket);
+    if let Some(write_ticket) = &provider_doc.write_ticket {
+        println!("write ticket:\n{write_ticket}");
+    }
     println!(
         "provider/sync peer info persisted at {}",
         bottom_up_dir.join(PROVIDER_INFO_FILE).display()
     );
-    println!("presenting collection-native TSS at http://127.0.0.1:4939/tss/");
+    println!("presenting documents at http://{listen}/");
     println!("press Ctrl-C to stop the sender and presenter");
+
+    let active_state = Arc::new(Mutex::new(ProviderPresenterState {
+        namespace: doc.id(),
+        app_hash,
+        root_hash,
+        pages_hash,
+    }));
+    spawn_provider_live_syncs(
+        store.clone(),
+        endpoint.clone(),
+        docs.clone(),
+        provider.clone(),
+        Some(active_state.clone()),
+    );
 
     serve_presenter_until_ctrl_c(
         store.clone(),
-        Arc::new(Mutex::new(ProviderPresenterState {
-            app_hash,
-            root_hash,
-            pages_hash,
-        })),
+        active_state,
+        provider_path,
+        endpoint.clone(),
+        docs.clone(),
         doc.clone(),
         author,
-        "127.0.0.1:4939",
+        listen,
     )
     .await?;
     iroh_router.shutdown().await?;
+    Ok(())
+}
+
+async fn set_doc_index_app_collection(
+    repo_root: &Path,
+    store: &FsStore,
+    namespace_text: &str,
+    app_hash: Hash,
+) -> Result<()> {
+    verify_collection(store, app_hash, "app").await?;
+    let bottom_up_dir = runtime_dir(repo_root);
+    let docs_dir = bottom_up_dir.join(DOCS_DIR);
+    tokio::fs::create_dir_all(&docs_dir)
+        .await
+        .with_context(|| format!("creating {}", docs_dir.display()))?;
+
+    let endpoint_secret = load_or_create_endpoint_secret(&bottom_up_dir).await?;
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(endpoint_secret)
+        .bind()
+        .await
+        .context("binding Iroh endpoint")?;
+    let gossip = Gossip::builder().spawn(endpoint.clone());
+    let docs = Docs::persistent(docs_dir)
+        .spawn(endpoint.clone(), store.as_ref().clone(), gossip)
+        .await
+        .context("spawning Iroh docs protocol")?;
+    let namespace =
+        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+    let doc = docs
+        .open(namespace)
+        .await?
+        .with_context(|| format!("document namespace {namespace} is not local"))?;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+    set_collection_hash(store, &doc, author, "app.collection", app_hash).await?;
+    println!("updated app.collection: {app_hash}");
+    Ok(())
+}
+
+async fn set_doc_index_collection_entries(
+    repo_root: &Path,
+    store: &FsStore,
+    namespace_text: &str,
+    app_hash: Hash,
+    root_hash: Hash,
+    pages_hash: Hash,
+) -> Result<()> {
+    verify_collection(store, app_hash, "app").await?;
+    verify_collection(store, root_hash, "root page").await?;
+    verify_collection(store, pages_hash, "pages").await?;
+    let bottom_up_dir = runtime_dir(repo_root);
+    let docs_dir = bottom_up_dir.join(DOCS_DIR);
+    tokio::fs::create_dir_all(&docs_dir)
+        .await
+        .with_context(|| format!("creating {}", docs_dir.display()))?;
+
+    let endpoint_secret = load_or_create_endpoint_secret(&bottom_up_dir).await?;
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(endpoint_secret)
+        .bind()
+        .await
+        .context("binding Iroh endpoint")?;
+    let gossip = Gossip::builder().spawn(endpoint.clone());
+    let docs = Docs::persistent(docs_dir)
+        .spawn(endpoint.clone(), store.as_ref().clone(), gossip)
+        .await
+        .context("spawning Iroh docs protocol")?;
+    let namespace =
+        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+    let doc = docs
+        .open(namespace)
+        .await?
+        .with_context(|| format!("document namespace {namespace} is not local"))?;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+    set_collection_hash(store, &doc, author, "app.collection", app_hash).await?;
+    set_collection_hash(store, &doc, author, "root-page.collection", root_hash).await?;
+    set_collection_hash(store, &doc, author, "pages.collection", pages_hash).await?;
+    println!("updated document index entries for {namespace}");
     Ok(())
 }
 
@@ -621,7 +994,7 @@ async fn receive_doc_index(repo_root: &Path, listen: &str) -> Result<()> {
 }
 
 async fn start_receiver_node(repo_root: &Path) -> Result<ReceiverNode> {
-    let receiver_dir = repo_root.join("bottom_up").join(RECEIVER_DIR);
+    let receiver_dir = runtime_dir(repo_root).join(RECEIVER_DIR);
     let blobs_dir = receiver_dir.join("blobs");
     let docs_dir = receiver_dir.join("docs");
     for directory in [&receiver_dir, &blobs_dir, &docs_dir] {
@@ -773,7 +1146,8 @@ async fn handle_receiver_request(
     }
 
     if let Some(state) = load_receiver_import_state(&import_state_path).await? {
-        if method == "POST" && path == "/save-page" {
+        let presenter_path = tss_relative_path(&path);
+        if method == "POST" && is_document_edit_path(presenter_path) {
             if !state.write_ticket.unwrap_or(false) {
                 return write_async_http_response(
                     &mut stream,
@@ -783,7 +1157,14 @@ async fn handle_receiver_request(
                 )
                 .await;
             }
-            let response = save_receiver_page(&receiver, &import_state_path, state, &body).await;
+            let response = apply_receiver_document_edit(
+                &receiver,
+                &import_state_path,
+                state,
+                presenter_path,
+                &body,
+            )
+            .await;
             return match response {
                 Ok(body) => {
                     write_async_http_response(&mut stream, "200 OK", "application/json", &body)
@@ -808,7 +1189,7 @@ async fn handle_receiver_request(
                 .context("parsing persisted root page hash")?,
             Hash::from_str(&state.pages_collection_hash).context("parsing persisted pages hash")?,
             state.write_ticket.unwrap_or(false),
-            &path,
+            presenter_path,
         )
         .await;
         return match response {
@@ -847,8 +1228,33 @@ async fn handle_receiver_request(
     .await
 }
 
+fn tss_relative_path(path: &str) -> &str {
+    match path.strip_prefix("/tss") {
+        Some("") => "/",
+        Some(rest) => rest,
+        None => path,
+    }
+}
+
 async fn hydrate_doc_index_ticket(
     receiver: &ReceiverNode,
+    ticket_text: &str,
+    progress: &Arc<Mutex<ImportProgress>>,
+) -> Result<ReceiverImportState> {
+    hydrate_doc_index_ticket_into(
+        &receiver.store,
+        &receiver.endpoint,
+        &receiver.docs,
+        ticket_text,
+        progress,
+    )
+    .await
+}
+
+async fn hydrate_doc_index_ticket_into(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
     ticket_text: &str,
     progress: &Arc<Mutex<ImportProgress>>,
 ) -> Result<ReceiverImportState> {
@@ -864,8 +1270,7 @@ async fn hydrate_doc_index_ticket(
     if provider_ids.is_empty() {
         anyhow::bail!("doc ticket has no provider nodes");
     }
-    let doc = receiver
-        .docs
+    let doc = docs
         .import(ticket)
         .await
         .context("importing and syncing doc ticket")?;
@@ -879,7 +1284,7 @@ async fn hydrate_doc_index_ticket(
     let app_entry = wait_for_doc_entry(&doc, "app.collection").await?;
     let root_entry = wait_for_doc_entry(&doc, "root-page.collection").await?;
     let pages_entry = wait_for_doc_entry(&doc, "pages.collection").await?;
-    let downloader = receiver.store.downloader(&receiver.endpoint);
+    let downloader = store.downloader(endpoint);
 
     update_progress(
         progress,
@@ -888,7 +1293,7 @@ async fn hydrate_doc_index_ticket(
     )
     .await;
     download_hash(
-        &receiver.store,
+        store,
         &downloader,
         &provider_ids,
         "app.collection",
@@ -898,7 +1303,7 @@ async fn hydrate_doc_index_ticket(
     )
     .await?;
     let app_collection = load_downloaded_collection(
-        &receiver.store,
+        store,
         &downloader,
         &provider_ids,
         "app.collection",
@@ -915,7 +1320,7 @@ async fn hydrate_doc_index_ticket(
         )
         .await;
         download_hash(
-            &receiver.store,
+            store,
             &downloader,
             &provider_ids,
             name,
@@ -933,7 +1338,7 @@ async fn hydrate_doc_index_ticket(
     )
     .await;
     download_hash(
-        &receiver.store,
+        store,
         &downloader,
         &provider_ids,
         "pages.collection",
@@ -943,7 +1348,7 @@ async fn hydrate_doc_index_ticket(
     )
     .await?;
     let pages_collection = load_downloaded_collection(
-        &receiver.store,
+        store,
         &downloader,
         &provider_ids,
         "pages.collection",
@@ -969,7 +1374,7 @@ async fn hydrate_doc_index_ticket(
         )
         .await;
         download_hash(
-            &receiver.store,
+            store,
             &downloader,
             &provider_ids,
             page_name,
@@ -978,19 +1383,14 @@ async fn hydrate_doc_index_ticket(
             BlobFormat::HashSeq,
         )
         .await?;
-        let page_collection = load_downloaded_collection(
-            &receiver.store,
-            &downloader,
-            &provider_ids,
-            page_name,
-            *page_hash,
-        )
-        .await
-        .with_context(|| format!("loading {page_name} collection"))?;
+        let page_collection =
+            load_downloaded_collection(store, &downloader, &provider_ids, page_name, *page_hash)
+                .await
+                .with_context(|| format!("loading {page_name} collection"))?;
         for (entry_name, hash) in collection_entries(&page_collection) {
             if entry_name == "presentation.html" || entry_name.starts_with("images::") {
                 download_hash(
-                    &receiver.store,
+                    store,
                     &downloader,
                     &provider_ids,
                     &format!("{page_name}/{entry_name}"),
@@ -1018,7 +1418,7 @@ async fn hydrate_doc_index_ticket(
             .find_map(|(name, hash)| (name == "ckeditor.js").then_some(*hash))
         {
             download_hash(
-                &receiver.store,
+                store,
                 &downloader,
                 &provider_ids,
                 "ckeditor.js",
@@ -1038,7 +1438,7 @@ async fn hydrate_doc_index_ticket(
     }
 
     download_hash(
-        &receiver.store,
+        store,
         &downloader,
         &provider_ids,
         "root-page.collection",
@@ -1047,8 +1447,7 @@ async fn hydrate_doc_index_ticket(
         BlobFormat::HashSeq,
     )
     .await?;
-    receiver
-        .store
+    store
         .as_ref()
         .sync_db()
         .await
@@ -1104,17 +1503,25 @@ async fn load_receiver_import_state(path: &Path) -> Result<Option<ReceiverImport
     }
 }
 
-async fn save_receiver_page(
+fn is_document_edit_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/save-page"
+            | "/add-child-page"
+            | "/link-page"
+            | "/unlink-page"
+            | "/delete-page"
+            | "/rename-page"
+    )
+}
+
+async fn apply_receiver_document_edit(
     receiver: &ReceiverNode,
     import_state_path: &Path,
     mut state: ReceiverImportState,
+    endpoint: &str,
     body: &[u8],
 ) -> Result<Vec<u8>> {
-    let request: SavePageRequest =
-        serde_json::from_slice(body).context("parsing save page request")?;
-    if request.path.is_empty() {
-        anyhow::bail!("save request path is empty");
-    }
     let ticket_text = state
         .read_ticket
         .clone()
@@ -1134,6 +1541,76 @@ async fn save_receiver_page(
         .await
         .context("getting receiver default author")?;
 
+    let mutation = build_document_mutation(
+        &receiver.store,
+        &state.pages_collection_hash,
+        endpoint,
+        body,
+    )
+    .await?;
+    let previous_root_page_hash =
+        Hash::from_str(&state.root_page_collection_hash).context("parsing previous root hash")?;
+    publish_document_mutation(
+        &receiver.store,
+        &doc,
+        author,
+        previous_root_page_hash,
+        &mutation,
+    )
+    .await?;
+
+    let pages_collection = load_collection(&receiver.store, mutation.pages_hash, "rebuilt pages")
+        .await
+        .context("loading rebuilt pages collection")?;
+    state.root_page_collection_hash = mutation.root_page_hash.to_string();
+    state.pages_collection_hash = mutation.pages_hash.to_string();
+    state.page_count = collection_entries(&pages_collection)
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("page::"))
+        .count();
+    state.asset_count = count_pages_collection_assets(&receiver.store, &pages_collection).await;
+    persist_receiver_import_state(import_state_path, &state).await?;
+    receiver
+        .store
+        .as_ref()
+        .sync_db()
+        .await
+        .context("syncing receiver blob store after document edit")?;
+
+    serde_json::to_vec_pretty(&mutation.response).context("encoding document edit response")
+}
+
+async fn build_document_mutation(
+    store: &FsStore,
+    pages_collection_hash: &str,
+    endpoint: &str,
+    body: &[u8],
+) -> Result<DocumentMutation> {
+    match endpoint {
+        "/save-page" => build_save_page_mutation(store, pages_collection_hash, body).await,
+        "/add-child-page" => {
+            build_add_child_page_mutation(store, pages_collection_hash, body).await
+        }
+        "/link-page" => build_link_page_mutation(store, pages_collection_hash, body).await,
+        "/unlink-page" => {
+            build_unlink_page_mutation(store, pages_collection_hash, body, false).await
+        }
+        "/delete-page" => build_delete_page_mutation(store, pages_collection_hash, body).await,
+        "/rename-page" => build_rename_page_mutation(store, pages_collection_hash, body).await,
+        _ => anyhow::bail!("unknown document edit endpoint {endpoint}"),
+    }
+}
+
+async fn build_save_page_mutation(
+    store: &FsStore,
+    pages_collection_hash: &str,
+    body: &[u8],
+) -> Result<DocumentMutation> {
+    let request: SavePageRequest =
+        serde_json::from_slice(body).context("parsing save page request")?;
+    if request.path.is_empty() {
+        anyhow::bail!("save request path is empty");
+    }
     let mut changed_pages = Vec::new();
     let leaf = request.path.last().context("save request path is empty")?;
     let leaf_old_hash = Hash::from_str(&request.page_hash).context("parsing edited page hash")?;
@@ -1141,19 +1618,15 @@ async fn save_receiver_page(
         anyhow::bail!("save request path leaf does not match page_hash");
     }
     let presentation_hash = add_raw_blob(
-        &receiver.store,
+        store,
         Bytes::from(request.html.into_bytes()),
         "presentation.html",
     )
     .await?;
-    let leaf_new_hash = rebuild_page_collection(
-        &receiver.store,
-        leaf_old_hash,
-        Some(presentation_hash),
-        None,
-    )
-    .await
-    .context("rebuilding edited page collection")?;
+    let leaf_new_hash =
+        rebuild_page_collection(store, leaf_old_hash, Some(presentation_hash), None)
+            .await
+            .context("rebuilding edited page collection")?;
     changed_pages.push(PageHashChange {
         name: nonempty_name(&leaf.name, &request.page_name),
         old_hash: leaf_old_hash,
@@ -1166,7 +1639,7 @@ async fn save_receiver_page(
         let parent_old_hash =
             Hash::from_str(&parent.hash).context("parsing parent page collection hash")?;
         let parent_new_hash = rebuild_page_collection(
-            &receiver.store,
+            store,
             parent_old_hash,
             None,
             Some((&child_name, child_new_hash)),
@@ -1183,60 +1656,13 @@ async fn save_receiver_page(
     }
 
     let root_page_hash = child_new_hash;
-    let previous_root_page_hash =
-        Hash::from_str(&state.root_page_collection_hash).context("parsing previous root hash")?;
     let pages_hash = rebuild_pages_collection(
-        &receiver.store,
-        Hash::from_str(&state.pages_collection_hash).context("parsing pages collection hash")?,
+        store,
+        Hash::from_str(pages_collection_hash).context("parsing pages collection hash")?,
         &changed_pages,
     )
     .await
     .context("rebuilding pages collection")?;
-
-    set_doc_hash(
-        &receiver.store,
-        &doc,
-        author,
-        "last-root-page.collection",
-        previous_root_page_hash,
-    )
-    .await?;
-    set_doc_hash(
-        &receiver.store,
-        &doc,
-        author,
-        "root-page.collection",
-        root_page_hash,
-    )
-    .await?;
-    set_doc_hash(
-        &receiver.store,
-        &doc,
-        author,
-        "pages.collection",
-        pages_hash,
-    )
-    .await?;
-
-    let pages_collection = Collection::load(pages_hash, receiver.store.as_ref())
-        .await
-        .map_err(|error| anyhow::anyhow!(error))
-        .context("loading rebuilt pages collection")?;
-    state.root_page_collection_hash = root_page_hash.to_string();
-    state.pages_collection_hash = pages_hash.to_string();
-    state.page_count = collection_entries(&pages_collection)
-        .into_iter()
-        .filter(|(name, _)| name.starts_with("page::"))
-        .count();
-    state.asset_count = count_pages_collection_assets(&receiver.store, &pages_collection).await;
-    persist_receiver_import_state(import_state_path, &state).await?;
-    receiver
-        .store
-        .as_ref()
-        .sync_db()
-        .await
-        .context("syncing receiver blob store after save")?;
-
     let mut path = request.path.clone();
     for row in &mut path {
         if let Some(change) = changed_pages
@@ -1246,13 +1672,263 @@ async fn save_receiver_page(
             row.hash = change.new_hash.to_string();
         }
     }
-    let response = SavePageResponse {
-        page_collection_hash: leaf_new_hash.to_string(),
-        root_page_collection_hash: root_page_hash.to_string(),
-        pages_collection_hash: pages_hash.to_string(),
+    Ok(DocumentMutation {
+        root_page_hash,
+        pages_hash,
+        response: SavePageResponse {
+            page_collection_hash: leaf_new_hash.to_string(),
+            root_page_collection_hash: root_page_hash.to_string(),
+            pages_collection_hash: pages_hash.to_string(),
+            path,
+        },
+    })
+}
+
+async fn build_add_child_page_mutation(
+    store: &FsStore,
+    pages_collection_hash: &str,
+    body: &[u8],
+) -> Result<DocumentMutation> {
+    let request: NamedPathRequest =
+        serde_json::from_slice(body).context("parsing add child page request")?;
+    validate_page_name(&request.name)?;
+    let parent = request.path.last().context("add request path is empty")?;
+    let parent_old_hash = Hash::from_str(&parent.hash).context("parsing parent page hash")?;
+    let new_page_hash = create_empty_page_collection(store, &request.name).await?;
+    let (root_page_hash, mut path, changed_pages) = rebuild_path_after_current_page_change(
+        store,
+        &request.path,
+        parent_old_hash,
+        rebuild_page_collection_with_children(
+            store,
+            parent_old_hash,
+            None,
+            &[(request.name.clone(), new_page_hash)],
+            &[],
+        )
+        .await
+        .context("rebuilding parent with new child")?,
+    )
+    .await?;
+    let pages_hash = rebuild_pages_collection_edits(
+        store,
+        Hash::from_str(pages_collection_hash).context("parsing pages collection hash")?,
+        &changed_pages,
+        &[PageIndexEdit::upsert(&request.name, new_page_hash)],
+    )
+    .await?;
+    path.push(PagePathEntry {
+        name: request.name.clone(),
+        hash: new_page_hash.to_string(),
+    });
+    Ok(DocumentMutation::new(
+        new_page_hash,
+        root_page_hash,
+        pages_hash,
         path,
+    ))
+}
+
+async fn build_link_page_mutation(
+    store: &FsStore,
+    pages_collection_hash: &str,
+    body: &[u8],
+) -> Result<DocumentMutation> {
+    let request: LinkPageRequest =
+        serde_json::from_slice(body).context("parsing link page request")?;
+    validate_page_name(&request.name)?;
+    let linked_hash = Hash::from_str(&request.hash).context("parsing linked page hash")?;
+    load_collection(store, linked_hash, "linked page")
+        .await
+        .context("linked page collection is not local")?;
+    let parent = request.path.last().context("link request path is empty")?;
+    let parent_old_hash = Hash::from_str(&parent.hash).context("parsing parent page hash")?;
+    let parent_new_hash = rebuild_page_collection_with_children(
+        store,
+        parent_old_hash,
+        None,
+        &[(request.name.clone(), linked_hash)],
+        &[],
+    )
+    .await
+    .context("rebuilding parent with linked child")?;
+    let (root_page_hash, mut path, changed_pages) = rebuild_path_after_current_page_change(
+        store,
+        &request.path,
+        parent_old_hash,
+        parent_new_hash,
+    )
+    .await?;
+    let pages_hash = rebuild_pages_collection_edits(
+        store,
+        Hash::from_str(pages_collection_hash).context("parsing pages collection hash")?,
+        &changed_pages,
+        &[PageIndexEdit::upsert(&request.name, linked_hash)],
+    )
+    .await?;
+    path.push(PagePathEntry {
+        name: request.name.clone(),
+        hash: linked_hash.to_string(),
+    });
+    Ok(DocumentMutation::new(
+        linked_hash,
+        root_page_hash,
+        pages_hash,
+        path,
+    ))
+}
+
+async fn build_unlink_page_mutation(
+    store: &FsStore,
+    pages_collection_hash: &str,
+    body: &[u8],
+    remove_from_index: bool,
+) -> Result<DocumentMutation> {
+    let request: NamedPathRequest =
+        serde_json::from_slice(body).context("parsing unlink page request")?;
+    validate_page_name(&request.name)?;
+    let parent = request
+        .path
+        .last()
+        .context("unlink request path is empty")?;
+    let parent_old_hash = Hash::from_str(&parent.hash).context("parsing parent page hash")?;
+    let current = load_collection(store, parent_old_hash, "parent")
+        .await
+        .context("loading parent collection")?;
+    let removed_hash = collection_hash_by_name(&current, &format!("child::{}", request.name))
+        .context("parent has no child with that name")?;
+    let parent_new_hash = rebuild_page_collection_with_children(
+        store,
+        parent_old_hash,
+        None,
+        &[],
+        &[request.name.clone()],
+    )
+    .await
+    .context("rebuilding parent without child")?;
+    let (root_page_hash, path, changed_pages) = rebuild_path_after_current_page_change(
+        store,
+        &request.path,
+        parent_old_hash,
+        parent_new_hash,
+    )
+    .await?;
+    let page_edits = if remove_from_index {
+        vec![PageIndexEdit::remove(&request.name, removed_hash)]
+    } else {
+        Vec::new()
     };
-    serde_json::to_vec_pretty(&response).context("encoding save page response")
+    let pages_hash = rebuild_pages_collection_edits(
+        store,
+        Hash::from_str(pages_collection_hash).context("parsing pages collection hash")?,
+        &changed_pages,
+        &page_edits,
+    )
+    .await?;
+    Ok(DocumentMutation::new(
+        parent_new_hash,
+        root_page_hash,
+        pages_hash,
+        path,
+    ))
+}
+
+async fn build_delete_page_mutation(
+    store: &FsStore,
+    pages_collection_hash: &str,
+    body: &[u8],
+) -> Result<DocumentMutation> {
+    let request: DeletePageRequest =
+        serde_json::from_slice(body).context("parsing delete page request")?;
+    if request.path.len() < 2 {
+        anyhow::bail!("the root page cannot be deleted");
+    }
+    let leaf = request
+        .path
+        .last()
+        .context("delete request path is empty")?;
+    if leaf.hash != request.hash {
+        anyhow::bail!("delete request path leaf does not match hash");
+    }
+    let parent_path = request.path[..request.path.len() - 1].to_vec();
+    let unlink = NamedPathRequest {
+        path: parent_path,
+        name: leaf.name.clone(),
+    };
+    build_unlink_page_mutation(
+        store,
+        pages_collection_hash,
+        &serde_json::to_vec(&unlink).context("encoding unlink request")?,
+        true,
+    )
+    .await
+}
+
+async fn build_rename_page_mutation(
+    store: &FsStore,
+    pages_collection_hash: &str,
+    body: &[u8],
+) -> Result<DocumentMutation> {
+    let request: NamedPathRequest =
+        serde_json::from_slice(body).context("parsing rename page request")?;
+    validate_page_name(&request.name)?;
+    if request.path.is_empty() {
+        anyhow::bail!("rename request path is empty");
+    }
+    let leaf = request
+        .path
+        .last()
+        .context("rename request path is empty")?;
+    let leaf_hash = Hash::from_str(&leaf.hash).context("parsing renamed page hash")?;
+    let mut path = request.path.clone();
+    let previous_name = leaf.name.clone();
+    path.last_mut().expect("checked non-empty").name = request.name.clone();
+
+    let (root_page_hash, path, changed_pages) = if request.path.len() == 1 {
+        (leaf_hash, path, Vec::new())
+    } else {
+        let parent_path = request.path[..request.path.len() - 1].to_vec();
+        let parent = parent_path.last().context("rename parent path is empty")?;
+        let parent_old_hash = Hash::from_str(&parent.hash).context("parsing parent page hash")?;
+        let parent_new_hash = rebuild_page_collection_with_children(
+            store,
+            parent_old_hash,
+            None,
+            &[(request.name.clone(), leaf_hash)],
+            &[previous_name.clone()],
+        )
+        .await
+        .context("rebuilding parent with renamed child")?;
+        let (root_hash, mut parent_new_path, changed_pages) =
+            rebuild_path_after_current_page_change(
+                store,
+                &parent_path,
+                parent_old_hash,
+                parent_new_hash,
+            )
+            .await?;
+        parent_new_path.push(PagePathEntry {
+            name: request.name.clone(),
+            hash: leaf_hash.to_string(),
+        });
+        (root_hash, parent_new_path, changed_pages)
+    };
+    let pages_hash = rebuild_pages_collection_edits(
+        store,
+        Hash::from_str(pages_collection_hash).context("parsing pages collection hash")?,
+        &changed_pages,
+        &[
+            PageIndexEdit::remove(&previous_name, leaf_hash),
+            PageIndexEdit::upsert(&request.name, leaf_hash),
+        ],
+    )
+    .await?;
+    Ok(DocumentMutation::new(
+        leaf_hash,
+        root_page_hash,
+        pages_hash,
+        path,
+    ))
 }
 
 fn nonempty_name(preferred: &str, fallback: &str) -> String {
@@ -1290,21 +1966,46 @@ async fn rebuild_page_collection(
     presentation_hash: Option<Hash>,
     child_replacement: Option<(&str, Hash)>,
 ) -> Result<Hash> {
-    let current = Collection::load(current_hash, store.as_ref())
+    let upserts = child_replacement
+        .map(|(name, hash)| vec![(name.to_string(), hash)])
+        .unwrap_or_default();
+    rebuild_page_collection_with_children(store, current_hash, presentation_hash, &upserts, &[])
         .await
-        .map_err(|error| anyhow::anyhow!(error))
+}
+
+async fn rebuild_page_collection_with_children(
+    store: &FsStore,
+    current_hash: Hash,
+    presentation_hash: Option<Hash>,
+    child_upserts: &[(String, Hash)],
+    child_removals: &[String],
+) -> Result<Hash> {
+    let current = load_collection(store, current_hash, "current page")
+        .await
         .context("loading current page collection")?;
     let mut next = Collection::default();
     let mut replaced_presentation = false;
-    let mut replaced_child = false;
+    let mut replaced_children = HashSet::new();
+    let upsert_map = child_upserts
+        .iter()
+        .map(|(name, hash)| (name.as_str(), *hash))
+        .collect::<HashMap<_, _>>();
+    let removals = child_removals
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
     for (name, hash) in collection_entries(&current) {
         if name == "presentation.html" {
             next.push(name, presentation_hash.unwrap_or(hash));
             replaced_presentation = true;
-        } else if let Some((child_name, child_hash)) = child_replacement {
-            if name == format!("child::{child_name}") {
-                next.push(name, child_hash);
-                replaced_child = true;
+        } else if let Some(child_name) = name.strip_prefix("child::") {
+            let child_name = child_name.to_string();
+            if removals.contains(child_name.as_str()) {
+                continue;
+            }
+            if let Some(child_hash) = upsert_map.get(child_name.as_str()) {
+                next.push(name, *child_hash);
+                replaced_children.insert(child_name);
             } else {
                 next.push(name, hash);
             }
@@ -1317,12 +2018,73 @@ async fn rebuild_page_collection(
             next.push("presentation.html".to_string(), hash);
         }
     }
-    if let Some((child_name, child_hash)) = child_replacement {
-        if !replaced_child {
-            next.push(format!("child::{child_name}"), child_hash);
+    for (child_name, child_hash) in child_upserts {
+        if !replaced_children.contains(child_name) {
+            next.push(format!("child::{child_name}"), *child_hash);
         }
     }
     store_collection_hash(store, next, "page").await
+}
+
+async fn create_empty_page_collection(store: &FsStore, name: &str) -> Result<Hash> {
+    let html = format!("<h1>{}</h1><p></p>", escape_html(name));
+    let presentation_hash = add_raw_blob(
+        store,
+        Bytes::from(html.into_bytes()),
+        "new page presentation",
+    )
+    .await?;
+    let mut collection = Collection::default();
+    collection.push("presentation.html".to_string(), presentation_hash);
+    store_collection_hash(store, collection, "new page").await
+}
+
+async fn rebuild_path_after_current_page_change(
+    store: &FsStore,
+    path: &[PagePathEntry],
+    old_current_hash: Hash,
+    new_current_hash: Hash,
+) -> Result<(Hash, Vec<PagePathEntry>, Vec<PageHashChange>)> {
+    if path.is_empty() {
+        anyhow::bail!("request path is empty");
+    }
+    let current = path.last().context("request path is empty")?;
+    if current.hash != old_current_hash.to_string() {
+        anyhow::bail!("request path leaf does not match current page hash");
+    }
+    let mut changed_pages = vec![PageHashChange {
+        name: current.name.clone(),
+        old_hash: old_current_hash,
+        new_hash: new_current_hash,
+    }];
+    let mut new_path = path.to_vec();
+    new_path.last_mut().expect("checked non-empty").hash = new_current_hash.to_string();
+
+    let mut child_name = current.name.clone();
+    let mut child_new_hash = new_current_hash;
+    for index in (0..path.len() - 1).rev() {
+        let parent = &path[index];
+        let parent_old_hash =
+            Hash::from_str(&parent.hash).context("parsing ancestor page collection hash")?;
+        let parent_new_hash = rebuild_page_collection_with_children(
+            store,
+            parent_old_hash,
+            None,
+            &[(child_name.clone(), child_new_hash)],
+            &[],
+        )
+        .await
+        .with_context(|| format!("rebuilding ancestor page collection {}", parent.name))?;
+        changed_pages.push(PageHashChange {
+            name: parent.name.clone(),
+            old_hash: parent_old_hash,
+            new_hash: parent_new_hash,
+        });
+        new_path[index].hash = parent_new_hash.to_string();
+        child_name = parent.name.clone();
+        child_new_hash = parent_new_hash;
+    }
+    Ok((child_new_hash, new_path, changed_pages))
 }
 
 async fn rebuild_pages_collection(
@@ -1330,13 +2092,27 @@ async fn rebuild_pages_collection(
     pages_hash: Hash,
     changes: &[PageHashChange],
 ) -> Result<Hash> {
-    let current = Collection::load(pages_hash, store.as_ref())
+    rebuild_pages_collection_edits(store, pages_hash, changes, &[]).await
+}
+
+async fn rebuild_pages_collection_edits(
+    store: &FsStore,
+    pages_hash: Hash,
+    changes: &[PageHashChange],
+    edits: &[PageIndexEdit],
+) -> Result<Hash> {
+    let current = load_collection(store, pages_hash, "current pages")
         .await
-        .map_err(|error| anyhow::anyhow!(error))
         .context("loading current pages collection")?;
     let mut next = Collection::default();
     let mut applied = vec![false; changes.len()];
     for (name, hash) in collection_entries(&current) {
+        if edits
+            .iter()
+            .any(|edit| edit.removes(&name, hash) || edit.replaces_name(&name))
+        {
+            continue;
+        }
         let replacement = changes.iter().enumerate().find(|(_, change)| {
             name == format!("page::{}", change.name) || hash == change.old_hash
         });
@@ -1352,7 +2128,59 @@ async fn rebuild_pages_collection(
             next.push(format!("page::{}", change.name), change.new_hash);
         }
     }
+    let existing = collection_entries(&next)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<HashSet<_>>();
+    for edit in edits {
+        if let Some((name, hash)) = edit.upsert.as_ref() {
+            let entry_name = format!("page::{name}");
+            if !existing.contains(&entry_name) {
+                next.push(entry_name, *hash);
+            }
+        }
+    }
     store_collection_hash(store, next, "pages").await
+}
+
+async fn publish_document_mutation(
+    store: &FsStore,
+    doc: &iroh_docs::api::Doc,
+    author: iroh_docs::AuthorId,
+    previous_root_page_hash: Hash,
+    mutation: &DocumentMutation,
+) -> Result<()> {
+    set_doc_hash(
+        store,
+        doc,
+        author,
+        "last-root-page.collection",
+        previous_root_page_hash,
+    )
+    .await?;
+    set_doc_hash(
+        store,
+        doc,
+        author,
+        "root-page.collection",
+        mutation.root_page_hash,
+    )
+    .await?;
+    set_doc_hash(store, doc, author, "pages.collection", mutation.pages_hash).await
+}
+
+fn validate_page_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("page name is required");
+    }
+    if trimmed.eq_ignore_ascii_case("home") || trimmed.eq_ignore_ascii_case("up") {
+        anyhow::bail!("page name is reserved");
+    }
+    if trimmed.contains("::") {
+        anyhow::bail!("page name cannot contain ::");
+    }
+    Ok(())
 }
 
 async fn set_doc_hash(
@@ -1379,7 +2207,7 @@ async fn count_pages_collection_assets(store: &FsStore, pages_collection: &Colle
         if !name.starts_with("page::") {
             continue;
         }
-        if let Ok(collection) = Collection::load(hash, store.as_ref()).await {
+        if let Ok(collection) = load_collection(store, hash, &name).await {
             count += collection
                 .iter()
                 .filter(|(entry_name, _)| entry_name.starts_with("images::"))
@@ -1399,6 +2227,194 @@ fn spawn_receiver_live_sync(
             eprintln!("receiver live sync stopped: {error:?}");
         }
     });
+}
+
+fn spawn_provider_live_syncs(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    provider: ProviderInfo,
+    active_state: Option<Arc<Mutex<ProviderPresenterState>>>,
+) {
+    for (namespace, document) in provider.doc_namespace {
+        let ticket = document.read_ticket;
+        let store = store.clone();
+        let endpoint = endpoint.clone();
+        let docs = docs.clone();
+        let active_state = active_state.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                run_provider_live_sync(store, endpoint, docs, namespace, ticket, active_state).await
+            {
+                eprintln!("provider live sync stopped: {error:?}");
+            }
+        });
+    }
+}
+
+fn spawn_provider_live_sync(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    namespace: String,
+    ticket: String,
+    active_state: Option<Arc<Mutex<ProviderPresenterState>>>,
+) {
+    tokio::spawn(async move {
+        if let Err(error) =
+            run_provider_live_sync(store, endpoint, docs, namespace, ticket, active_state).await
+        {
+            eprintln!("provider live sync stopped: {error:?}");
+        }
+    });
+}
+
+async fn run_provider_live_sync(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    namespace: String,
+    ticket_text: String,
+    active_state: Option<Arc<Mutex<ProviderPresenterState>>>,
+) -> Result<()> {
+    let ticket = DocTicket::from_str(&ticket_text).context("parsing provider sync doc ticket")?;
+    let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+    if provider_ids.is_empty() {
+        anyhow::bail!("provider sync doc ticket has no provider nodes");
+    }
+    let is_write_ticket = matches!(ticket.capability, Capability::Write(_));
+    let doc = docs
+        .import(ticket)
+        .await
+        .context("joining provider live sync doc ticket")?;
+    sync_provider_doc_current_entries(
+        &store,
+        &endpoint,
+        &provider_ids,
+        &namespace,
+        &doc,
+        is_write_ticket,
+        active_state.as_ref(),
+    )
+    .await?;
+    let mut events = doc
+        .subscribe()
+        .await
+        .context("subscribing to provider doc")?;
+    println!("provider live sync subscribed to {namespace}");
+    while let Some(event) = events.next().await {
+        match event.context("reading provider doc live event")? {
+            LiveEvent::InsertRemote { entry, .. } => {
+                let key = std::str::from_utf8(entry.key())
+                    .context("remote doc entry key is not UTF-8")?;
+                if !matches!(
+                    key,
+                    "app.collection" | "root-page.collection" | "pages.collection"
+                ) {
+                    continue;
+                }
+                let hash = entry.content_hash();
+                if let Err(error) = sync_provider_doc_index_entry(
+                    &store,
+                    &endpoint,
+                    &provider_ids,
+                    &namespace,
+                    key,
+                    hash,
+                    is_write_ticket,
+                    active_state.as_ref(),
+                )
+                .await
+                {
+                    eprintln!("provider live sync failed for {key}: {error:?}");
+                }
+            }
+            LiveEvent::ContentReady { hash } => {
+                println!("provider live sync content ready {hash}");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn sync_provider_doc_current_entries(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    provider_ids: &[iroh::EndpointId],
+    namespace: &str,
+    doc: &iroh_docs::api::Doc,
+    include_editor: bool,
+    active_state: Option<&Arc<Mutex<ProviderPresenterState>>>,
+) -> Result<()> {
+    for key in ["app.collection", "root-page.collection", "pages.collection"] {
+        let entry = wait_for_doc_entry(doc, key).await?;
+        sync_provider_doc_index_entry(
+            store,
+            endpoint,
+            provider_ids,
+            namespace,
+            key,
+            entry.content_hash(),
+            include_editor,
+            active_state,
+        )
+        .await
+        .with_context(|| format!("hydrating current provider entry {key}"))?;
+    }
+    Ok(())
+}
+
+async fn sync_provider_doc_index_entry(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    provider_ids: &[iroh::EndpointId],
+    namespace: &str,
+    key: &str,
+    hash: Hash,
+    include_editor: bool,
+    active_state: Option<&Arc<Mutex<ProviderPresenterState>>>,
+) -> Result<()> {
+    println!("provider live sync {namespace} {key}: {hash}");
+    let downloader = store.downloader(endpoint);
+    match key {
+        "app.collection" => {
+            hydrate_app_collection_hash(store, &downloader, provider_ids, hash, include_editor)
+                .await?;
+            if let Some(active_state) = active_state {
+                let mut state = active_state.lock().await;
+                if state.namespace.to_string() == namespace {
+                    state.app_hash = hash;
+                }
+            }
+        }
+        "root-page.collection" => {
+            hydrate_page_collection_hash(store, &downloader, provider_ids, key, hash).await?;
+            if let Some(active_state) = active_state {
+                let mut state = active_state.lock().await;
+                if state.namespace.to_string() == namespace {
+                    state.root_hash = hash;
+                }
+            }
+        }
+        "pages.collection" => {
+            hydrate_pages_collection_hash(store, &downloader, provider_ids, "", hash).await?;
+            if let Some(active_state) = active_state {
+                let mut state = active_state.lock().await;
+                if state.namespace.to_string() == namespace {
+                    state.pages_hash = hash;
+                }
+            }
+        }
+        _ => {}
+    }
+    store
+        .as_ref()
+        .sync_db()
+        .await
+        .context("syncing provider blob store after live update")?;
+    println!("provider live sync hydrated {namespace} {key}: {hash}");
+    Ok(())
 }
 
 async fn run_receiver_live_sync(
@@ -1639,14 +2655,14 @@ async fn hydrate_pages_collection_hash(
         new_pages_hash,
     )
     .await?;
-    let old_page_entries = match Hash::from_str(old_pages_hash) {
-        Ok(old_hash) => match Collection::load(old_hash, store.as_ref()).await {
+    let old_page_entries = match parse_optional_hash(old_pages_hash, "old pages.collection hash")? {
+        Some(old_hash) => match load_collection(store, old_hash, "old pages.collection").await {
             Ok(collection) => collection_entries(&collection)
                 .into_iter()
                 .collect::<std::collections::HashMap<_, _>>(),
             Err(_) => std::collections::HashMap::new(),
         },
-        Err(_) => std::collections::HashMap::new(),
+        None => std::collections::HashMap::new(),
     };
     let page_entries = collection_entries(&new_pages_collection)
         .into_iter()
@@ -1655,7 +2671,7 @@ async fn hydrate_pages_collection_hash(
     let mut asset_count = 0usize;
     for (page_name, page_hash) in &page_entries {
         if old_page_entries.get(page_name) == Some(page_hash) {
-            if let Ok(collection) = Collection::load(*page_hash, store.as_ref()).await {
+            if let Ok(collection) = load_collection(store, *page_hash, page_name).await {
                 asset_count += collection
                     .iter()
                     .filter(|(name, _)| name.starts_with("images::"))
@@ -1788,10 +2804,56 @@ async fn load_downloaded_collection(
         BlobFormat::Raw,
     )
     .await?;
-    Collection::load(root, store.as_ref())
+    load_collection(store, root, label).await
+}
+
+async fn load_collection(store: &FsStore, root: Hash, label: &str) -> Result<Collection> {
+    let mut collection = Collection::default();
+    for (name, hash) in load_collection_entries(store, root, label).await? {
+        collection.push(name, hash);
+    }
+    Ok(collection)
+}
+
+async fn load_collection_entries(
+    store: &FsStore,
+    root: Hash,
+    label: &str,
+) -> Result<Vec<(String, Hash)>> {
+    let root_bytes = store
+        .get_bytes(root)
         .await
+        .with_context(|| format!("reading {label} collection root {root}"))?;
+    let hash_seq = HashSeq::try_from(root_bytes)
         .map_err(|error| anyhow::anyhow!(error))
-        .with_context(|| format!("decoding {label} collection"))
+        .with_context(|| format!("parsing {label} collection hash sequence"))?;
+    let hashes = hash_seq.iter().collect::<Vec<_>>();
+    let meta_hash = hashes
+        .first()
+        .copied()
+        .with_context(|| format!("{label} collection hash sequence is empty"))?;
+    let meta_bytes = store
+        .get_bytes(meta_hash)
+        .await
+        .with_context(|| format!("reading {label} collection metadata {meta_hash}"))?;
+    let meta: StoredCollectionMeta = postcard::from_bytes(&meta_bytes)
+        .map_err(|error| anyhow::anyhow!(error))
+        .with_context(|| format!("decoding {label} collection metadata"))?;
+    if meta.header != *Collection::HEADER {
+        anyhow::bail!("{label} collection has invalid metadata header");
+    }
+    if meta.names.len() + 1 != hashes.len() {
+        anyhow::bail!(
+            "{label} collection names/hash count mismatch: {} names, {} hashes",
+            meta.names.len(),
+            hashes.len()
+        );
+    }
+    Ok(meta
+        .names
+        .into_iter()
+        .zip(hashes.into_iter().skip(1))
+        .collect())
 }
 
 fn collection_entries(collection: &Collection) -> Vec<(String, Hash)> {
@@ -1801,9 +2863,25 @@ fn collection_entries(collection: &Collection) -> Vec<(String, Hash)> {
         .collect()
 }
 
+fn parse_optional_hash(value: &str, label: &str) -> Result<Option<Hash>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        anyhow::bail!("{label} is not a 64-character hex hash");
+    }
+    Hash::from_str(value)
+        .map(Some)
+        .with_context(|| format!("parsing {label}"))
+}
+
 async fn serve_presenter_until_ctrl_c(
     store: FsStore,
     state: Arc<Mutex<ProviderPresenterState>>,
+    provider_path: PathBuf,
+    endpoint: Endpoint,
+    docs: Docs,
     doc: iroh_docs::api::Doc,
     author: iroh_docs::AuthorId,
     listen: &'static str,
@@ -1824,10 +2902,16 @@ async fn serve_presenter_until_ctrl_c(
                 let request_store = store.clone();
                 let request_state = state.clone();
                 let request_doc = doc.clone();
+                let request_provider_path = provider_path.clone();
+                let request_endpoint = endpoint.clone();
+                let request_docs = docs.clone();
                 tokio::spawn(async move {
                     if let Err(error) = handle_async_presenter_request(
                         request_store,
                         request_state,
+                        request_provider_path,
+                        request_endpoint,
+                        request_docs,
                         request_doc,
                         author,
                         stream,
@@ -1845,9 +2929,179 @@ async fn serve_presenter_until_ctrl_c(
     Ok(())
 }
 
+async fn serve_empty_host_until_ctrl_c(
+    store: FsStore,
+    provider_path: PathBuf,
+    endpoint: Endpoint,
+    docs: Docs,
+    listen: &'static str,
+) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("binding {listen}"))?;
+    loop {
+        tokio::select! {
+            result = listener.accept() => {
+                let (stream, _) = result.context("accepting HTTP host connection")?;
+                let request_store = store.clone();
+                let request_provider_path = provider_path.clone();
+                let request_endpoint = endpoint.clone();
+                let request_docs = docs.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = handle_empty_host_request(
+                        request_store,
+                        request_provider_path,
+                        request_endpoint,
+                        request_docs,
+                        stream,
+                    ).await {
+                        eprintln!("host request failed: {error:?}");
+                    }
+                });
+            }
+            result = tokio::signal::ctrl_c() => {
+                result.context("waiting for Ctrl-C")?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_empty_host_request(
+    store: FsStore,
+    provider_path: PathBuf,
+    endpoint: Endpoint,
+    docs: Docs,
+    stream: tokio::net::TcpStream,
+) -> Result<()> {
+    let mut reader = TokioBufReader::new(stream);
+    let mut request_line = String::new();
+    reader
+        .read_line(&mut request_line)
+        .await
+        .context("reading host request line")?;
+    let mut request_parts = request_line.split_whitespace();
+    let method = request_parts.next().unwrap_or("GET").to_string();
+    let path = request_parts
+        .next()
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .to_string();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .await
+            .context("reading host header")?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(value) = trimmed
+            .strip_prefix("Content-Length:")
+            .or_else(|| trimmed.strip_prefix("content-length:"))
+        {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body)
+            .await
+            .context("reading host request body")?;
+    }
+    let mut stream = reader.into_inner();
+
+    if (method == "GET" || method == "HEAD") && (path == "/" || path == "/tss" || path == "/tss/") {
+        let provider = load_provider_info(&provider_path).await?;
+        return write_async_http_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            landing_page(&provider).as_bytes(),
+        )
+        .await;
+    }
+
+    if method == "POST" && path == "/import" {
+        let response =
+            import_provider_document_ticket(&store, &endpoint, &docs, &provider_path, &body).await;
+        return match response {
+            Ok(location) => write_async_redirect(&mut stream, &location).await,
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+
+    if method == "GET" || method == "HEAD" {
+        if let Some((name, suffix)) = named_document_path(&path) {
+            let provider = load_provider_info(&provider_path).await?;
+            let namespace = resolve_document_name(&provider, name)?;
+            let location = format!("/documents/{namespace}{suffix}");
+            return write_async_redirect(&mut stream, &location).await;
+        }
+    }
+
+    let Some((route_namespace, document_path)) = document_route_path(&path) else {
+        return write_async_http_response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found\n",
+        )
+        .await;
+    };
+    let presenter_state = load_presenter_state_for_namespace(&docs, route_namespace).await?;
+    let provider = load_provider_info(&provider_path).await?;
+    let can_write = provider
+        .doc_namespace
+        .get(route_namespace)
+        .and_then(|doc| doc.write_ticket.as_ref())
+        .is_some();
+    let response = route_presenter_request(
+        &store,
+        presenter_state.app_hash,
+        presenter_state.root_hash,
+        presenter_state.pages_hash,
+        can_write,
+        document_path,
+    )
+    .await;
+    match response {
+        Ok((status, content_type, body)) => {
+            write_async_http_response(&mut stream, status, content_type, &body).await
+        }
+        Err(error) => {
+            let body = format!("{}\n", error);
+            write_async_http_response(
+                &mut stream,
+                "500 Internal Server Error",
+                "text/plain; charset=utf-8",
+                body.as_bytes(),
+            )
+            .await
+        }
+    }
+}
+
 async fn handle_async_presenter_request(
     store: FsStore,
     state: Arc<Mutex<ProviderPresenterState>>,
+    provider_path: PathBuf,
+    endpoint: Endpoint,
+    docs: Docs,
     doc: iroh_docs::api::Doc,
     author: iroh_docs::AuthorId,
     stream: tokio::net::TcpStream,
@@ -1892,9 +3146,68 @@ async fn handle_async_presenter_request(
             .context("reading async request body")?;
     }
     let mut stream = reader.into_inner();
+    let namespace = {
+        let state = state.lock().await;
+        state.namespace.to_string()
+    };
 
-    if method == "POST" && path == "/save-page" {
-        let response = save_provider_page(&store, state.clone(), &doc, author, &body).await;
+    if (method == "GET" || method == "HEAD") && path == "/" {
+        let provider = load_provider_info(&provider_path).await?;
+        return write_async_http_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            landing_page(&provider).as_bytes(),
+        )
+        .await;
+    }
+
+    if method == "POST" && path == "/import" {
+        let response =
+            import_provider_document_ticket(&store, &endpoint, &docs, &provider_path, &body).await;
+        return match response {
+            Ok(location) => write_async_redirect(&mut stream, &location).await,
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+
+    if method == "GET" || method == "HEAD" {
+        if let Some((name, suffix)) = named_document_path(&path) {
+            let provider = load_provider_info(&provider_path).await?;
+            let namespace = resolve_document_name(&provider, name)?;
+            let location = format!("/documents/{namespace}{suffix}");
+            return write_async_redirect(&mut stream, &location).await;
+        }
+    }
+
+    if (method == "GET" || method == "HEAD") && (path == "/tss" || path == "/tss/") {
+        let location = format!("/documents/{namespace}/");
+        return write_async_redirect(&mut stream, &location).await;
+    }
+
+    let Some((route_namespace, document_path)) = document_route_path(&path) else {
+        return write_async_http_response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found\n",
+        )
+        .await;
+    };
+
+    if method == "POST" && is_document_edit_path(document_path) && route_namespace == namespace {
+        let response =
+            apply_provider_document_edit(&store, state.clone(), &doc, author, document_path, &body)
+                .await;
         return match response {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
@@ -1912,14 +3225,30 @@ async fn handle_async_presenter_request(
         };
     }
 
-    let state = state.lock().await;
+    let presenter_state = if route_namespace == namespace {
+        let state = state.lock().await;
+        ProviderPresenterState {
+            namespace: state.namespace,
+            app_hash: state.app_hash,
+            root_hash: state.root_hash,
+            pages_hash: state.pages_hash,
+        }
+    } else {
+        load_presenter_state_for_namespace(&docs, route_namespace).await?
+    };
+    let provider = load_provider_info(&provider_path).await?;
+    let can_write = provider
+        .doc_namespace
+        .get(route_namespace)
+        .and_then(|doc| doc.write_ticket.as_ref())
+        .is_some();
     let response = route_presenter_request(
         &store,
-        state.app_hash,
-        state.root_hash,
-        state.pages_hash,
-        true,
-        &path,
+        presenter_state.app_hash,
+        presenter_state.root_hash,
+        presenter_state.pages_hash,
+        can_write,
+        document_path,
     )
     .await;
     match response {
@@ -1939,110 +3268,35 @@ async fn handle_async_presenter_request(
     }
 }
 
-async fn save_provider_page(
+async fn apply_provider_document_edit(
     store: &FsStore,
     state: Arc<Mutex<ProviderPresenterState>>,
     doc: &iroh_docs::api::Doc,
     author: iroh_docs::AuthorId,
+    endpoint: &str,
     body: &[u8],
 ) -> Result<Vec<u8>> {
-    let request: SavePageRequest =
-        serde_json::from_slice(body).context("parsing provider save page request")?;
-    if request.path.is_empty() {
-        anyhow::bail!("save request path is empty");
-    }
-
-    let mut changed_pages = Vec::new();
-    let leaf = request.path.last().context("save request path is empty")?;
-    let leaf_old_hash = Hash::from_str(&request.page_hash).context("parsing edited page hash")?;
-    if leaf.hash != request.page_hash {
-        anyhow::bail!("save request path leaf does not match page_hash");
-    }
-    let presentation_hash = add_raw_blob(
-        store,
-        Bytes::from(request.html.into_bytes()),
-        "presentation.html",
-    )
-    .await?;
-    let leaf_new_hash =
-        rebuild_page_collection(store, leaf_old_hash, Some(presentation_hash), None)
-            .await
-            .context("rebuilding edited provider page collection")?;
-    changed_pages.push(PageHashChange {
-        name: nonempty_name(&leaf.name, &request.page_name),
-        old_hash: leaf_old_hash,
-        new_hash: leaf_new_hash,
-    });
-
-    let mut child_name = nonempty_name(&leaf.name, &request.page_name);
-    let mut child_new_hash = leaf_new_hash;
-    for parent in request.path[..request.path.len() - 1].iter().rev() {
-        let parent_old_hash =
-            Hash::from_str(&parent.hash).context("parsing parent page collection hash")?;
-        let parent_new_hash = rebuild_page_collection(
-            store,
-            parent_old_hash,
-            None,
-            Some((&child_name, child_new_hash)),
-        )
-        .await
-        .with_context(|| format!("rebuilding provider parent page collection {}", parent.name))?;
-        changed_pages.push(PageHashChange {
-            name: parent.name.clone(),
-            old_hash: parent_old_hash,
-            new_hash: parent_new_hash,
-        });
-        child_name = parent.name.clone();
-        child_new_hash = parent_new_hash;
-    }
-
-    let root_page_hash = child_new_hash;
     let (previous_root_page_hash, previous_pages_hash) = {
         let state = state.lock().await;
         (state.root_hash, state.pages_hash)
     };
-    let pages_hash = rebuild_pages_collection(store, previous_pages_hash, &changed_pages)
-        .await
-        .context("rebuilding provider pages collection")?;
-
-    set_doc_hash(
-        store,
-        doc,
-        author,
-        "last-root-page.collection",
-        previous_root_page_hash,
-    )
-    .await?;
-    set_doc_hash(store, doc, author, "root-page.collection", root_page_hash).await?;
-    set_doc_hash(store, doc, author, "pages.collection", pages_hash).await?;
+    let mutation =
+        build_document_mutation(store, &previous_pages_hash.to_string(), endpoint, body).await?;
+    publish_document_mutation(store, doc, author, previous_root_page_hash, &mutation).await?;
     store
         .as_ref()
         .sync_db()
         .await
-        .context("syncing provider blob store after save")?;
+        .context("syncing provider blob store after document edit")?;
 
     {
         let mut state = state.lock().await;
-        state.root_hash = root_page_hash;
-        state.pages_hash = pages_hash;
+        state.root_hash = mutation.root_page_hash;
+        state.pages_hash = mutation.pages_hash;
     }
 
-    let mut path = request.path.clone();
-    for row in &mut path {
-        if let Some(change) = changed_pages
-            .iter()
-            .find(|change| row.hash == change.old_hash.to_string() || row.name == change.name)
-        {
-            row.hash = change.new_hash.to_string();
-        }
-    }
-    let response = SavePageResponse {
-        page_collection_hash: leaf_new_hash.to_string(),
-        root_page_collection_hash: root_page_hash.to_string(),
-        pages_collection_hash: pages_hash.to_string(),
-        path,
-    };
-    serde_json::to_vec_pretty(&response).context("encoding provider save page response")
+    serde_json::to_vec_pretty(&mutation.response)
+        .context("encoding provider document edit response")
 }
 
 async fn write_async_http_response(
@@ -2075,6 +3329,134 @@ async fn write_async_http_response(
         .write_all(body)
         .await
         .context("writing async response body")
+}
+
+async fn write_async_redirect(stream: &mut tokio::net::TcpStream, location: &str) -> Result<()> {
+    let body = format!("see {location}\n");
+    let headers = format!(
+        "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(headers.as_bytes())
+        .await
+        .context("writing redirect headers")?;
+    stream
+        .write_all(body.as_bytes())
+        .await
+        .context("writing redirect body")
+}
+
+fn document_route_path(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/documents/")?;
+    let Some((namespace, suffix)) = rest.split_once('/') else {
+        return Some((rest, "/"));
+    };
+    if namespace.is_empty() {
+        return None;
+    }
+    Some((
+        namespace,
+        &rest[namespace.len()..namespace.len() + suffix.len() + 1],
+    ))
+}
+
+async fn load_presenter_state_for_namespace(
+    docs: &Docs,
+    namespace_text: &str,
+) -> Result<ProviderPresenterState> {
+    let namespace =
+        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+    let doc = docs
+        .open(namespace)
+        .await?
+        .with_context(|| format!("document namespace {namespace} is not local"))?;
+    Ok(ProviderPresenterState {
+        namespace,
+        app_hash: get_doc_entry_hash(&doc, "app.collection").await?,
+        root_hash: get_doc_entry_hash(&doc, "root-page.collection").await?,
+        pages_hash: get_doc_entry_hash(&doc, "pages.collection").await?,
+    })
+}
+
+async fn get_doc_entry_hash(doc: &iroh_docs::api::Doc, key: &'static str) -> Result<Hash> {
+    let entry = doc
+        .get_one(Query::single_latest_per_key().key_exact(key))
+        .await
+        .with_context(|| format!("querying doc entry {key}"))?
+        .with_context(|| format!("document has no {key} entry"))?;
+    Ok(entry.content_hash())
+}
+
+fn named_document_path(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/document/")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let Some((name, _)) = rest.split_once('/') else {
+        return Some((rest, "/"));
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, path.strip_prefix(&format!("/document/{name}"))?))
+}
+
+fn resolve_document_name(provider: &ProviderInfo, name: &str) -> Result<String> {
+    let matches = provider
+        .doc_namespace
+        .iter()
+        .filter_map(|(namespace, doc)| (doc.name == name).then_some(namespace.clone()))
+        .collect::<Vec<_>>();
+    match matches.len() {
+        1 => Ok(matches[0].clone()),
+        0 => anyhow::bail!("no document named {name}"),
+        _ => anyhow::bail!("document name {name} is ambiguous"),
+    }
+}
+
+async fn import_provider_document_ticket(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    provider_path: &Path,
+    body: &[u8],
+) -> Result<String> {
+    let ticket = form_value(body, "ticket").context("POST /import requires ticket")?;
+    let requested_name = form_value(body, "name").unwrap_or_default();
+    let progress = Arc::new(Mutex::new(ImportProgress::default()));
+    let state = hydrate_doc_index_ticket_into(store, endpoint, docs, &ticket, &progress).await?;
+    let namespace = state.doc_namespace.clone();
+    let name = if requested_name.trim().is_empty() {
+        format!("document-{}", &namespace[..namespace.len().min(12)])
+    } else {
+        requested_name.trim().to_string()
+    };
+
+    let mut provider = load_provider_info(provider_path).await?;
+    provider.doc_namespace.insert(
+        namespace.clone(),
+        ProviderDocumentInfo {
+            name,
+            read_ticket: ticket.clone(),
+            write_ticket: state.write_ticket.unwrap_or(false).then_some(ticket),
+        },
+    );
+    persist_provider_info(provider_path, &provider).await?;
+    let read_ticket = provider
+        .doc_namespace
+        .get(&namespace)
+        .map(|doc| doc.read_ticket.clone())
+        .context("imported document missing from provider info")?;
+    spawn_provider_live_sync(
+        store.clone(),
+        endpoint.clone(),
+        docs.clone(),
+        namespace.clone(),
+        read_ticket,
+        None,
+    );
+    Ok(format!("/documents/{namespace}/"))
 }
 
 fn onboarding_page() -> String {
@@ -2202,23 +3584,24 @@ async fn set_collection_hash(
     Ok(())
 }
 
-async fn open_or_create_doc_index(
-    docs: &Docs,
-    active_doc_path: &Path,
-) -> Result<iroh_docs::api::Doc> {
-    if let Ok(namespace) = tokio::fs::read_to_string(active_doc_path).await {
-        let namespace = iroh_docs::NamespaceId::from_str(namespace.trim())
-            .context("invalid namespace in doc index file")?;
-        return docs
-            .open(namespace)
-            .await?
-            .context("persisted doc index could not be opened");
-    }
-    let doc = docs.create().await.context("creating doc index")?;
-    tokio::fs::write(active_doc_path, doc.id().to_string())
+async fn doc_hash_or_initialize(
+    store: &FsStore,
+    doc: &iroh_docs::api::Doc,
+    author: iroh_docs::AuthorId,
+    key: &'static str,
+    default_hash: Hash,
+) -> Result<Hash> {
+    if let Some(entry) = doc
+        .get_one(Query::single_latest_per_key().key_exact(key))
         .await
-        .with_context(|| format!("writing {}", active_doc_path.display()))?;
-    Ok(doc)
+        .with_context(|| format!("querying doc entry {key}"))?
+    {
+        let hash = entry.content_hash();
+        println!("{key}: existing {hash}");
+        return Ok(hash);
+    }
+    set_collection_hash(store, doc, author, key, default_hash).await?;
+    Ok(default_hash)
 }
 
 async fn load_or_create_endpoint_secret(bottom_up_dir: &Path) -> Result<SecretKey> {
@@ -2248,11 +3631,75 @@ async fn load_or_create_endpoint_secret(bottom_up_dir: &Path) -> Result<SecretKe
     }
 }
 
-async fn persist_doc_index_provider(path: &Path, provider: &DocIndexProviderInfo) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(provider).context("encoding doc index provider info")?;
+async fn load_provider_info(path: &Path) -> Result<ProviderInfo> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(provider) => Ok(provider),
+            Err(error) => {
+                eprintln!(
+                    "ignoring provider info with unsupported shape at {}: {error}",
+                    path.display()
+                );
+                Ok(ProviderInfo::default())
+            }
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(ProviderInfo::default()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+async fn persist_provider_info(path: &Path, provider: &ProviderInfo) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(provider).context("encoding provider info")?;
     tokio::fs::write(path, bytes)
         .await
         .with_context(|| format!("writing {}", path.display()))
+}
+
+fn landing_page(provider: &ProviderInfo) -> String {
+    let mut rows = String::new();
+    for (namespace, doc) in &provider.doc_namespace {
+        rows.push_str(&format!(
+            r#"<li><a href="/documents/{}/">{}</a><br><code>{}</code></li>"#,
+            escape_html(namespace),
+            escape_html(&doc.name),
+            escape_html(namespace)
+        ));
+    }
+    if rows.is_empty() {
+        rows.push_str("<li>No local documents are currently advertised.</li>");
+    }
+    format!(
+        r#"<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>bottom_up documents</title>
+  <style>
+    body {{ font-family: system-ui, sans-serif; margin: 2rem; max-width: 70rem; }}
+    li {{ margin: 0 0 1rem; }}
+    code {{ overflow-wrap: anywhere; }}
+  </style>
+</head>
+<body>
+  <h1>Documents</h1>
+  <ul>{rows}</ul>
+  <h2>Add Document</h2>
+  <form method="post" action="/import">
+    <p>
+      <label for="documentName">Name</label><br>
+      <input id="documentName" name="name" type="text" placeholder="document name">
+    </p>
+    <p>
+      <label for="ticket">Document ticket</label><br>
+      <textarea id="ticket" name="ticket" rows="6" style="box-sizing:border-box;width:100%;"></textarea>
+    </p>
+    <button type="submit">Import document</button>
+  </form>
+</body>
+</html>
+"#
+    )
 }
 
 async fn handle_presenter_request(
@@ -2306,7 +3753,7 @@ async fn route_presenter_request(
     can_write: bool,
     path: &str,
 ) -> Result<(&'static str, &'static str, Vec<u8>)> {
-    if path == "/" || path == "/tss" {
+    if path == "/tss" {
         return Ok((
             "302 Found",
             "text/plain; charset=utf-8",
@@ -2328,7 +3775,7 @@ async fn route_presenter_request(
     }
     if let Some(hash) = path.strip_prefix("/collection/") {
         let hash = Hash::from_str(hash).context("parsing collection hash")?;
-        let collection = Collection::load(hash, store.as_ref())
+        let collection = load_collection(store, hash, "requested")
             .await
             .with_context(|| format!("loading collection {hash}"))?;
         let response = CollectionResponse {
@@ -2353,15 +3800,15 @@ async fn route_presenter_request(
         let bytes = store.get_bytes(hash).await.context("reading blob")?;
         return Ok(("200 OK", mime_for_name(name), bytes.to_vec()));
     }
-    if path == "/tss/" || path == "/tss/index.html" {
+    if path == "/" || path == "/index.html" || path == "/tss/" || path == "/tss/index.html" {
         return app_collection_entry(store, app_hash, "index.html", "text/html; charset=utf-8")
             .await;
     }
-    if path == "/tss/styles.css" {
+    if path == "/styles.css" || path == "/tss/styles.css" {
         return app_collection_entry(store, app_hash, "styles.css", "text/css; charset=utf-8")
             .await;
     }
-    if path == "/tss/client.js" {
+    if path == "/client.js" || path == "/tss/client.js" {
         return app_collection_entry(
             store,
             app_hash,
@@ -2370,7 +3817,7 @@ async fn route_presenter_request(
         )
         .await;
     }
-    if path == "/tss/ckeditor.js" {
+    if path == "/ckeditor.js" || path == "/tss/ckeditor.js" {
         return app_collection_entry(
             store,
             app_hash,
@@ -2392,7 +3839,7 @@ async fn app_collection_entry(
     name: &str,
     content_type: &'static str,
 ) -> Result<(&'static str, &'static str, Vec<u8>)> {
-    let collection = Collection::load(app_hash, store.as_ref())
+    let collection = load_collection(store, app_hash, "app")
         .await
         .context("loading app collection")?;
     let hash = collection_hash_by_name(&collection, name)?;
@@ -2458,7 +3905,7 @@ fn mime_for_name(name: &str) -> &'static str {
 }
 
 async fn verify_collection(store: &FsStore, hash: Hash, label: &str) -> Result<()> {
-    let loaded = Collection::load(hash, store.as_ref())
+    let loaded = load_collection(store, hash, label)
         .await
         .with_context(|| format!("loading {label} collection by hash"))?;
     println!("loaded {label} collection entries:");
@@ -2480,238 +3927,10 @@ fn repo_root() -> Result<PathBuf> {
         .context("bottom_up has no parent repo directory")
 }
 
-async fn add_file(
-    store: &FsStore,
-    collection: &mut Collection,
-    name: &str,
-    path: PathBuf,
-) -> Result<()> {
-    let bytes = tokio::fs::read(&path)
-        .await
-        .with_context(|| format!("reading {}", path.display()))?;
-    add_bytes(store, collection, name, Bytes::from(bytes)).await
-}
-
-async fn add_url(
-    store: &FsStore,
-    collection: &mut Collection,
-    name: &str,
-    url: &str,
-) -> Result<()> {
-    let response = reqwest::get(url)
-        .await
-        .with_context(|| format!("fetching {url}"))?
-        .error_for_status()
-        .with_context(|| format!("fetching {url}"))?;
-    let bytes = response
-        .bytes()
-        .await
-        .with_context(|| format!("reading response body from {url}"))?;
-    add_bytes(store, collection, name, bytes).await
-}
-
-async fn add_bytes(
-    store: &FsStore,
-    collection: &mut Collection,
-    name: &str,
-    bytes: Bytes,
-) -> Result<()> {
-    let size = bytes.len();
-    println!("adding {name}: {size} bytes");
-    let tag = store
-        .add_bytes(bytes)
-        .temp_tag()
-        .await
-        .with_context(|| format!("adding {name} to blob store"))?;
-    store
-        .tags()
-        .create(HashAndFormat::from(tag.hash()))
-        .await
-        .with_context(|| format!("tagging {name} blob"))?;
-    collection.push(name.to_string(), tag.hash());
-    println!("added {name}: {} ({size} bytes)", tag.hash());
-    Ok(())
-}
-
-async fn store_page_tree(
-    store: &FsStore,
-    pages_collection: &mut Collection,
-    page_names: &mut HashSet<String>,
-    namespace: &str,
-    fallback_name: &str,
-    depth: usize,
-) -> Result<Hash> {
-    let version = fetch_json::<PageVersion>(&format!(
-        "{TSS_BASE_URL}/tss-docs/{namespace}/version/current.json"
-    ))
-    .await
-    .with_context(|| format!("fetching version for {namespace}"))?;
-    let page_name = version
-        .col_name
-        .unwrap_or_else(|| fallback_name.to_string());
-    if !page_names.insert(page_name.clone()) {
-        anyhow::bail!(
-            "duplicate TSS page name {page_name:?}; pages collection expects unique names"
-        );
-    }
-    let children = fetch_json::<PageChildren>(&format!(
-        "{TSS_BASE_URL}/tss-docs/{namespace}/children.json"
-    ))
-    .await
-    .with_context(|| format!("fetching children for {namespace}"))?;
-
-    let mut child_hashes = Vec::new();
-    for child in children.children.into_iter().filter(|child| !child.deleted) {
-        let child_hash = Box::pin(store_page_tree(
-            store,
-            pages_collection,
-            page_names,
-            &child.namespace,
-            &child.name,
-            depth + 1,
-        ))
-        .await
-        .with_context(|| format!("storing child page {}", child.name))?;
-        child_hashes.push((child.name, child_hash));
-    }
-
-    let html = fetch_bytes(&format!("{TSS_BASE_URL}/tss-docs/{namespace}/presentation"))
-        .await
-        .with_context(|| format!("fetching presentation for {namespace}"))?;
-    let mut collection = Collection::default();
-    add_bytes(store, &mut collection, "presentation.html", html.clone()).await?;
-    for asset_path in discover_image_assets(&html) {
-        let url = asset_url(&asset_path);
-        let bytes = fetch_bytes(&url)
-            .await
-            .with_context(|| format!("fetching asset {url}"))?;
-        let name = collection_asset_name(&asset_path);
-        add_bytes(store, &mut collection, &name, bytes).await?;
-    }
-    for (child_name, child_hash) in child_hashes {
-        collection.push(format!("child::{child_name}"), child_hash);
-    }
-
-    let page_tag = collection
-        .store(store.as_ref())
-        .await
-        .with_context(|| format!("storing page collection for {page_name}"))?;
-    store
-        .tags()
-        .create(HashAndFormat::from((page_tag.hash(), BlobFormat::HashSeq)))
-        .await
-        .with_context(|| format!("tagging page collection for {page_name}"))?;
-    let indent = "  ".repeat(depth);
-    println!(
-        "{indent}page {page_name} ({namespace}) collection hash: {}",
-        page_tag.hash()
-    );
-    verify_collection(store, page_tag.hash(), &format!("page {page_name}")).await?;
-    pages_collection.push(format!("page::{page_name}"), page_tag.hash());
-    Ok(page_tag.hash())
-}
-
-async fn fetch_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T> {
-    let bytes = fetch_bytes(url).await?;
-    serde_json::from_slice(&bytes).with_context(|| format!("decoding JSON from {url}"))
-}
-
-async fn fetch_bytes(url: &str) -> Result<Bytes> {
-    let response = reqwest::get(url)
-        .await
-        .with_context(|| format!("fetching {url}"))?
-        .error_for_status()
-        .with_context(|| format!("fetching {url}"))?;
-    response
-        .bytes()
-        .await
-        .with_context(|| format!("reading response body from {url}"))
-}
-
-fn discover_image_assets(html: &[u8]) -> Vec<String> {
-    let Ok(html) = std::str::from_utf8(html) else {
-        return Vec::new();
-    };
-    let mut assets = Vec::new();
-    for attr in ["src", "href"] {
-        let needle = format!("{attr}=");
-        let mut rest = html;
-        while let Some(index) = rest.find(&needle) {
-            rest = &rest[index + needle.len()..];
-            let Some(quote) = rest.chars().next().filter(|ch| *ch == '"' || *ch == '\'') else {
-                continue;
-            };
-            rest = &rest[quote.len_utf8()..];
-            let Some(end) = rest.find(quote) else {
-                break;
-            };
-            let value = &rest[..end];
-            if is_image_asset(value) && !assets.iter().any(|asset| asset == value) {
-                assets.push(value.to_string());
-            }
-            rest = &rest[end + quote.len_utf8()..];
-        }
-    }
-    assets
-}
-
-fn is_image_asset(value: &str) -> bool {
-    let lower = value
-        .split('?')
-        .next()
-        .unwrap_or(value)
-        .to_ascii_lowercase();
-    lower.starts_with("/tss-files/images/")
-        || lower.starts_with("images/")
-        || lower.ends_with(".png")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".gif")
-        || lower.ends_with(".webp")
-        || lower.ends_with(".svg")
-}
-
-fn asset_url(path: &str) -> String {
-    if path.starts_with("http://") || path.starts_with("https://") {
-        path.to_string()
-    } else if path.starts_with('/') {
-        format!("{TSS_BASE_URL}{path}")
-    } else {
-        format!("{TSS_BASE_URL}/tss-files/{path}")
-    }
-}
-
-fn collection_asset_name(path: &str) -> String {
-    let path = path.split('?').next().unwrap_or(path);
-    let image_name = path
-        .strip_prefix("/tss-files/images/")
-        .or_else(|| path.strip_prefix("images/"))
-        .unwrap_or(path)
-        .trim_start_matches('/');
-    format!("images::{image_name}")
-}
-
-#[derive(Deserialize)]
-struct RootLink {
-    namespace: String,
-}
-
-#[derive(Deserialize)]
-struct PageVersion {
-    col_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct PageChildren {
-    children: Vec<PageChild>,
-}
-
-#[derive(Deserialize)]
-struct PageChild {
-    name: String,
-    namespace: String,
-    #[serde(default)]
-    deleted: bool,
+fn runtime_dir(repo_root: &Path) -> PathBuf {
+    std::env::var_os(DATA_DIR_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root.join("bottom_up"))
 }
 
 #[derive(Serialize)]
@@ -2720,6 +3939,12 @@ struct RootConfig {
     root_page_collection_hash: String,
     pages_collection_hash: String,
     can_write: bool,
+}
+
+#[derive(Deserialize)]
+struct StoredCollectionMeta {
+    header: [u8; 13],
+    names: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -2734,12 +3959,19 @@ struct CollectionEntryResponse {
     hash: String,
 }
 
-#[derive(Serialize)]
-struct DocIndexProviderInfo {
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct ProviderInfo {
     endpoint_id: String,
     endpoint_addr: String,
-    doc_namespace: String,
+    doc_namespace: BTreeMap<String, ProviderDocumentInfo>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ProviderDocumentInfo {
+    name: String,
     read_ticket: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    write_ticket: Option<String>,
 }
 
 struct ReceiverNode {
@@ -2751,6 +3983,7 @@ struct ReceiverNode {
 }
 
 struct ProviderPresenterState {
+    namespace: iroh_docs::NamespaceId,
     app_hash: Hash,
     root_hash: Hash,
     pages_hash: Hash,
@@ -2792,6 +4025,25 @@ struct SavePageRequest {
     path: Vec<PagePathEntry>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct NamedPathRequest {
+    path: Vec<PagePathEntry>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct LinkPageRequest {
+    path: Vec<PagePathEntry>,
+    name: String,
+    hash: String,
+}
+
+#[derive(Deserialize)]
+struct DeletePageRequest {
+    path: Vec<PagePathEntry>,
+    hash: String,
+}
+
 #[derive(Serialize)]
 struct SavePageResponse {
     page_collection_hash: String,
@@ -2804,4 +4056,67 @@ struct PageHashChange {
     name: String,
     old_hash: Hash,
     new_hash: Hash,
+}
+
+struct DocumentMutation {
+    root_page_hash: Hash,
+    pages_hash: Hash,
+    response: SavePageResponse,
+}
+
+impl DocumentMutation {
+    fn new(
+        page_collection_hash: Hash,
+        root_page_hash: Hash,
+        pages_hash: Hash,
+        path: Vec<PagePathEntry>,
+    ) -> Self {
+        Self {
+            root_page_hash,
+            pages_hash,
+            response: SavePageResponse {
+                page_collection_hash: page_collection_hash.to_string(),
+                root_page_collection_hash: root_page_hash.to_string(),
+                pages_collection_hash: pages_hash.to_string(),
+                path,
+            },
+        }
+    }
+}
+
+struct PageIndexEdit {
+    remove_name: Option<String>,
+    remove_hash: Option<Hash>,
+    upsert: Option<(String, Hash)>,
+}
+
+impl PageIndexEdit {
+    fn remove(name: &str, hash: Hash) -> Self {
+        Self {
+            remove_name: Some(name.to_string()),
+            remove_hash: Some(hash),
+            upsert: None,
+        }
+    }
+
+    fn upsert(name: &str, hash: Hash) -> Self {
+        Self {
+            remove_name: None,
+            remove_hash: None,
+            upsert: Some((name.to_string(), hash)),
+        }
+    }
+
+    fn removes(&self, entry_name: &str, hash: Hash) -> bool {
+        self.remove_name
+            .as_ref()
+            .is_some_and(|name| entry_name == format!("page::{name}"))
+            || self.remove_hash.is_some_and(|candidate| candidate == hash)
+    }
+
+    fn replaces_name(&self, entry_name: &str) -> bool {
+        self.upsert
+            .as_ref()
+            .is_some_and(|(name, _)| entry_name == format!("page::{name}"))
+    }
 }
