@@ -908,6 +908,9 @@ async fn send_doc_index(
         app_hash,
         root_hash,
         pages_hash,
+        app_timestamp: None,
+        root_timestamp: None,
+        pages_timestamp: None,
     }));
     spawn_provider_live_syncs(
         store.clone(),
@@ -1541,6 +1544,9 @@ async fn hydrate_doc_index_ticket_into(
         app_collection_hash: app_entry.content_hash().to_string(),
         root_page_collection_hash: root_entry.content_hash().to_string(),
         pages_collection_hash: pages_entry.content_hash().to_string(),
+        app_collection_timestamp: Some(app_entry.timestamp()),
+        root_page_collection_timestamp: Some(root_entry.timestamp()),
+        pages_collection_timestamp: Some(pages_entry.timestamp()),
         doc_namespace: doc.id().to_string(),
         page_count: page_entries.len(),
         asset_count,
@@ -1653,6 +1659,8 @@ async fn apply_receiver_document_edit(
         .context("loading rebuilt pages collection")?;
     state.root_page_collection_hash = mutation.root_page_hash.to_string();
     state.pages_collection_hash = mutation.pages_hash.to_string();
+    state.root_page_collection_timestamp = None;
+    state.pages_collection_timestamp = None;
     state.page_count = collection_entries(&pages_collection)
         .into_iter()
         .filter(|(name, _)| name.starts_with("page::"))
@@ -2406,14 +2414,14 @@ async fn run_provider_live_sync(
                 ) {
                     continue;
                 }
-                let hash = entry.content_hash();
                 if let Err(error) = sync_provider_doc_index_entry(
                     &store,
                     &endpoint,
                     &provider_ids,
                     &namespace,
                     key,
-                    hash,
+                    entry.content_hash(),
+                    entry.timestamp(),
                     is_write_ticket,
                     active_state.as_ref(),
                 )
@@ -2449,6 +2457,7 @@ async fn sync_provider_doc_current_entries(
             namespace,
             key,
             entry.content_hash(),
+            entry.timestamp(),
             include_editor,
             active_state,
         )
@@ -2465,10 +2474,18 @@ async fn sync_provider_doc_index_entry(
     namespace: &str,
     key: &str,
     hash: Hash,
+    timestamp: u64,
     include_editor: bool,
     active_state: Option<&Arc<Mutex<ProviderPresenterState>>>,
 ) -> Result<()> {
     println!("provider live sync {namespace} {key}: {hash}");
+    if let Some(active_state) = active_state {
+        let state = active_state.lock().await;
+        if state.namespace.to_string() == namespace && !state.accepts_timestamp(key, timestamp) {
+            println!("provider live sync ignored older {key}: {hash} ({timestamp})");
+            return Ok(());
+        }
+    }
     let downloader = store.downloader(endpoint);
     match key {
         "app.collection" => {
@@ -2478,6 +2495,7 @@ async fn sync_provider_doc_index_entry(
                 let mut state = active_state.lock().await;
                 if state.namespace.to_string() == namespace {
                     state.app_hash = hash;
+                    state.app_timestamp = Some(timestamp);
                 }
             }
         }
@@ -2487,6 +2505,7 @@ async fn sync_provider_doc_index_entry(
                 let mut state = active_state.lock().await;
                 if state.namespace.to_string() == namespace {
                     state.root_hash = hash;
+                    state.root_timestamp = Some(timestamp);
                 }
             }
         }
@@ -2496,6 +2515,7 @@ async fn sync_provider_doc_index_entry(
                 let mut state = active_state.lock().await;
                 if state.namespace.to_string() == namespace {
                     state.pages_hash = hash;
+                    state.pages_timestamp = Some(timestamp);
                 }
             }
         }
@@ -2548,6 +2568,7 @@ async fn run_receiver_live_sync(
                     &provider_ids,
                     key,
                     entry.content_hash(),
+                    entry.timestamp(),
                 )
                 .await
                 {
@@ -2569,21 +2590,34 @@ async fn sync_changed_doc_index_entry(
     provider_ids: &[iroh::EndpointId],
     key: &str,
     hash: Hash,
+    timestamp: u64,
 ) -> Result<()> {
     let Some(mut state) = load_receiver_import_state(import_state_path).await? else {
         return Ok(());
     };
-    let current = match key {
-        "app.collection" => &state.app_collection_hash,
-        "root-page.collection" => &state.root_page_collection_hash,
-        "pages.collection" => &state.pages_collection_hash,
+    let (current, current_timestamp) = match key {
+        "app.collection" => (&state.app_collection_hash, state.app_collection_timestamp),
+        "root-page.collection" => (
+            &state.root_page_collection_hash,
+            state.root_page_collection_timestamp,
+        ),
+        "pages.collection" => (
+            &state.pages_collection_hash,
+            state.pages_collection_timestamp,
+        ),
         _ => return Ok(()),
     };
     if current == &hash.to_string() {
+        state.set_timestamp(key, timestamp);
+        persist_receiver_import_state(import_state_path, &state).await?;
+        return Ok(());
+    }
+    if current_timestamp.is_some_and(|current| timestamp <= current) {
+        println!("receiver live sync ignored older {key}: {hash} ({timestamp})");
         return Ok(());
     }
 
-    println!("receiver live sync {key}: {current} -> {hash}");
+    println!("receiver live sync {key}: {current} -> {hash} ({timestamp})");
     let downloader = receiver.store.downloader(&receiver.endpoint);
     match key {
         "app.collection" => {
@@ -2596,6 +2630,7 @@ async fn sync_changed_doc_index_entry(
             )
             .await?;
             state.app_collection_hash = hash.to_string();
+            state.app_collection_timestamp = Some(timestamp);
         }
         "root-page.collection" => {
             hydrate_page_collection_hash(
@@ -2607,6 +2642,7 @@ async fn sync_changed_doc_index_entry(
             )
             .await?;
             state.root_page_collection_hash = hash.to_string();
+            state.root_page_collection_timestamp = Some(timestamp);
         }
         "pages.collection" => {
             let (page_count, asset_count) = hydrate_pages_collection_hash(
@@ -2618,6 +2654,7 @@ async fn sync_changed_doc_index_entry(
             )
             .await?;
             state.pages_collection_hash = hash.to_string();
+            state.pages_collection_timestamp = Some(timestamp);
             state.page_count = page_count;
             state.asset_count = asset_count;
         }
@@ -3113,7 +3150,7 @@ async fn handle_empty_host_request(
     }
     let mut stream = reader.into_inner();
 
-    if (method == "GET" || method == "HEAD") && (path == "/" || path == "/tss" || path == "/tss/") {
+    if (method == "GET" || method == "HEAD") && path == "/" {
         let provider = load_provider_info(&provider_path).await?;
         return write_async_http_response(
             &mut stream,
@@ -3122,6 +3159,44 @@ async fn handle_empty_host_request(
             landing_page(&provider).as_bytes(),
         )
         .await;
+    }
+
+    if method == "GET" || method == "HEAD" {
+        if let Some(suffix) = tss_document_path(&path) {
+            let provider = load_provider_info(&provider_path).await?;
+            return match resolve_document_name(&provider, "tss") {
+                Ok(namespace) => {
+                    write_document_path_response(
+                        &mut stream,
+                        &store,
+                        &docs,
+                        &provider,
+                        &namespace,
+                        suffix,
+                    )
+                    .await
+                }
+                Err(_) if suffix == "/" => {
+                    write_async_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        landing_page(&provider).as_bytes(),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    let body = format!("{}\n", error);
+                    write_async_http_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "text/plain; charset=utf-8",
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+            };
+        }
     }
 
     if method == "POST" && path == "/import" {
@@ -3286,9 +3361,83 @@ async fn handle_async_presenter_request(
         }
     }
 
-    if (method == "GET" || method == "HEAD") && (path == "/tss" || path == "/tss/") {
-        let location = format!("/documents/{namespace}/");
-        return write_async_redirect(&mut stream, &location).await;
+    if let Some(document_path) = tss_document_path(&path) {
+        let provider = load_provider_info(&provider_path).await?;
+        let route_namespace =
+            resolve_document_name(&provider, "tss").unwrap_or_else(|_| namespace.clone());
+
+        if method == "POST" && is_document_edit_path(document_path) && route_namespace == namespace
+        {
+            let response = apply_provider_document_edit(
+                &store,
+                state.clone(),
+                &doc,
+                author,
+                document_path,
+                &body,
+            )
+            .await;
+            return match response {
+                Ok(body) => {
+                    write_async_http_response(&mut stream, "200 OK", "application/json", &body)
+                        .await
+                }
+                Err(error) => {
+                    let body = format!("{}\n", error);
+                    write_async_http_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "text/plain; charset=utf-8",
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+            };
+        }
+
+        let presenter_state = if route_namespace == namespace {
+            let state = state.lock().await;
+            ProviderPresenterState {
+                namespace: state.namespace,
+                app_hash: state.app_hash,
+                root_hash: state.root_hash,
+                pages_hash: state.pages_hash,
+                app_timestamp: state.app_timestamp,
+                root_timestamp: state.root_timestamp,
+                pages_timestamp: state.pages_timestamp,
+            }
+        } else {
+            load_presenter_state_for_namespace(&docs, &route_namespace).await?
+        };
+        let can_write = provider
+            .doc_namespace
+            .get(&route_namespace)
+            .and_then(|doc| doc.write_ticket.as_ref())
+            .is_some();
+        let response = route_presenter_request(
+            &store,
+            presenter_state.app_hash,
+            presenter_state.root_hash,
+            presenter_state.pages_hash,
+            can_write,
+            document_path,
+        )
+        .await;
+        return match response {
+            Ok((status, content_type, body)) => {
+                write_async_http_response(&mut stream, status, content_type, &body).await
+            }
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
     }
 
     let Some((route_namespace, document_path)) = document_route_path(&path) else {
@@ -3329,6 +3478,9 @@ async fn handle_async_presenter_request(
             app_hash: state.app_hash,
             root_hash: state.root_hash,
             pages_hash: state.pages_hash,
+            app_timestamp: state.app_timestamp,
+            root_timestamp: state.root_timestamp,
+            pages_timestamp: state.pages_timestamp,
         }
     } else {
         load_presenter_state_for_namespace(&docs, route_namespace).await?
@@ -3458,6 +3610,53 @@ fn document_route_path(path: &str) -> Option<(&str, &str)> {
     ))
 }
 
+fn tss_document_path(path: &str) -> Option<&str> {
+    match path {
+        "/tss" | "/tss/" => Some("/"),
+        _ => path.strip_prefix("/tss"),
+    }
+}
+
+async fn write_document_path_response(
+    stream: &mut tokio::net::TcpStream,
+    store: &FsStore,
+    docs: &Docs,
+    provider: &ProviderInfo,
+    namespace: &str,
+    document_path: &str,
+) -> Result<()> {
+    let presenter_state = load_presenter_state_for_namespace(docs, namespace).await?;
+    let can_write = provider
+        .doc_namespace
+        .get(namespace)
+        .and_then(|doc| doc.write_ticket.as_ref())
+        .is_some();
+    let response = route_presenter_request(
+        store,
+        presenter_state.app_hash,
+        presenter_state.root_hash,
+        presenter_state.pages_hash,
+        can_write,
+        document_path,
+    )
+    .await;
+    match response {
+        Ok((status, content_type, body)) => {
+            write_async_http_response(stream, status, content_type, &body).await
+        }
+        Err(error) => {
+            let body = format!("{}\n", error);
+            write_async_http_response(
+                stream,
+                "500 Internal Server Error",
+                "text/plain; charset=utf-8",
+                body.as_bytes(),
+            )
+            .await
+        }
+    }
+}
+
 async fn load_presenter_state_for_namespace(
     docs: &Docs,
     namespace_text: &str,
@@ -3473,6 +3672,9 @@ async fn load_presenter_state_for_namespace(
         app_hash: get_doc_entry_hash(&doc, "app.collection").await?,
         root_hash: get_doc_entry_hash(&doc, "root-page.collection").await?,
         pages_hash: get_doc_entry_hash(&doc, "pages.collection").await?,
+        app_timestamp: None,
+        root_timestamp: None,
+        pages_timestamp: None,
     })
 }
 
@@ -4084,6 +4286,21 @@ struct ProviderPresenterState {
     app_hash: Hash,
     root_hash: Hash,
     pages_hash: Hash,
+    app_timestamp: Option<u64>,
+    root_timestamp: Option<u64>,
+    pages_timestamp: Option<u64>,
+}
+
+impl ProviderPresenterState {
+    fn accepts_timestamp(&self, key: &str, timestamp: u64) -> bool {
+        let current = match key {
+            "app.collection" => self.app_timestamp,
+            "root-page.collection" => self.root_timestamp,
+            "pages.collection" => self.pages_timestamp,
+            _ => None,
+        };
+        !current.is_some_and(|current| timestamp <= current)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -4099,6 +4316,12 @@ struct ReceiverImportState {
     app_collection_hash: String,
     root_page_collection_hash: String,
     pages_collection_hash: String,
+    #[serde(default)]
+    app_collection_timestamp: Option<u64>,
+    #[serde(default)]
+    root_page_collection_timestamp: Option<u64>,
+    #[serde(default)]
+    pages_collection_timestamp: Option<u64>,
     doc_namespace: String,
     page_count: usize,
     asset_count: usize,
@@ -4106,6 +4329,17 @@ struct ReceiverImportState {
     read_ticket: Option<String>,
     #[serde(default)]
     write_ticket: Option<bool>,
+}
+
+impl ReceiverImportState {
+    fn set_timestamp(&mut self, key: &str, timestamp: u64) {
+        match key {
+            "app.collection" => self.app_collection_timestamp = Some(timestamp),
+            "root-page.collection" => self.root_page_collection_timestamp = Some(timestamp),
+            "pages.collection" => self.pages_collection_timestamp = Some(timestamp),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
