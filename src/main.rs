@@ -11,7 +11,8 @@ use std::{
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use iroh::{endpoint::presets, protocol::Router as IrohRouter, Endpoint, SecretKey};
+use iroh::{endpoint::presets, endpoint::RemoteInfo, protocol::Router as IrohRouter, Endpoint};
+use iroh::{EndpointId, SecretKey};
 use iroh_blobs::{
     api::downloader::{DownloadProgressItem, Shuffled},
     format::collection::Collection,
@@ -30,6 +31,7 @@ use iroh_gossip::{net::Gossip, ALPN as GOSSIP_ALPN};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::sync::Mutex;
+use tokio::time::{timeout, Duration};
 
 const STORE_DIR: &str = ".iroh-blobs";
 const DOCS_DIR: &str = ".iroh-docs";
@@ -499,6 +501,9 @@ async fn main() -> Result<()> {
     if args.get(1).map(String::as_str) == Some("doc-index-send") {
         return send_doc_index(&repo_root, Some(&args[2..]), "127.0.0.1:4939").await;
     }
+    if args.get(1).map(String::as_str) == Some("relay-check") {
+        return relay_check(&args[2..]).await;
+    }
 
     println!("opening bottom_up filesystem blob store");
     let runtime_dir = runtime_dir(&repo_root);
@@ -541,8 +546,84 @@ async fn main() -> Result<()> {
     }
 
     anyhow::bail!(
-        "usage: bottom_up [doc-index-receive [addr] | doc-index-import <ticket> | doc-index-send [namespace [name]] | doc-index-set-app <namespace> [hash] | doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash> | build-app [ckeditor-hash] | present [app root pages addr]]"
+        "usage: bottom_up [doc-index-receive [addr] | doc-index-import <ticket> | doc-index-send [namespace [name]] | relay-check <endpoint-id> [docs|blobs|gossip|raw-alpn] | doc-index-set-app <namespace> [hash] | doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash> | build-app [ckeditor-hash] | present [app root pages addr]]"
     )
+}
+
+async fn relay_check(args: &[String]) -> Result<()> {
+    let target = EndpointId::from_str(
+        args.first()
+            .context("usage: relay-check <endpoint-id> [docs|blobs|gossip|raw-alpn]")?,
+    )
+    .context("parsing target endpoint id")?;
+    let alpn_name = args.get(1).map(String::as_str).unwrap_or("docs");
+    let alpn = relay_check_alpn(alpn_name);
+
+    println!("starting temporary Iroh endpoint with N0 preset");
+    let endpoint = Endpoint::builder(presets::N0)
+        .bind()
+        .await
+        .context("binding relay-check endpoint")?;
+    println!("checker endpoint id: {}", endpoint.id());
+    println!("checker endpoint addr before online: {:?}", endpoint.addr());
+
+    match timeout(Duration::from_secs(10), endpoint.online()).await {
+        Ok(()) => println!("checker endpoint reached relay/online state"),
+        Err(_) => println!("checker endpoint did not report online within 10s"),
+    }
+    println!(
+        "checker endpoint addr after online wait: {:?}",
+        endpoint.addr()
+    );
+
+    print_remote_info("before dial", endpoint.remote_info(target).await);
+    println!("dialing {target} with ALPN {alpn_name:?} ({:?})", alpn);
+    let dial = timeout(Duration::from_secs(30), endpoint.connect(target, &alpn)).await;
+    match dial {
+        Ok(Ok(connection)) => {
+            println!("dial succeeded");
+            println!("connected remote id: {}", connection.remote_id());
+            print_remote_info("after successful dial", endpoint.remote_info(target).await);
+        }
+        Ok(Err(error)) => {
+            println!("dial failed: {error:?}");
+            print_remote_info("after failed dial", endpoint.remote_info(target).await);
+        }
+        Err(_) => {
+            println!("dial timed out after 30s");
+            print_remote_info("after timed out dial", endpoint.remote_info(target).await);
+        }
+    }
+
+    endpoint.close().await;
+    Ok(())
+}
+
+fn relay_check_alpn(name: &str) -> Vec<u8> {
+    match name {
+        "docs" => DOCS_ALPN.to_vec(),
+        "blobs" => BLOBS_ALPN.to_vec(),
+        "gossip" => GOSSIP_ALPN.to_vec(),
+        raw => raw.as_bytes().to_vec(),
+    }
+}
+
+fn print_remote_info(label: &str, info: Option<RemoteInfo>) {
+    println!("remote info {label}:");
+    match info {
+        Some(info) => {
+            println!("  endpoint id: {}", info.id());
+            let mut count = 0usize;
+            for addr in info.addrs() {
+                count += 1;
+                println!("  - {:?} usage {:?}", addr.addr(), addr.usage());
+            }
+            if count == 0 {
+                println!("  no transport addresses known");
+            }
+        }
+        None => println!("  none"),
+    }
 }
 
 async fn present_from_collections(store: &FsStore, args: &[String]) -> Result<()> {
@@ -1267,6 +1348,7 @@ async fn hydrate_doc_index_ticket_into(
     let ticket = DocTicket::from_str(ticket_text).context("parsing doc ticket")?;
     let is_write_ticket = matches!(ticket.capability, Capability::Write(_));
     let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+    let provider_addrs = ticket.nodes.clone();
     if provider_ids.is_empty() {
         anyhow::bail!("doc ticket has no provider nodes");
     }
@@ -1274,6 +1356,9 @@ async fn hydrate_doc_index_ticket_into(
         .import(ticket)
         .await
         .context("importing and syncing doc ticket")?;
+    doc.start_sync(provider_addrs)
+        .await
+        .context("starting doc sync with ticket providers")?;
 
     update_progress(
         progress,
@@ -1530,11 +1615,15 @@ async fn apply_receiver_document_edit(
     if !matches!(ticket.capability, Capability::Write(_)) {
         anyhow::bail!("persisted ticket is not write-capable");
     }
+    let provider_addrs = ticket.nodes.clone();
     let doc = receiver
         .docs
         .import(ticket)
         .await
         .context("opening write-capable doc")?;
+    doc.start_sync(provider_addrs)
+        .await
+        .context("starting write-capable doc sync with ticket providers")?;
     let author = receiver
         .docs
         .author_default()
@@ -2279,6 +2368,7 @@ async fn run_provider_live_sync(
 ) -> Result<()> {
     let ticket = DocTicket::from_str(&ticket_text).context("parsing provider sync doc ticket")?;
     let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+    let provider_addrs = ticket.nodes.clone();
     if provider_ids.is_empty() {
         anyhow::bail!("provider sync doc ticket has no provider nodes");
     }
@@ -2287,6 +2377,9 @@ async fn run_provider_live_sync(
         .import(ticket)
         .await
         .context("joining provider live sync doc ticket")?;
+    doc.start_sync(provider_addrs)
+        .await
+        .context("starting provider live sync with ticket providers")?;
     sync_provider_doc_current_entries(
         &store,
         &endpoint,
@@ -2424,6 +2517,7 @@ async fn run_receiver_live_sync(
 ) -> Result<()> {
     let ticket = DocTicket::from_str(&ticket_text).context("parsing live sync doc ticket")?;
     let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+    let provider_addrs = ticket.nodes.clone();
     if provider_ids.is_empty() {
         anyhow::bail!("live sync doc ticket has no provider nodes");
     }
@@ -2432,6 +2526,9 @@ async fn run_receiver_live_sync(
         .import(ticket)
         .await
         .context("joining live sync doc ticket")?;
+    doc.start_sync(provider_addrs)
+        .await
+        .context("starting receiver live sync with ticket providers")?;
     let mut events = doc.subscribe().await.context("subscribing to doc")?;
     println!("receiver live sync subscribed to {}", doc.id());
     while let Some(event) = events.next().await {
