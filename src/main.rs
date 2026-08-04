@@ -39,6 +39,7 @@ const RECEIVER_DIR: &str = ".iroh-receiver";
 const RECEIVER_IMPORT_STATE_FILE: &str = "import-state.json";
 const ENDPOINT_KEY_FILE: &str = ".iroh-endpoint.key";
 const PROVIDER_INFO_FILE: &str = ".iroh-doc-index-provider.json";
+const IROH_SERVICES_API_KEY_FILE: &str = "iroh_api_key.txt";
 const DATA_DIR_ENV: &str = "DATA_DIR";
 const LISTEN_ENV: &str = "BOTTOM_UP_LISTEN";
 const DEFAULT_APP_COLLECTION_HASH: &str =
@@ -729,6 +730,8 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .bind()
         .await
         .context("binding Iroh endpoint")?;
+    let _services_client =
+        start_iroh_services_client(&bottom_up_dir, &endpoint, "bottom-up-host").await?;
     let gossip = Gossip::builder().spawn(endpoint.clone());
     let docs = Docs::persistent(docs_dir)
         .spawn(endpoint.clone(), store.as_ref().clone(), gossip.clone())
@@ -785,6 +788,8 @@ async fn send_doc_index(
         .bind()
         .await
         .context("binding Iroh endpoint")?;
+    let _services_client =
+        start_iroh_services_client(&bottom_up_dir, &endpoint, "bottom-up-provider").await?;
     let gossip = Gossip::builder().spawn(endpoint.clone());
     let docs = Docs::persistent(docs_dir)
         .spawn(endpoint.clone(), store.as_ref().clone(), gossip.clone())
@@ -1095,6 +1100,8 @@ async fn start_receiver_node(repo_root: &Path) -> Result<ReceiverNode> {
         .bind()
         .await
         .context("binding receiver Iroh endpoint")?;
+    let services_client =
+        start_iroh_services_client(&receiver_dir, &endpoint, "bottom-up-receiver").await?;
     let gossip = Gossip::builder().spawn(endpoint.clone());
     let docs = Docs::persistent(docs_dir)
         .spawn(endpoint.clone(), store.as_ref().clone(), gossip.clone())
@@ -1111,6 +1118,7 @@ async fn start_receiver_node(repo_root: &Path) -> Result<ReceiverNode> {
         endpoint,
         docs,
         iroh_router,
+        _services_client: services_client,
     })
 }
 
@@ -4232,6 +4240,38 @@ fn runtime_dir(repo_root: &Path) -> PathBuf {
         .unwrap_or_else(|| repo_root.join("bottom_up"))
 }
 
+async fn start_iroh_services_client(
+    runtime_dir: &Path,
+    endpoint: &Endpoint,
+    endpoint_name: &str,
+) -> Result<Option<iroh_services::Client>> {
+    let key_path = runtime_dir.join(IROH_SERVICES_API_KEY_FILE);
+    let key = match tokio::fs::read_to_string(&key_path).await {
+        Ok(key) => key.trim().to_string(),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", key_path.display())),
+    };
+    if key.is_empty() {
+        return Ok(None);
+    }
+
+    println!("waiting for Iroh endpoint to report online before starting iroh-services client");
+    endpoint.online().await;
+
+    let client = iroh_services::Client::builder(endpoint)
+        .api_secret_from_str(&key)?
+        .name(endpoint_name)?
+        .build()
+        .await
+        .context("starting iroh-services client")?;
+    client
+        .ping()
+        .await
+        .context("pinging iroh-services after client startup")?;
+    println!("iroh-services metrics client started as {endpoint_name}");
+    Ok(Some(client))
+}
+
 #[derive(Serialize)]
 struct RootConfig {
     app_collection_hash: String,
@@ -4279,6 +4319,7 @@ struct ReceiverNode {
     endpoint: Endpoint,
     docs: Docs,
     iroh_router: iroh::protocol::Router,
+    _services_client: Option<iroh_services::Client>,
 }
 
 struct ProviderPresenterState {
