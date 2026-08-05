@@ -2328,10 +2328,31 @@ fn spawn_receiver_live_sync(
     ticket_text: String,
 ) {
     tokio::spawn(async move {
-        if let Err(error) = run_receiver_live_sync(receiver, import_state_path, ticket_text).await {
-            eprintln!("receiver live sync stopped: {error:?}");
-        }
+        supervise_receiver_live_sync(receiver, import_state_path, ticket_text).await;
     });
+}
+
+async fn supervise_receiver_live_sync(
+    receiver: Arc<ReceiverNode>,
+    import_state_path: PathBuf,
+    ticket_text: String,
+) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match run_receiver_live_sync_once(
+            receiver.clone(),
+            import_state_path.clone(),
+            ticket_text.clone(),
+        )
+        .await
+        {
+            Ok(()) => eprintln!("receiver live sync ended unexpectedly"),
+            Err(error) => eprintln!("receiver live sync stopped: {error:?}"),
+        }
+        eprintln!("receiver live sync restarting in {}s", delay.as_secs());
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
 }
 
 fn spawn_provider_live_syncs(
@@ -2348,11 +2369,8 @@ fn spawn_provider_live_syncs(
         let docs = docs.clone();
         let active_state = active_state.clone();
         tokio::spawn(async move {
-            if let Err(error) =
-                run_provider_live_sync(store, endpoint, docs, namespace, ticket, active_state).await
-            {
-                eprintln!("provider live sync stopped: {error:?}");
-            }
+            supervise_provider_live_sync(store, endpoint, docs, namespace, ticket, active_state)
+                .await;
         });
     }
 }
@@ -2366,15 +2384,43 @@ fn spawn_provider_live_sync(
     active_state: Option<Arc<Mutex<ProviderPresenterState>>>,
 ) {
     tokio::spawn(async move {
-        if let Err(error) =
-            run_provider_live_sync(store, endpoint, docs, namespace, ticket, active_state).await
-        {
-            eprintln!("provider live sync stopped: {error:?}");
-        }
+        supervise_provider_live_sync(store, endpoint, docs, namespace, ticket, active_state).await;
     });
 }
 
-async fn run_provider_live_sync(
+async fn supervise_provider_live_sync(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    namespace: String,
+    ticket_text: String,
+    active_state: Option<Arc<Mutex<ProviderPresenterState>>>,
+) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match run_provider_live_sync_once(
+            store.clone(),
+            endpoint.clone(),
+            docs.clone(),
+            namespace.clone(),
+            ticket_text.clone(),
+            active_state.clone(),
+        )
+        .await
+        {
+            Ok(()) => eprintln!("provider live sync ended unexpectedly for {namespace}"),
+            Err(error) => eprintln!("provider live sync stopped for {namespace}: {error:?}"),
+        }
+        eprintln!(
+            "provider live sync restarting {namespace} in {}s",
+            delay.as_secs()
+        );
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+async fn run_provider_live_sync_once(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
@@ -2413,7 +2459,32 @@ async fn run_provider_live_sync(
     println!("provider live sync subscribed to {namespace}");
     while let Some(event) = events.next().await {
         match event.context("reading provider doc live event")? {
-            LiveEvent::InsertRemote { entry, .. } => {
+            LiveEvent::InsertLocal { entry } => {
+                let Some(key) = index_entry_key(entry.key())? else {
+                    continue;
+                };
+                println!(
+                    "provider live sync local {namespace} {key}: {} ({})",
+                    entry.content_hash(),
+                    entry.timestamp()
+                );
+                if let Err(error) = sync_provider_doc_index_entry(
+                    &store,
+                    &endpoint,
+                    &provider_ids,
+                    &namespace,
+                    key,
+                    entry.content_hash(),
+                    entry.timestamp(),
+                    is_write_ticket,
+                    active_state.as_ref(),
+                )
+                .await
+                {
+                    eprintln!("provider live sync failed for local {key}: {error:?}");
+                }
+            }
+            LiveEvent::InsertRemote { entry, from, .. } => {
                 let key = std::str::from_utf8(entry.key())
                     .context("remote doc entry key is not UTF-8")?;
                 if !matches!(
@@ -2422,6 +2493,11 @@ async fn run_provider_live_sync(
                 ) {
                     continue;
                 }
+                println!(
+                    "provider live sync remote {namespace} {key} from {from}: {} ({})",
+                    entry.content_hash(),
+                    entry.timestamp()
+                );
                 if let Err(error) = sync_provider_doc_index_entry(
                     &store,
                     &endpoint,
@@ -2441,10 +2517,13 @@ async fn run_provider_live_sync(
             LiveEvent::ContentReady { hash } => {
                 println!("provider live sync content ready {hash}");
             }
+            LiveEvent::PendingContentReady => {
+                println!("provider live sync pending content ready for {namespace}");
+            }
             _ => {}
         }
     }
-    Ok(())
+    anyhow::bail!("provider doc live event stream ended for {namespace}");
 }
 
 async fn sync_provider_doc_current_entries(
@@ -2538,7 +2617,7 @@ async fn sync_provider_doc_index_entry(
     Ok(())
 }
 
-async fn run_receiver_live_sync(
+async fn run_receiver_live_sync_once(
     receiver: Arc<ReceiverNode>,
     import_state_path: PathBuf,
     ticket_text: String,
@@ -2557,19 +2636,30 @@ async fn run_receiver_live_sync(
     doc.start_sync(provider_addrs)
         .await
         .context("starting receiver live sync with ticket providers")?;
+    sync_receiver_doc_current_entries(&receiver, &import_state_path, &provider_ids, &doc).await?;
     let mut events = doc.subscribe().await.context("subscribing to doc")?;
     println!("receiver live sync subscribed to {}", doc.id());
     while let Some(event) = events.next().await {
         match event.context("reading doc live event")? {
-            LiveEvent::InsertRemote { entry, .. } => {
-                let key = std::str::from_utf8(entry.key())
-                    .context("remote doc entry key is not UTF-8")?;
-                if !matches!(
-                    key,
-                    "app.collection" | "root-page.collection" | "pages.collection"
-                ) {
+            LiveEvent::InsertLocal { entry } => {
+                let Some(key) = index_entry_key(entry.key())? else {
                     continue;
-                }
+                };
+                println!(
+                    "receiver live sync local {key}: {} ({})",
+                    entry.content_hash(),
+                    entry.timestamp()
+                );
+            }
+            LiveEvent::InsertRemote { entry, from, .. } => {
+                let Some(key) = index_entry_key(entry.key())? else {
+                    continue;
+                };
+                println!(
+                    "receiver live sync remote {key} from {from}: {} ({})",
+                    entry.content_hash(),
+                    entry.timestamp()
+                );
                 if let Err(error) = sync_changed_doc_index_entry(
                     &receiver,
                     &import_state_path,
@@ -2586,10 +2676,45 @@ async fn run_receiver_live_sync(
             LiveEvent::ContentReady { hash } => {
                 println!("receiver live sync content ready {hash}");
             }
+            LiveEvent::PendingContentReady => {
+                println!("receiver live sync pending content ready for {}", doc.id());
+            }
             _ => {}
         }
     }
+    anyhow::bail!("receiver doc live event stream ended for {}", doc.id());
+}
+
+async fn sync_receiver_doc_current_entries(
+    receiver: &ReceiverNode,
+    import_state_path: &Path,
+    provider_ids: &[iroh::EndpointId],
+    doc: &iroh_docs::api::Doc,
+) -> Result<()> {
+    for key in ["app.collection", "root-page.collection", "pages.collection"] {
+        let entry = wait_for_doc_entry(doc, key).await?;
+        sync_changed_doc_index_entry(
+            receiver,
+            import_state_path,
+            provider_ids,
+            key,
+            entry.content_hash(),
+            entry.timestamp(),
+        )
+        .await
+        .with_context(|| format!("hydrating current receiver entry {key}"))?;
+    }
     Ok(())
+}
+
+fn index_entry_key(bytes: &[u8]) -> Result<Option<&'static str>> {
+    let key = std::str::from_utf8(bytes).context("doc entry key is not UTF-8")?;
+    Ok(match key {
+        "app.collection" => Some("app.collection"),
+        "root-page.collection" => Some("root-page.collection"),
+        "pages.collection" => Some("pages.collection"),
+        _ => None,
+    })
 }
 
 async fn sync_changed_doc_index_entry(
@@ -3545,11 +3670,25 @@ async fn apply_provider_document_edit(
         .sync_db()
         .await
         .context("syncing provider blob store after document edit")?;
+    let root_entry = latest_doc_entry(doc, "root-page.collection").await?;
+    let pages_entry = latest_doc_entry(doc, "pages.collection").await?;
+    println!(
+        "provider document edit confirmed root-page.collection: {} ({})",
+        root_entry.content_hash(),
+        root_entry.timestamp()
+    );
+    println!(
+        "provider document edit confirmed pages.collection: {} ({})",
+        pages_entry.content_hash(),
+        pages_entry.timestamp()
+    );
 
     {
         let mut state = state.lock().await;
-        state.root_hash = mutation.root_page_hash;
-        state.pages_hash = mutation.pages_hash;
+        state.root_hash = root_entry.content_hash();
+        state.pages_hash = pages_entry.content_hash();
+        state.root_timestamp = Some(root_entry.timestamp());
+        state.pages_timestamp = Some(pages_entry.timestamp());
     }
 
     serde_json::to_vec_pretty(&mutation.response)
@@ -3889,6 +4028,16 @@ async fn set_collection_hash(
         .with_context(|| format!("setting doc entry {key}"))?;
     println!("{key}: {hash} ({size} bytes)");
     Ok(())
+}
+
+async fn latest_doc_entry(
+    doc: &iroh_docs::api::Doc,
+    key: &'static str,
+) -> Result<iroh_docs::Entry> {
+    doc.get_one(Query::single_latest_per_key().key_exact(key))
+        .await
+        .with_context(|| format!("querying latest doc entry {key}"))?
+        .with_context(|| format!("doc entry {key} was not found after save"))
 }
 
 async fn doc_hash_or_initialize(
