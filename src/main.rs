@@ -36,7 +36,7 @@ use iroh_docs::{
 use iroh_gossip::{net::Gossip, ALPN as GOSSIP_ALPN};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::{timeout, Duration};
 
 const STORE_DIR: &str = ".iroh-blobs";
@@ -47,6 +47,10 @@ const PROVIDER_INFO_FILE: &str = ".iroh-doc-index-provider.json";
 const IROH_SERVICES_API_KEY_FILE: &str = "iroh_api_key.txt";
 const DATA_DIR_ENV: &str = "DATA_DIR";
 const LISTEN_ENV: &str = "BOTTOM_UP_LISTEN";
+const MAX_HOST_BODY_BYTES: usize = 8 * 1024 * 1024;
+const HOST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const HOST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const HOST_MAX_CONCURRENT_CONNECTIONS: usize = 256;
 const DEFAULT_APP_COLLECTION_HASH: &str =
     "55fdcd9242b25a2b8ae9943e32407995ba5adffcbd030595f1e7d41009bde0c4";
 const DEFAULT_ROOT_PAGE_COLLECTION_HASH: &str =
@@ -2565,23 +2569,37 @@ async fn serve_empty_host_until_ctrl_c(
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("binding {listen}"))?;
+    let connection_limit = Arc::new(Semaphore::new(HOST_MAX_CONCURRENT_CONNECTIONS));
     loop {
         tokio::select! {
             result = listener.accept() => {
                 let (stream, _) = result.context("accepting HTTP host connection")?;
+                let Ok(permit) = connection_limit.clone().try_acquire_owned() else {
+                    eprintln!("host connection limit reached; dropping connection");
+                    drop(stream);
+                    continue;
+                };
                 let request_store = store.clone();
                 let request_provider_path = provider_path.clone();
                 let request_endpoint = endpoint.clone();
                 let request_docs = docs.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = handle_empty_host_request(
-                        request_store,
-                        request_provider_path,
-                        request_endpoint,
-                        request_docs,
-                        stream,
-                    ).await {
-                        eprintln!("host request failed: {error:?}");
+                    let _permit = permit;
+                    match timeout(
+                        HOST_REQUEST_TIMEOUT,
+                        handle_empty_host_request(
+                            request_store,
+                            request_provider_path,
+                            request_endpoint,
+                            request_docs,
+                            stream,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Err(error)) => eprintln!("host request failed: {error:?}"),
+                        Err(_) => eprintln!("host request timed out"),
+                        Ok(Ok(())) => {}
                     }
                 });
             }
@@ -2603,9 +2621,9 @@ async fn handle_empty_host_request(
 ) -> Result<()> {
     let mut reader = TokioBufReader::new(stream);
     let mut request_line = String::new();
-    reader
-        .read_line(&mut request_line)
+    timeout(HOST_READ_TIMEOUT, reader.read_line(&mut request_line))
         .await
+        .context("timed out reading host request line")?
         .context("reading host request line")?;
     let mut request_parts = request_line.split_whitespace();
     let method = request_parts.next().unwrap_or("GET").to_string();
@@ -2620,9 +2638,9 @@ async fn handle_empty_host_request(
     let mut content_length = 0usize;
     loop {
         let mut line = String::new();
-        reader
-            .read_line(&mut line)
+        timeout(HOST_READ_TIMEOUT, reader.read_line(&mut line))
             .await
+            .context("timed out reading host header")?
             .context("reading host header")?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -2635,11 +2653,25 @@ async fn handle_empty_host_request(
             content_length = value.trim().parse().unwrap_or(0);
         }
     }
+    if content_length > MAX_HOST_BODY_BYTES {
+        let mut stream = reader.into_inner();
+        return write_async_http_response(
+            &mut stream,
+            "413 Payload Too Large",
+            "text/plain; charset=utf-8",
+            b"request body too large\n",
+        )
+        .await;
+    }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
-        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body)
-            .await
-            .context("reading host request body")?;
+        timeout(
+            HOST_READ_TIMEOUT,
+            tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body),
+        )
+        .await
+        .context("timed out reading host request body")?
+        .context("reading host request body")?;
     }
     let mut stream = reader.into_inner();
 
