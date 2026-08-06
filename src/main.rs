@@ -5,7 +5,11 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as StdMutex, OnceLock,
+    },
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -51,6 +55,8 @@ const DEFAULT_PAGES_COLLECTION_HASH: &str =
     "b50fbd6bfab138088aee076f13afee1b08d896fb4ff8308016cec2e980047aa2";
 const DEFAULT_CKEDITOR_HASH: &str =
     "7fdc9cbd4e91adea8315239a3cbc61a5367a06a8c180f3480f57846dbaab575b";
+
+static APP_STATS: OnceLock<Arc<AppStats>> = OnceLock::new();
 
 #[allow(dead_code)]
 const COLLECTION_CLIENT_JS: &str = r#"
@@ -725,6 +731,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .await
         .context("binding Iroh endpoint")?;
     println!("document host endpoint id: {}", endpoint.id());
+    let _ = APP_STATS.set(Arc::new(AppStats::new(endpoint.id().to_string())));
     let _services_client =
         start_iroh_services_client(&bottom_up_dir, &endpoint, "bottom-up-host").await?;
     let gossip = Gossip::builder().spawn(endpoint.clone());
@@ -1936,6 +1943,7 @@ async fn supervise_provider_live_sync(
             Ok(()) => eprintln!("provider live sync ended unexpectedly for {namespace}"),
             Err(error) => eprintln!("provider live sync stopped for {namespace}: {error:?}"),
         }
+        record_live_sync_restart();
         eprintln!(
             "provider live sync restarting {namespace} in {}s",
             delay.as_secs()
@@ -1958,8 +1966,10 @@ async fn refreshed_sync_peers(
             .entry(peer.id)
             .or_insert_with(|| EndpointAddr::new(peer.id));
         if peer.id == endpoint.id() {
+            record_docs_alpn_self_skip();
             continue;
         }
+        record_docs_alpn_attempt();
         match timeout(
             Duration::from_secs(10),
             endpoint.connect(EndpointAddr::new(peer.id), DOCS_ALPN),
@@ -1967,13 +1977,16 @@ async fn refreshed_sync_peers(
         .await
         {
             Ok(Ok(connection)) => {
+                record_docs_alpn_success();
                 println!("refreshed sync peer {} via docs ALPN dial", peer.id);
                 drop(connection);
             }
             Ok(Err(error)) => {
+                record_docs_alpn_failure();
                 eprintln!("sync peer {} docs ALPN dial failed: {error:?}", peer.id);
             }
             Err(_) => {
+                record_docs_alpn_timeout();
                 eprintln!("sync peer {} docs ALPN dial timed out", peer.id);
             }
         }
@@ -2032,6 +2045,7 @@ async fn run_provider_live_sync_once(
                 };
                 match event.context("reading provider doc live event")? {
                     LiveEvent::InsertLocal { entry } => {
+                        record_doc_insert_local();
                         let Some(key) = index_entry_key(entry.key())? else {
                             continue;
                         };
@@ -2056,6 +2070,7 @@ async fn run_provider_live_sync_once(
                         }
                     }
                     LiveEvent::InsertRemote { entry, from, .. } => {
+                        record_doc_insert_remote();
                         let Some(key) = index_entry_key(entry.key())? else {
                             continue;
                         };
@@ -2080,15 +2095,18 @@ async fn run_provider_live_sync_once(
                         }
                     }
                     LiveEvent::ContentReady { hash } => {
+                        record_doc_content_ready();
                         println!("provider live sync content ready {hash}");
                     }
                     LiveEvent::PendingContentReady => {
+                        record_doc_pending_content_ready();
                         println!("provider live sync pending content ready for {namespace}");
                     }
                     _ => {}
                 }
             }
             _ = resync.tick() => {
+                record_doc_resync();
                 println!("provider live sync periodic resync for {namespace}");
                 if let Err(error) = doc
                     .start_sync(refreshed_sync_peers(&endpoint, &provider_addrs).await)
@@ -2366,6 +2384,7 @@ async fn download_hash(
     tag_format: BlobFormat,
 ) -> Result<()> {
     if store.get_bytes(hash).await.is_ok() {
+        record_blob_already_local();
         store
             .tags()
             .create(HashAndFormat {
@@ -2378,6 +2397,7 @@ async fn download_hash(
         return Ok(());
     }
     println!("      {label}: fetching {hash}");
+    let started = Instant::now();
     let progress = downloader.download(
         HashAndFormat {
             hash,
@@ -2399,16 +2419,20 @@ async fn download_hash(
                 }
             }
             DownloadProgressItem::TryProvider { id, .. } => {
+                record_blob_provider_attempt();
                 println!("      {label}: trying provider {id}");
             }
             DownloadProgressItem::ProviderFailed { id, .. } => {
+                record_blob_provider_failure();
                 println!("      {label}: provider failed {id}");
             }
             DownloadProgressItem::PartComplete { .. } => {}
             DownloadProgressItem::DownloadError => {
+                record_blob_download_failure();
                 anyhow::bail!("download error for {label} ({hash})");
             }
             DownloadProgressItem::Error(error) => {
+                record_blob_download_failure();
                 return Err(anyhow::anyhow!(error)).with_context(|| format!("downloading {label}"));
             }
         }
@@ -2421,6 +2445,12 @@ async fn download_hash(
         })
         .await
         .with_context(|| format!("tagging downloaded {label}"))?;
+    let byte_count = store
+        .get_bytes(hash)
+        .await
+        .with_context(|| format!("reading downloaded {label} bytes {hash}"))?
+        .len() as u64;
+    record_blob_download_success(byte_count, started.elapsed().as_millis() as u64);
     println!("      {label}: fetched {hash}");
     Ok(())
 }
@@ -2586,6 +2616,7 @@ async fn handle_empty_host_request(
         .next()
         .unwrap_or("/")
         .to_string();
+    record_http_request(&method, &path);
     let mut content_length = 0usize;
     loop {
         let mut line = String::new();
@@ -2611,6 +2642,12 @@ async fn handle_empty_host_request(
             .context("reading host request body")?;
     }
     let mut stream = reader.into_inner();
+
+    if (method == "GET" || method == "HEAD") && path == "/stats.json" {
+        let body =
+            serde_json::to_vec_pretty(&stats_snapshot()).context("encoding host stats snapshot")?;
+        return write_async_http_response(&mut stream, "200 OK", "application/json", &body).await;
+    }
 
     if (method == "GET" || method == "HEAD") && path == "/" {
         let provider = load_provider_info(&provider_path).await?;
@@ -2834,6 +2871,7 @@ async fn write_async_http_response(
     content_type: &str,
     body: &[u8],
 ) -> Result<()> {
+    record_http_response(status, body.len() as u64);
     let headers = if status == "302 Found" {
         format!(
             "HTTP/1.1 302 Found\r\nlocation: /tss/\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -2862,6 +2900,7 @@ async fn write_async_http_response(
 
 async fn write_async_redirect(stream: &mut tokio::net::TcpStream, location: &str) -> Result<()> {
     let body = format!("see {location}\n");
+    record_http_response("302 Found", body.len() as u64);
     let headers = format!(
         "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
@@ -3479,6 +3518,339 @@ async fn start_iroh_services_client(
         .context("pinging iroh-services after client startup")?;
     println!("iroh-services metrics client started as {endpoint_name}");
     Ok(Some(client))
+}
+
+#[derive(Serialize)]
+struct StatsSnapshot {
+    endpoint_id: String,
+    uptime_ms: u64,
+    started_at_unix_ms: u64,
+    docs_alpn: DocsAlpnStatsSnapshot,
+    document_sync: DocumentSyncStatsSnapshot,
+    content_hydration: ContentHydrationStatsSnapshot,
+    http: HttpStatsSnapshot,
+    transport: TransportStatsSnapshot,
+}
+
+#[derive(Serialize)]
+struct DocsAlpnStatsSnapshot {
+    attempts: u64,
+    successes: u64,
+    failures: u64,
+    timeouts: u64,
+    self_skips: u64,
+}
+
+#[derive(Serialize)]
+struct DocumentSyncStatsSnapshot {
+    resyncs: u64,
+    restarts: u64,
+    insert_local: u64,
+    insert_remote: u64,
+    content_ready: u64,
+    pending_content_ready: u64,
+}
+
+#[derive(Serialize)]
+struct ContentHydrationStatsSnapshot {
+    downloaded_blobs: u64,
+    downloaded_bytes: u64,
+    download_duration_ms: u64,
+    bytes_per_second: u64,
+    already_local: u64,
+    download_failures: u64,
+    provider_attempts: u64,
+    provider_failures: u64,
+}
+
+#[derive(Serialize)]
+struct HttpStatsSnapshot {
+    requests: u64,
+    responses: u64,
+    response_body_bytes: u64,
+    requests_by_route: BTreeMap<String, u64>,
+    responses_by_status: BTreeMap<String, u64>,
+}
+
+#[derive(Serialize)]
+struct TransportStatsSnapshot {
+    transport_metrics_available: bool,
+    total_endpoint_bytes_sent: Option<u64>,
+    total_endpoint_bytes_received: Option<u64>,
+    relay_bytes_sent: Option<u64>,
+    relay_bytes_received: Option<u64>,
+    retry_bytes: Option<u64>,
+    handshake_bytes: Option<u64>,
+    doc_gossip_control_bytes: Option<u64>,
+    note: &'static str,
+}
+
+struct AppStats {
+    endpoint_id: String,
+    started: Instant,
+    started_at_unix_ms: u64,
+    docs_alpn_attempts: AtomicU64,
+    docs_alpn_successes: AtomicU64,
+    docs_alpn_failures: AtomicU64,
+    docs_alpn_timeouts: AtomicU64,
+    docs_alpn_self_skips: AtomicU64,
+    doc_resyncs: AtomicU64,
+    doc_restarts: AtomicU64,
+    doc_insert_local: AtomicU64,
+    doc_insert_remote: AtomicU64,
+    doc_content_ready: AtomicU64,
+    doc_pending_content_ready: AtomicU64,
+    blob_downloaded_count: AtomicU64,
+    blob_downloaded_bytes: AtomicU64,
+    blob_download_duration_ms: AtomicU64,
+    blob_already_local: AtomicU64,
+    blob_download_failures: AtomicU64,
+    blob_provider_attempts: AtomicU64,
+    blob_provider_failures: AtomicU64,
+    http_requests: AtomicU64,
+    http_responses: AtomicU64,
+    http_response_body_bytes: AtomicU64,
+    http_requests_by_route: StdMutex<BTreeMap<String, u64>>,
+    http_responses_by_status: StdMutex<BTreeMap<String, u64>>,
+}
+
+impl AppStats {
+    fn new(endpoint_id: String) -> Self {
+        Self {
+            endpoint_id,
+            started: Instant::now(),
+            started_at_unix_ms: unix_now_ms(),
+            docs_alpn_attempts: AtomicU64::new(0),
+            docs_alpn_successes: AtomicU64::new(0),
+            docs_alpn_failures: AtomicU64::new(0),
+            docs_alpn_timeouts: AtomicU64::new(0),
+            docs_alpn_self_skips: AtomicU64::new(0),
+            doc_resyncs: AtomicU64::new(0),
+            doc_restarts: AtomicU64::new(0),
+            doc_insert_local: AtomicU64::new(0),
+            doc_insert_remote: AtomicU64::new(0),
+            doc_content_ready: AtomicU64::new(0),
+            doc_pending_content_ready: AtomicU64::new(0),
+            blob_downloaded_count: AtomicU64::new(0),
+            blob_downloaded_bytes: AtomicU64::new(0),
+            blob_download_duration_ms: AtomicU64::new(0),
+            blob_already_local: AtomicU64::new(0),
+            blob_download_failures: AtomicU64::new(0),
+            blob_provider_attempts: AtomicU64::new(0),
+            blob_provider_failures: AtomicU64::new(0),
+            http_requests: AtomicU64::new(0),
+            http_responses: AtomicU64::new(0),
+            http_response_body_bytes: AtomicU64::new(0),
+            http_requests_by_route: StdMutex::new(BTreeMap::new()),
+            http_responses_by_status: StdMutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn snapshot(&self) -> StatsSnapshot {
+        let downloaded_bytes = load_atomic(&self.blob_downloaded_bytes);
+        let download_duration_ms = load_atomic(&self.blob_download_duration_ms);
+        let bytes_per_second = if download_duration_ms == 0 {
+            0
+        } else {
+            downloaded_bytes.saturating_mul(1000) / download_duration_ms
+        };
+        StatsSnapshot {
+            endpoint_id: self.endpoint_id.clone(),
+            uptime_ms: self.started.elapsed().as_millis() as u64,
+            started_at_unix_ms: self.started_at_unix_ms,
+            docs_alpn: DocsAlpnStatsSnapshot {
+                attempts: load_atomic(&self.docs_alpn_attempts),
+                successes: load_atomic(&self.docs_alpn_successes),
+                failures: load_atomic(&self.docs_alpn_failures),
+                timeouts: load_atomic(&self.docs_alpn_timeouts),
+                self_skips: load_atomic(&self.docs_alpn_self_skips),
+            },
+            document_sync: DocumentSyncStatsSnapshot {
+                resyncs: load_atomic(&self.doc_resyncs),
+                restarts: load_atomic(&self.doc_restarts),
+                insert_local: load_atomic(&self.doc_insert_local),
+                insert_remote: load_atomic(&self.doc_insert_remote),
+                content_ready: load_atomic(&self.doc_content_ready),
+                pending_content_ready: load_atomic(&self.doc_pending_content_ready),
+            },
+            content_hydration: ContentHydrationStatsSnapshot {
+                downloaded_blobs: load_atomic(&self.blob_downloaded_count),
+                downloaded_bytes,
+                download_duration_ms,
+                bytes_per_second,
+                already_local: load_atomic(&self.blob_already_local),
+                download_failures: load_atomic(&self.blob_download_failures),
+                provider_attempts: load_atomic(&self.blob_provider_attempts),
+                provider_failures: load_atomic(&self.blob_provider_failures),
+            },
+            http: HttpStatsSnapshot {
+                requests: load_atomic(&self.http_requests),
+                responses: load_atomic(&self.http_responses),
+                response_body_bytes: load_atomic(&self.http_response_body_bytes),
+                requests_by_route: self
+                    .http_requests_by_route
+                    .lock()
+                    .map(|routes| routes.clone())
+                    .unwrap_or_default(),
+                responses_by_status: self
+                    .http_responses_by_status
+                    .lock()
+                    .map(|statuses| statuses.clone())
+                    .unwrap_or_default(),
+            },
+            transport: TransportStatsSnapshot {
+                transport_metrics_available: false,
+                total_endpoint_bytes_sent: None,
+                total_endpoint_bytes_received: None,
+                relay_bytes_sent: None,
+                relay_bytes_received: None,
+                retry_bytes: None,
+                handshake_bytes: None,
+                doc_gossip_control_bytes: None,
+                note: "Iroh transport/relay/control byte counters are not exposed through the current local app instrumentation.",
+            },
+        }
+    }
+}
+
+fn load_atomic(value: &AtomicU64) -> u64 {
+    value.load(Ordering::Relaxed)
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+fn stats_snapshot() -> StatsSnapshot {
+    APP_STATS
+        .get()
+        .map(|stats| stats.snapshot())
+        .unwrap_or_else(|| AppStats::new("uninitialized".to_string()).snapshot())
+}
+
+fn with_stats(action: impl FnOnce(&AppStats)) {
+    if let Some(stats) = APP_STATS.get() {
+        action(stats);
+    }
+}
+
+fn increment(value: &AtomicU64) {
+    value.fetch_add(1, Ordering::Relaxed);
+}
+
+fn record_docs_alpn_attempt() {
+    with_stats(|stats| increment(&stats.docs_alpn_attempts));
+}
+
+fn record_docs_alpn_success() {
+    with_stats(|stats| increment(&stats.docs_alpn_successes));
+}
+
+fn record_docs_alpn_failure() {
+    with_stats(|stats| increment(&stats.docs_alpn_failures));
+}
+
+fn record_docs_alpn_timeout() {
+    with_stats(|stats| increment(&stats.docs_alpn_timeouts));
+}
+
+fn record_docs_alpn_self_skip() {
+    with_stats(|stats| increment(&stats.docs_alpn_self_skips));
+}
+
+fn record_live_sync_restart() {
+    with_stats(|stats| increment(&stats.doc_restarts));
+}
+
+fn record_doc_resync() {
+    with_stats(|stats| increment(&stats.doc_resyncs));
+}
+
+fn record_doc_insert_local() {
+    with_stats(|stats| increment(&stats.doc_insert_local));
+}
+
+fn record_doc_insert_remote() {
+    with_stats(|stats| increment(&stats.doc_insert_remote));
+}
+
+fn record_doc_content_ready() {
+    with_stats(|stats| increment(&stats.doc_content_ready));
+}
+
+fn record_doc_pending_content_ready() {
+    with_stats(|stats| increment(&stats.doc_pending_content_ready));
+}
+
+fn record_blob_already_local() {
+    with_stats(|stats| increment(&stats.blob_already_local));
+}
+
+fn record_blob_provider_attempt() {
+    with_stats(|stats| increment(&stats.blob_provider_attempts));
+}
+
+fn record_blob_provider_failure() {
+    with_stats(|stats| increment(&stats.blob_provider_failures));
+}
+
+fn record_blob_download_failure() {
+    with_stats(|stats| increment(&stats.blob_download_failures));
+}
+
+fn record_blob_download_success(bytes: u64, duration_ms: u64) {
+    with_stats(|stats| {
+        increment(&stats.blob_downloaded_count);
+        stats
+            .blob_downloaded_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        stats
+            .blob_download_duration_ms
+            .fetch_add(duration_ms.max(1), Ordering::Relaxed);
+    });
+}
+
+fn record_http_request(method: &str, path: &str) {
+    with_stats(|stats| {
+        increment(&stats.http_requests);
+        let key = format!("{} {}", method, normalized_route(path));
+        if let Ok(mut routes) = stats.http_requests_by_route.lock() {
+            *routes.entry(key).or_default() += 1;
+        }
+    });
+}
+
+fn record_http_response(status: &str, body_bytes: u64) {
+    with_stats(|stats| {
+        increment(&stats.http_responses);
+        stats
+            .http_response_body_bytes
+            .fetch_add(body_bytes, Ordering::Relaxed);
+        if let Ok(mut statuses) = stats.http_responses_by_status.lock() {
+            *statuses.entry(status.to_string()).or_default() += 1;
+        }
+    });
+}
+
+fn normalized_route(path: &str) -> &'static str {
+    if path == "/" {
+        "/"
+    } else if path == "/stats.json" {
+        "/stats.json"
+    } else if path == "/import" {
+        "/import"
+    } else if tss_document_path(path).is_some() {
+        "/tss/*"
+    } else if document_route_path(path).is_some() {
+        "/documents/*"
+    } else if named_document_path(path).is_some() {
+        "/document/*"
+    } else {
+        "other"
+    }
 }
 
 #[derive(Serialize)]
