@@ -11,7 +11,9 @@ use std::{
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use iroh::{endpoint::presets, endpoint::RemoteInfo, protocol::Router as IrohRouter, Endpoint};
+use iroh::{
+    endpoint::presets, endpoint::RemoteInfo, protocol::Router as IrohRouter, Endpoint, EndpointAddr,
+};
 use iroh::{EndpointId, SecretKey};
 use iroh_blobs::{
     api::downloader::{DownloadProgressItem, Shuffled},
@@ -36,7 +38,6 @@ use tokio::time::{timeout, Duration};
 const STORE_DIR: &str = ".iroh-blobs";
 const DOCS_DIR: &str = ".iroh-docs";
 const RECEIVER_DIR: &str = ".iroh-receiver";
-const RECEIVER_IMPORT_STATE_FILE: &str = "import-state.json";
 const ENDPOINT_KEY_FILE: &str = ".iroh-endpoint.key";
 const PROVIDER_INFO_FILE: &str = ".iroh-doc-index-provider.json";
 const IROH_SERVICES_API_KEY_FILE: &str = "iroh_api_key.txt";
@@ -495,13 +496,6 @@ async fn main() -> Result<()> {
             .context("usage: cargo run -- doc-index-import <doc-ticket>")?;
         return import_doc_index(&repo_root, ticket).await;
     }
-    if args.get(1).map(String::as_str) == Some("doc-index-receive") {
-        let listen = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:4949");
-        return receive_doc_index(&repo_root, listen).await;
-    }
-    if args.get(1).map(String::as_str) == Some("doc-index-send") {
-        return send_doc_index(&repo_root, Some(&args[2..]), "127.0.0.1:4939").await;
-    }
     if args.get(1).map(String::as_str) == Some("relay-check") {
         return relay_check(&args[2..]).await;
     }
@@ -547,7 +541,7 @@ async fn main() -> Result<()> {
     }
 
     anyhow::bail!(
-        "usage: bottom_up [doc-index-receive [addr] | doc-index-import <ticket> | doc-index-send [namespace [name]] | relay-check <endpoint-id> [docs|blobs|gossip|raw-alpn] | doc-index-set-app <namespace> [hash] | doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash> | build-app [ckeditor-hash] | present [app root pages addr]]"
+        "usage: bottom_up [doc-index-import <ticket> | relay-check <endpoint-id> [docs|blobs|gossip|raw-alpn] | doc-index-set-app <namespace> [hash] | doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash> | build-app [ckeditor-hash] | present [app root pages addr]]"
     )
 }
 
@@ -730,6 +724,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .bind()
         .await
         .context("binding Iroh endpoint")?;
+    println!("document host endpoint id: {}", endpoint.id());
     let _services_client =
         start_iroh_services_client(&bottom_up_dir, &endpoint, "bottom-up-host").await?;
     let gossip = Gossip::builder().spawn(endpoint.clone());
@@ -743,13 +738,12 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .accept(DOCS_ALPN, docs.clone())
         .spawn();
     let provider_path = bottom_up_dir.join(PROVIDER_INFO_FILE);
-    let provider = load_provider_info(&provider_path).await?;
+    let provider = ensure_local_default_document(&store, &endpoint, &docs, &provider_path).await?;
     spawn_provider_live_syncs(
         store.clone(),
         endpoint.clone(),
         docs.clone(),
         provider.clone(),
-        None,
     );
     if provider.doc_namespace.is_empty() {
         println!("document host ready with no known documents");
@@ -765,82 +759,16 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
     Ok(())
 }
 
-async fn send_doc_index(
-    repo_root: &Path,
-    args: Option<&[String]>,
-    listen: &'static str,
-) -> Result<()> {
-    println!("opening bottom_up filesystem blob store");
-    let bottom_up_dir = runtime_dir(repo_root);
-    let store = FsStore::load(bottom_up_dir.join(STORE_DIR))
-        .await
-        .context("opening bottom_up filesystem blob store")?;
-    println!("opened bottom_up filesystem blob store");
-    let args = args.unwrap_or(&[]);
-    let docs_dir = bottom_up_dir.join(DOCS_DIR);
-    tokio::fs::create_dir_all(&docs_dir)
-        .await
-        .with_context(|| format!("creating {}", docs_dir.display()))?;
-
-    let endpoint_secret = load_or_create_endpoint_secret(&bottom_up_dir).await?;
-    let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(endpoint_secret)
-        .bind()
-        .await
-        .context("binding Iroh endpoint")?;
-    let _services_client =
-        start_iroh_services_client(&bottom_up_dir, &endpoint, "bottom-up-provider").await?;
-    let gossip = Gossip::builder().spawn(endpoint.clone());
-    let docs = Docs::persistent(docs_dir)
-        .spawn(endpoint.clone(), store.as_ref().clone(), gossip.clone())
-        .await
-        .context("spawning Iroh docs protocol")?;
-    let provider_path = bottom_up_dir.join(PROVIDER_INFO_FILE);
-    let mut provider = load_provider_info(&provider_path).await?;
-    let iroh_router = IrohRouter::builder(endpoint.clone())
-        .accept(BLOBS_ALPN, BlobsProtocol::new(&store, None))
-        .accept(GOSSIP_ALPN, gossip)
-        .accept(DOCS_ALPN, docs.clone())
-        .spawn();
-    if args.is_empty() && provider.doc_namespace.is_empty() {
-        println!("document host ready with no known documents");
-        println!("presenting documents at http://{listen}/");
-        serve_empty_host_until_ctrl_c(
-            store.clone(),
-            provider_path,
-            endpoint.clone(),
-            docs.clone(),
-            listen,
-        )
-        .await?;
-        iroh_router.shutdown().await?;
-        return Ok(());
+async fn ensure_local_default_document(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    provider_path: &Path,
+) -> Result<ProviderInfo> {
+    let mut provider = load_provider_info(provider_path).await?;
+    if !provider.doc_namespace.is_empty() {
+        return Ok(provider);
     }
-    let doc_name = args.get(1).cloned().unwrap_or_else(|| "tss".to_string());
-    let doc = if let Some(namespace_text) = args.first() {
-        let namespace = iroh_docs::NamespaceId::from_str(namespace_text)
-            .context("parsing document namespace")?;
-        docs.open(namespace)
-            .await?
-            .with_context(|| format!("document namespace {namespace} is not local"))?
-    } else if let Some((namespace_text, _)) = provider
-        .doc_namespace
-        .iter()
-        .find(|(_, doc)| doc.name == "tss")
-        .or_else(|| provider.doc_namespace.iter().next())
-    {
-        let namespace = iroh_docs::NamespaceId::from_str(namespace_text)
-            .context("parsing provider document namespace")?;
-        docs.open(namespace)
-            .await?
-            .with_context(|| format!("document namespace {namespace} is not local"))?
-    } else {
-        docs.create().await.context("creating initial tss doc")?
-    };
-    let author = docs
-        .author_default()
-        .await
-        .context("getting default author")?;
 
     let default_app_hash =
         Hash::from_str(DEFAULT_APP_COLLECTION_HASH).context("parsing app hash")?;
@@ -849,9 +777,28 @@ async fn send_doc_index(
     let default_pages_hash =
         Hash::from_str(DEFAULT_PAGES_COLLECTION_HASH).context("parsing pages hash")?;
 
-    let app_hash =
+    if verify_collection(store, default_app_hash, "default app")
+        .await
+        .is_err()
+        || verify_collection(store, default_root_hash, "default root page")
+            .await
+            .is_err()
+        || verify_collection(store, default_pages_hash, "default pages")
+            .await
+            .is_err()
+    {
+        return Ok(provider);
+    }
+
+    let doc = docs.create().await.context("creating initial tss doc")?;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+
+    let _app_hash =
         doc_hash_or_initialize(&store, &doc, author, "app.collection", default_app_hash).await?;
-    let root_hash = doc_hash_or_initialize(
+    let _root_hash = doc_hash_or_initialize(
         &store,
         &doc,
         author,
@@ -859,7 +806,7 @@ async fn send_doc_index(
         default_root_hash,
     )
     .await?;
-    let pages_hash =
+    let _pages_hash =
         doc_hash_or_initialize(&store, &doc, author, "pages.collection", default_pages_hash)
             .await?;
 
@@ -881,14 +828,14 @@ async fn send_doc_index(
     provider.doc_namespace.insert(
         namespace.clone(),
         ProviderDocumentInfo {
-            name: doc_name.clone(),
+            name: "tss".to_string(),
             read_ticket: read_ticket.to_string(),
             write_ticket: Some(write_ticket.to_string()),
         },
     );
-    persist_provider_info(&provider_path, &provider).await?;
+    persist_provider_info(provider_path, &provider).await?;
 
-    println!("doc index sender ready");
+    println!("initialized local writable tss document");
     println!("provider endpoint id: {}", provider.endpoint_id);
     println!("provider endpoint addr: {}", provider.endpoint_addr);
     println!("doc namespace: {namespace}");
@@ -903,41 +850,9 @@ async fn send_doc_index(
     }
     println!(
         "provider/sync peer info persisted at {}",
-        bottom_up_dir.join(PROVIDER_INFO_FILE).display()
+        provider_path.display()
     );
-    println!("presenting documents at http://{listen}/");
-    println!("press Ctrl-C to stop the sender and presenter");
-
-    let active_state = Arc::new(Mutex::new(ProviderPresenterState {
-        namespace: doc.id(),
-        app_hash,
-        root_hash,
-        pages_hash,
-        app_timestamp: None,
-        root_timestamp: None,
-        pages_timestamp: None,
-    }));
-    spawn_provider_live_syncs(
-        store.clone(),
-        endpoint.clone(),
-        docs.clone(),
-        provider.clone(),
-        Some(active_state.clone()),
-    );
-
-    serve_presenter_until_ctrl_c(
-        store.clone(),
-        active_state,
-        provider_path,
-        endpoint.clone(),
-        docs.clone(),
-        doc.clone(),
-        author,
-        listen,
-    )
-    .await?;
-    iroh_router.shutdown().await?;
-    Ok(())
+    Ok(provider)
 }
 
 async fn set_doc_index_app_collection(
@@ -1041,47 +956,6 @@ async fn import_doc_index(repo_root: &Path, ticket_text: &str) -> Result<()> {
     Ok(())
 }
 
-async fn receive_doc_index(repo_root: &Path, listen: &str) -> Result<()> {
-    let receiver = Arc::new(start_receiver_node(repo_root).await?);
-    let import_state_path = receiver.receiver_dir.join(RECEIVER_IMPORT_STATE_FILE);
-    let progress = Arc::new(Mutex::new(ImportProgress {
-        step: "ready".to_string(),
-        detail: "Paste a read ticket to import TSS.".to_string(),
-        done: false,
-        error: None,
-    }));
-    if let Some(state) = load_receiver_import_state(&import_state_path).await? {
-        if let Some(ticket) = state.read_ticket.clone() {
-            spawn_receiver_live_sync(receiver.clone(), import_state_path.clone(), ticket);
-        }
-    }
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("binding receiver presenter on {listen}"))?;
-    println!("receiver presenter at http://{listen}/tss/");
-    loop {
-        tokio::select! {
-            result = listener.accept() => {
-                let (stream, _) = result.context("accepting receiver presenter connection")?;
-                let receiver = receiver.clone();
-                let progress = progress.clone();
-                let import_state_path = import_state_path.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = handle_receiver_request(receiver, progress, import_state_path, stream).await {
-                        eprintln!("receiver request failed: {error:?}");
-                    }
-                });
-            }
-            result = tokio::signal::ctrl_c() => {
-                result.context("waiting for Ctrl-C")?;
-                break;
-            }
-        }
-    }
-    receiver.iroh_router.shutdown().await?;
-    Ok(())
-}
-
 async fn start_receiver_node(repo_root: &Path) -> Result<ReceiverNode> {
     let receiver_dir = runtime_dir(repo_root).join(RECEIVER_DIR);
     let blobs_dir = receiver_dir.join("blobs");
@@ -1120,212 +994,6 @@ async fn start_receiver_node(repo_root: &Path) -> Result<ReceiverNode> {
         iroh_router,
         _services_client: services_client,
     })
-}
-
-async fn handle_receiver_request(
-    receiver: Arc<ReceiverNode>,
-    progress: Arc<Mutex<ImportProgress>>,
-    import_state_path: PathBuf,
-    stream: tokio::net::TcpStream,
-) -> Result<()> {
-    let mut reader = TokioBufReader::new(stream);
-    let mut request_line = String::new();
-    reader
-        .read_line(&mut request_line)
-        .await
-        .context("reading receiver request line")?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let path = parts
-        .next()
-        .unwrap_or("/")
-        .split('?')
-        .next()
-        .unwrap_or("/")
-        .to_string();
-    let mut content_length = 0usize;
-    loop {
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .context("reading receiver header")?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some(value) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
-        {
-            content_length = value.trim().parse().unwrap_or(0);
-        }
-    }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body)
-            .await
-            .context("reading receiver request body")?;
-    }
-    let mut stream = reader.into_inner();
-
-    if method == "POST" && path == "/import" {
-        let ticket = form_value(&body, "ticket").context("POST /import requires ticket")?;
-        {
-            let mut progress = progress.lock().await;
-            *progress = ImportProgress {
-                step: "queued".to_string(),
-                detail: "Import queued.".to_string(),
-                done: false,
-                error: None,
-            };
-        }
-        let receiver_for_task = receiver.clone();
-        let progress_for_task = progress.clone();
-        tokio::spawn(async move {
-            match hydrate_doc_index_ticket(&receiver_for_task, &ticket, &progress_for_task).await {
-                Ok(mut state) => {
-                    state.read_ticket = Some(ticket.clone());
-                    state.write_ticket = Some(state.write_ticket.unwrap_or(false));
-                    if let Err(error) = persist_receiver_import_state(
-                        &receiver_for_task
-                            .receiver_dir
-                            .join(RECEIVER_IMPORT_STATE_FILE),
-                        &state,
-                    )
-                    .await
-                    {
-                        let mut progress = progress_for_task.lock().await;
-                        progress.error = Some(format!("failed to persist import state: {error:#}"));
-                        progress.done = false;
-                    } else {
-                        spawn_receiver_live_sync(
-                            receiver_for_task.clone(),
-                            receiver_for_task
-                                .receiver_dir
-                                .join(RECEIVER_IMPORT_STATE_FILE),
-                            ticket,
-                        );
-                    }
-                }
-                Err(error) => {
-                    let mut progress = progress_for_task.lock().await;
-                    progress.step = "error".to_string();
-                    progress.detail = "Import failed.".to_string();
-                    progress.error = Some(format!("{error:#}"));
-                    progress.done = false;
-                }
-            }
-        });
-        return write_async_http_response(
-            &mut stream,
-            "303 See Other",
-            "text/plain; charset=utf-8",
-            b"see /progress\n",
-        )
-        .await;
-    }
-
-    if path == "/progress" {
-        let progress = progress.lock().await.clone();
-        return write_async_http_response(
-            &mut stream,
-            "200 OK",
-            "text/html; charset=utf-8",
-            progress_page(&progress).as_bytes(),
-        )
-        .await;
-    }
-
-    if let Some(state) = load_receiver_import_state(&import_state_path).await? {
-        let presenter_path = tss_relative_path(&path);
-        if method == "POST" && is_document_edit_path(presenter_path) {
-            if !state.write_ticket.unwrap_or(false) {
-                return write_async_http_response(
-                    &mut stream,
-                    "403 Forbidden",
-                    "text/plain; charset=utf-8",
-                    b"this copy was imported read-only\n",
-                )
-                .await;
-            }
-            let response = apply_receiver_document_edit(
-                &receiver,
-                &import_state_path,
-                state,
-                presenter_path,
-                &body,
-            )
-            .await;
-            return match response {
-                Ok(body) => {
-                    write_async_http_response(&mut stream, "200 OK", "application/json", &body)
-                        .await
-                }
-                Err(error) => {
-                    let body = format!("{}\n", error);
-                    write_async_http_response(
-                        &mut stream,
-                        "500 Internal Server Error",
-                        "text/plain; charset=utf-8",
-                        body.as_bytes(),
-                    )
-                    .await
-                }
-            };
-        }
-        let response = route_presenter_request(
-            &receiver.store,
-            Hash::from_str(&state.app_collection_hash).context("parsing persisted app hash")?,
-            Hash::from_str(&state.root_page_collection_hash)
-                .context("parsing persisted root page hash")?,
-            Hash::from_str(&state.pages_collection_hash).context("parsing persisted pages hash")?,
-            state.write_ticket.unwrap_or(false),
-            presenter_path,
-        )
-        .await;
-        return match response {
-            Ok((status, content_type, body)) => {
-                write_async_http_response(&mut stream, status, content_type, &body).await
-            }
-            Err(error) => {
-                let body = format!("{}\n", error);
-                write_async_http_response(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    "text/plain; charset=utf-8",
-                    body.as_bytes(),
-                )
-                .await
-            }
-        };
-    }
-
-    if path == "/" || path == "/tss" || path == "/tss/" {
-        return write_async_http_response(
-            &mut stream,
-            "200 OK",
-            "text/html; charset=utf-8",
-            onboarding_page().as_bytes(),
-        )
-        .await;
-    }
-
-    write_async_http_response(
-        &mut stream,
-        "404 Not Found",
-        "text/plain; charset=utf-8",
-        b"not found\n",
-    )
-    .await
-}
-
-fn tss_relative_path(path: &str) -> &str {
-    match path.strip_prefix("/tss") {
-        Some("") => "/",
-        Some(rest) => rest,
-        None => path,
-    }
 }
 
 async fn hydrate_doc_index_ticket(
@@ -1585,23 +1253,6 @@ async fn update_progress(progress: &Arc<Mutex<ImportProgress>>, step: &str, deta
     progress.error = None;
 }
 
-async fn persist_receiver_import_state(path: &Path, state: &ReceiverImportState) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(state).context("encoding receiver import state")?;
-    tokio::fs::write(path, bytes)
-        .await
-        .with_context(|| format!("writing {}", path.display()))
-}
-
-async fn load_receiver_import_state(path: &Path) -> Result<Option<ReceiverImportState>> {
-    match tokio::fs::read(path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .with_context(|| format!("parsing {}", path.display())),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
-    }
-}
-
 fn is_document_edit_path(path: &str) -> bool {
     matches!(
         path,
@@ -1612,77 +1263,6 @@ fn is_document_edit_path(path: &str) -> bool {
             | "/delete-page"
             | "/rename-page"
     )
-}
-
-async fn apply_receiver_document_edit(
-    receiver: &ReceiverNode,
-    import_state_path: &Path,
-    mut state: ReceiverImportState,
-    endpoint: &str,
-    body: &[u8],
-) -> Result<Vec<u8>> {
-    let ticket_text = state
-        .read_ticket
-        .clone()
-        .context("write-capable receiver state has no persisted ticket")?;
-    let ticket = DocTicket::from_str(&ticket_text).context("parsing persisted write ticket")?;
-    if !matches!(ticket.capability, Capability::Write(_)) {
-        anyhow::bail!("persisted ticket is not write-capable");
-    }
-    let provider_addrs = ticket.nodes.clone();
-    let doc = receiver
-        .docs
-        .import(ticket)
-        .await
-        .context("opening write-capable doc")?;
-    doc.start_sync(provider_addrs)
-        .await
-        .context("starting write-capable doc sync with ticket providers")?;
-    let author = receiver
-        .docs
-        .author_default()
-        .await
-        .context("getting receiver default author")?;
-
-    let mutation = build_document_mutation(
-        &receiver.store,
-        &state.pages_collection_hash,
-        endpoint,
-        body,
-    )
-    .await?;
-    let previous_root_page_hash =
-        Hash::from_str(&state.root_page_collection_hash).context("parsing previous root hash")?;
-    publish_document_mutation(
-        &receiver.store,
-        &doc,
-        author,
-        previous_root_page_hash,
-        &mutation,
-    )
-    .await?;
-
-    let pages_collection = load_collection(&receiver.store, mutation.pages_hash, "rebuilt pages")
-        .await
-        .context("loading rebuilt pages collection")?;
-    state.root_page_collection_hash = mutation.root_page_hash.to_string();
-    state.pages_collection_hash = mutation.pages_hash.to_string();
-    state.root_page_collection_timestamp = None;
-    state.pages_collection_timestamp = None;
-    state.page_count = collection_entries(&pages_collection)
-        .into_iter()
-        .filter(|(name, _)| name.starts_with("page::"))
-        .count();
-    state.asset_count = count_pages_collection_assets(&receiver.store, &pages_collection).await;
-    persist_receiver_import_state(import_state_path, &state).await?;
-    receiver
-        .store
-        .as_ref()
-        .sync_db()
-        .await
-        .context("syncing receiver blob store after document edit")?;
-
-    serde_json::to_vec_pretty(&mutation.response).context("encoding document edit response")
 }
 
 async fn build_document_mutation(
@@ -2306,71 +1886,19 @@ async fn set_doc_hash(
     Ok(())
 }
 
-async fn count_pages_collection_assets(store: &FsStore, pages_collection: &Collection) -> usize {
-    let mut count = 0usize;
-    for (name, hash) in collection_entries(pages_collection) {
-        if !name.starts_with("page::") {
-            continue;
-        }
-        if let Ok(collection) = load_collection(store, hash, &name).await {
-            count += collection
-                .iter()
-                .filter(|(entry_name, _)| entry_name.starts_with("images::"))
-                .count();
-        }
-    }
-    count
-}
-
-fn spawn_receiver_live_sync(
-    receiver: Arc<ReceiverNode>,
-    import_state_path: PathBuf,
-    ticket_text: String,
-) {
-    tokio::spawn(async move {
-        supervise_receiver_live_sync(receiver, import_state_path, ticket_text).await;
-    });
-}
-
-async fn supervise_receiver_live_sync(
-    receiver: Arc<ReceiverNode>,
-    import_state_path: PathBuf,
-    ticket_text: String,
-) {
-    let mut delay = Duration::from_secs(1);
-    loop {
-        match run_receiver_live_sync_once(
-            receiver.clone(),
-            import_state_path.clone(),
-            ticket_text.clone(),
-        )
-        .await
-        {
-            Ok(()) => eprintln!("receiver live sync ended unexpectedly"),
-            Err(error) => eprintln!("receiver live sync stopped: {error:?}"),
-        }
-        eprintln!("receiver live sync restarting in {}s", delay.as_secs());
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(Duration::from_secs(60));
-    }
-}
-
 fn spawn_provider_live_syncs(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
     provider: ProviderInfo,
-    active_state: Option<Arc<Mutex<ProviderPresenterState>>>,
 ) {
     for (namespace, document) in provider.doc_namespace {
         let ticket = document.read_ticket;
         let store = store.clone();
         let endpoint = endpoint.clone();
         let docs = docs.clone();
-        let active_state = active_state.clone();
         tokio::spawn(async move {
-            supervise_provider_live_sync(store, endpoint, docs, namespace, ticket, active_state)
-                .await;
+            supervise_provider_live_sync(store, endpoint, docs, namespace, ticket).await;
         });
     }
 }
@@ -2381,10 +1909,9 @@ fn spawn_provider_live_sync(
     docs: Docs,
     namespace: String,
     ticket: String,
-    active_state: Option<Arc<Mutex<ProviderPresenterState>>>,
 ) {
     tokio::spawn(async move {
-        supervise_provider_live_sync(store, endpoint, docs, namespace, ticket, active_state).await;
+        supervise_provider_live_sync(store, endpoint, docs, namespace, ticket).await;
     });
 }
 
@@ -2394,7 +1921,6 @@ async fn supervise_provider_live_sync(
     docs: Docs,
     namespace: String,
     ticket_text: String,
-    active_state: Option<Arc<Mutex<ProviderPresenterState>>>,
 ) {
     let mut delay = Duration::from_secs(1);
     loop {
@@ -2404,7 +1930,6 @@ async fn supervise_provider_live_sync(
             docs.clone(),
             namespace.clone(),
             ticket_text.clone(),
-            active_state.clone(),
         )
         .await
         {
@@ -2420,13 +1945,54 @@ async fn supervise_provider_live_sync(
     }
 }
 
+async fn refreshed_sync_peers(
+    endpoint: &Endpoint,
+    ticket_peers: &[EndpointAddr],
+) -> Vec<EndpointAddr> {
+    let mut by_id = BTreeMap::new();
+    for peer in ticket_peers {
+        by_id.entry(peer.id).or_insert_with(|| peer.clone());
+    }
+    for peer in ticket_peers {
+        by_id
+            .entry(peer.id)
+            .or_insert_with(|| EndpointAddr::new(peer.id));
+        if peer.id == endpoint.id() {
+            continue;
+        }
+        match timeout(
+            Duration::from_secs(10),
+            endpoint.connect(EndpointAddr::new(peer.id), DOCS_ALPN),
+        )
+        .await
+        {
+            Ok(Ok(connection)) => {
+                println!("refreshed sync peer {} via docs ALPN dial", peer.id);
+                drop(connection);
+            }
+            Ok(Err(error)) => {
+                eprintln!("sync peer {} docs ALPN dial failed: {error:?}", peer.id);
+            }
+            Err(_) => {
+                eprintln!("sync peer {} docs ALPN dial timed out", peer.id);
+            }
+        }
+        if let Some(info) = endpoint.remote_info(peer.id).await {
+            by_id.insert(
+                peer.id,
+                EndpointAddr::from_parts(info.id(), info.into_addrs().map(|addr| addr.into_addr())),
+            );
+        }
+    }
+    by_id.into_values().collect()
+}
+
 async fn run_provider_live_sync_once(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
     namespace: String,
     ticket_text: String,
-    active_state: Option<Arc<Mutex<ProviderPresenterState>>>,
 ) -> Result<()> {
     let ticket = DocTicket::from_str(&ticket_text).context("parsing provider sync doc ticket")?;
     let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
@@ -2439,7 +2005,7 @@ async fn run_provider_live_sync_once(
         .import(ticket)
         .await
         .context("joining provider live sync doc ticket")?;
-    doc.start_sync(provider_addrs)
+    doc.start_sync(refreshed_sync_peers(&endpoint, &provider_addrs).await)
         .await
         .context("starting provider live sync with ticket providers")?;
     sync_provider_doc_current_entries(
@@ -2449,81 +2015,105 @@ async fn run_provider_live_sync_once(
         &namespace,
         &doc,
         is_write_ticket,
-        active_state.as_ref(),
     )
     .await?;
     let mut events = doc
         .subscribe()
         .await
         .context("subscribing to provider doc")?;
+    let mut resync = tokio::time::interval(Duration::from_secs(60));
+    resync.tick().await;
     println!("provider live sync subscribed to {namespace}");
-    while let Some(event) = events.next().await {
-        match event.context("reading provider doc live event")? {
-            LiveEvent::InsertLocal { entry } => {
-                let Some(key) = index_entry_key(entry.key())? else {
-                    continue;
+    loop {
+        tokio::select! {
+            event = events.next() => {
+                let Some(event) = event else {
+                    anyhow::bail!("provider doc live event stream ended for {namespace}");
                 };
-                println!(
-                    "provider live sync local {namespace} {key}: {} ({})",
-                    entry.content_hash(),
-                    entry.timestamp()
-                );
-                if let Err(error) = sync_provider_doc_index_entry(
-                    &store,
-                    &endpoint,
-                    &provider_ids,
-                    &namespace,
-                    key,
-                    entry.content_hash(),
-                    entry.timestamp(),
-                    is_write_ticket,
-                    active_state.as_ref(),
-                )
-                .await
-                {
-                    eprintln!("provider live sync failed for local {key}: {error:?}");
+                match event.context("reading provider doc live event")? {
+                    LiveEvent::InsertLocal { entry } => {
+                        let Some(key) = index_entry_key(entry.key())? else {
+                            continue;
+                        };
+                        println!(
+                            "provider live sync local {namespace} {key}: {} ({})",
+                            entry.content_hash(),
+                            entry.timestamp()
+                        );
+                        if let Err(error) = sync_provider_doc_index_entry(
+                            &store,
+                            &endpoint,
+                            &provider_ids,
+                            &namespace,
+                            key,
+                            entry.content_hash(),
+                            entry.timestamp(),
+                            is_write_ticket,
+                        )
+                        .await
+                        {
+                            eprintln!("provider live sync failed for local {key}: {error:?}");
+                        }
+                    }
+                    LiveEvent::InsertRemote { entry, from, .. } => {
+                        let Some(key) = index_entry_key(entry.key())? else {
+                            continue;
+                        };
+                        println!(
+                            "provider live sync remote {namespace} {key} from {from}: {} ({})",
+                            entry.content_hash(),
+                            entry.timestamp()
+                        );
+                        if let Err(error) = sync_provider_doc_index_entry(
+                            &store,
+                            &endpoint,
+                            &provider_ids,
+                            &namespace,
+                            key,
+                            entry.content_hash(),
+                            entry.timestamp(),
+                            is_write_ticket,
+                        )
+                        .await
+                        {
+                            eprintln!("provider live sync failed for remote {key}: {error:?}");
+                        }
+                    }
+                    LiveEvent::ContentReady { hash } => {
+                        println!("provider live sync content ready {hash}");
+                    }
+                    LiveEvent::PendingContentReady => {
+                        println!("provider live sync pending content ready for {namespace}");
+                    }
+                    _ => {}
                 }
             }
-            LiveEvent::InsertRemote { entry, from, .. } => {
-                let key = std::str::from_utf8(entry.key())
-                    .context("remote doc entry key is not UTF-8")?;
-                if !matches!(
-                    key,
-                    "app.collection" | "root-page.collection" | "pages.collection"
-                ) {
+            _ = resync.tick() => {
+                println!("provider live sync periodic resync for {namespace}");
+                if let Err(error) = doc
+                    .start_sync(refreshed_sync_peers(&endpoint, &provider_addrs).await)
+                    .await
+                {
+                    eprintln!(
+                        "provider live sync periodic start_sync failed for {namespace}: {error:?}"
+                    );
                     continue;
                 }
-                println!(
-                    "provider live sync remote {namespace} {key} from {from}: {} ({})",
-                    entry.content_hash(),
-                    entry.timestamp()
-                );
-                if let Err(error) = sync_provider_doc_index_entry(
+                if let Err(error) = sync_provider_doc_current_entries(
                     &store,
                     &endpoint,
                     &provider_ids,
                     &namespace,
-                    key,
-                    entry.content_hash(),
-                    entry.timestamp(),
+                    &doc,
                     is_write_ticket,
-                    active_state.as_ref(),
                 )
                 .await
                 {
-                    eprintln!("provider live sync failed for {key}: {error:?}");
+                    eprintln!("provider live sync periodic resync failed for {namespace}: {error:?}");
                 }
             }
-            LiveEvent::ContentReady { hash } => {
-                println!("provider live sync content ready {hash}");
-            }
-            LiveEvent::PendingContentReady => {
-                println!("provider live sync pending content ready for {namespace}");
-            }
-            _ => {}
         }
     }
-    anyhow::bail!("provider doc live event stream ended for {namespace}");
 }
 
 async fn sync_provider_doc_current_entries(
@@ -2533,7 +2123,6 @@ async fn sync_provider_doc_current_entries(
     namespace: &str,
     doc: &iroh_docs::api::Doc,
     include_editor: bool,
-    active_state: Option<&Arc<Mutex<ProviderPresenterState>>>,
 ) -> Result<()> {
     for key in ["app.collection", "root-page.collection", "pages.collection"] {
         let entry = wait_for_doc_entry(doc, key).await?;
@@ -2546,7 +2135,6 @@ async fn sync_provider_doc_current_entries(
             entry.content_hash(),
             entry.timestamp(),
             include_editor,
-            active_state,
         )
         .await
         .with_context(|| format!("hydrating current provider entry {key}"))?;
@@ -2561,50 +2149,21 @@ async fn sync_provider_doc_index_entry(
     namespace: &str,
     key: &str,
     hash: Hash,
-    timestamp: u64,
+    _timestamp: u64,
     include_editor: bool,
-    active_state: Option<&Arc<Mutex<ProviderPresenterState>>>,
 ) -> Result<()> {
     println!("provider live sync {namespace} {key}: {hash}");
-    if let Some(active_state) = active_state {
-        let state = active_state.lock().await;
-        if state.namespace.to_string() == namespace && !state.accepts_timestamp(key, timestamp) {
-            println!("provider live sync ignored older {key}: {hash} ({timestamp})");
-            return Ok(());
-        }
-    }
     let downloader = store.downloader(endpoint);
     match key {
         "app.collection" => {
             hydrate_app_collection_hash(store, &downloader, provider_ids, hash, include_editor)
                 .await?;
-            if let Some(active_state) = active_state {
-                let mut state = active_state.lock().await;
-                if state.namespace.to_string() == namespace {
-                    state.app_hash = hash;
-                    state.app_timestamp = Some(timestamp);
-                }
-            }
         }
         "root-page.collection" => {
             hydrate_page_collection_hash(store, &downloader, provider_ids, key, hash).await?;
-            if let Some(active_state) = active_state {
-                let mut state = active_state.lock().await;
-                if state.namespace.to_string() == namespace {
-                    state.root_hash = hash;
-                    state.root_timestamp = Some(timestamp);
-                }
-            }
         }
         "pages.collection" => {
             hydrate_pages_collection_hash(store, &downloader, provider_ids, "", hash).await?;
-            if let Some(active_state) = active_state {
-                let mut state = active_state.lock().await;
-                if state.namespace.to_string() == namespace {
-                    state.pages_hash = hash;
-                    state.pages_timestamp = Some(timestamp);
-                }
-            }
         }
         _ => {}
     }
@@ -2617,96 +2176,6 @@ async fn sync_provider_doc_index_entry(
     Ok(())
 }
 
-async fn run_receiver_live_sync_once(
-    receiver: Arc<ReceiverNode>,
-    import_state_path: PathBuf,
-    ticket_text: String,
-) -> Result<()> {
-    let ticket = DocTicket::from_str(&ticket_text).context("parsing live sync doc ticket")?;
-    let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
-    let provider_addrs = ticket.nodes.clone();
-    if provider_ids.is_empty() {
-        anyhow::bail!("live sync doc ticket has no provider nodes");
-    }
-    let doc = receiver
-        .docs
-        .import(ticket)
-        .await
-        .context("joining live sync doc ticket")?;
-    doc.start_sync(provider_addrs)
-        .await
-        .context("starting receiver live sync with ticket providers")?;
-    sync_receiver_doc_current_entries(&receiver, &import_state_path, &provider_ids, &doc).await?;
-    let mut events = doc.subscribe().await.context("subscribing to doc")?;
-    println!("receiver live sync subscribed to {}", doc.id());
-    while let Some(event) = events.next().await {
-        match event.context("reading doc live event")? {
-            LiveEvent::InsertLocal { entry } => {
-                let Some(key) = index_entry_key(entry.key())? else {
-                    continue;
-                };
-                println!(
-                    "receiver live sync local {key}: {} ({})",
-                    entry.content_hash(),
-                    entry.timestamp()
-                );
-            }
-            LiveEvent::InsertRemote { entry, from, .. } => {
-                let Some(key) = index_entry_key(entry.key())? else {
-                    continue;
-                };
-                println!(
-                    "receiver live sync remote {key} from {from}: {} ({})",
-                    entry.content_hash(),
-                    entry.timestamp()
-                );
-                if let Err(error) = sync_changed_doc_index_entry(
-                    &receiver,
-                    &import_state_path,
-                    &provider_ids,
-                    key,
-                    entry.content_hash(),
-                    entry.timestamp(),
-                )
-                .await
-                {
-                    eprintln!("receiver live sync failed for {key}: {error:?}");
-                }
-            }
-            LiveEvent::ContentReady { hash } => {
-                println!("receiver live sync content ready {hash}");
-            }
-            LiveEvent::PendingContentReady => {
-                println!("receiver live sync pending content ready for {}", doc.id());
-            }
-            _ => {}
-        }
-    }
-    anyhow::bail!("receiver doc live event stream ended for {}", doc.id());
-}
-
-async fn sync_receiver_doc_current_entries(
-    receiver: &ReceiverNode,
-    import_state_path: &Path,
-    provider_ids: &[iroh::EndpointId],
-    doc: &iroh_docs::api::Doc,
-) -> Result<()> {
-    for key in ["app.collection", "root-page.collection", "pages.collection"] {
-        let entry = wait_for_doc_entry(doc, key).await?;
-        sync_changed_doc_index_entry(
-            receiver,
-            import_state_path,
-            provider_ids,
-            key,
-            entry.content_hash(),
-            entry.timestamp(),
-        )
-        .await
-        .with_context(|| format!("hydrating current receiver entry {key}"))?;
-    }
-    Ok(())
-}
-
 fn index_entry_key(bytes: &[u8]) -> Result<Option<&'static str>> {
     let key = std::str::from_utf8(bytes).context("doc entry key is not UTF-8")?;
     Ok(match key {
@@ -2715,93 +2184,6 @@ fn index_entry_key(bytes: &[u8]) -> Result<Option<&'static str>> {
         "pages.collection" => Some("pages.collection"),
         _ => None,
     })
-}
-
-async fn sync_changed_doc_index_entry(
-    receiver: &ReceiverNode,
-    import_state_path: &Path,
-    provider_ids: &[iroh::EndpointId],
-    key: &str,
-    hash: Hash,
-    timestamp: u64,
-) -> Result<()> {
-    let Some(mut state) = load_receiver_import_state(import_state_path).await? else {
-        return Ok(());
-    };
-    let (current, current_timestamp) = match key {
-        "app.collection" => (&state.app_collection_hash, state.app_collection_timestamp),
-        "root-page.collection" => (
-            &state.root_page_collection_hash,
-            state.root_page_collection_timestamp,
-        ),
-        "pages.collection" => (
-            &state.pages_collection_hash,
-            state.pages_collection_timestamp,
-        ),
-        _ => return Ok(()),
-    };
-    if current == &hash.to_string() {
-        state.set_timestamp(key, timestamp);
-        persist_receiver_import_state(import_state_path, &state).await?;
-        return Ok(());
-    }
-    if current_timestamp.is_some_and(|current| timestamp <= current) {
-        println!("receiver live sync ignored older {key}: {hash} ({timestamp})");
-        return Ok(());
-    }
-
-    println!("receiver live sync {key}: {current} -> {hash} ({timestamp})");
-    let downloader = receiver.store.downloader(&receiver.endpoint);
-    match key {
-        "app.collection" => {
-            hydrate_app_collection_hash(
-                &receiver.store,
-                &downloader,
-                provider_ids,
-                hash,
-                state.write_ticket.unwrap_or(false),
-            )
-            .await?;
-            state.app_collection_hash = hash.to_string();
-            state.app_collection_timestamp = Some(timestamp);
-        }
-        "root-page.collection" => {
-            hydrate_page_collection_hash(
-                &receiver.store,
-                &downloader,
-                provider_ids,
-                "root-page.collection",
-                hash,
-            )
-            .await?;
-            state.root_page_collection_hash = hash.to_string();
-            state.root_page_collection_timestamp = Some(timestamp);
-        }
-        "pages.collection" => {
-            let (page_count, asset_count) = hydrate_pages_collection_hash(
-                &receiver.store,
-                &downloader,
-                provider_ids,
-                state.pages_collection_hash.as_str(),
-                hash,
-            )
-            .await?;
-            state.pages_collection_hash = hash.to_string();
-            state.pages_collection_timestamp = Some(timestamp);
-            state.page_count = page_count;
-            state.asset_count = asset_count;
-        }
-        _ => {}
-    }
-    receiver
-        .store
-        .as_ref()
-        .sync_db()
-        .await
-        .context("syncing receiver blob store after live update")?;
-    persist_receiver_import_state(import_state_path, &state).await?;
-    println!("receiver live sync persisted {key}: {hash}");
-    Ok(())
 }
 
 async fn hydrate_app_collection_hash(
@@ -3143,59 +2525,6 @@ fn parse_optional_hash(value: &str, label: &str) -> Result<Option<Hash>> {
         .with_context(|| format!("parsing {label}"))
 }
 
-async fn serve_presenter_until_ctrl_c(
-    store: FsStore,
-    state: Arc<Mutex<ProviderPresenterState>>,
-    provider_path: PathBuf,
-    endpoint: Endpoint,
-    docs: Docs,
-    doc: iroh_docs::api::Doc,
-    author: iroh_docs::AuthorId,
-    listen: &'static str,
-) -> Result<()> {
-    {
-        let state = state.lock().await;
-        verify_collection(&store, state.app_hash, "sender presenter app").await?;
-        verify_collection(&store, state.root_hash, "sender presenter root page").await?;
-        verify_collection(&store, state.pages_hash, "sender presenter pages").await?;
-    }
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("binding {listen}"))?;
-    loop {
-        tokio::select! {
-            result = listener.accept() => {
-                let (stream, _) = result.context("accepting HTTP presenter connection")?;
-                let request_store = store.clone();
-                let request_state = state.clone();
-                let request_doc = doc.clone();
-                let request_provider_path = provider_path.clone();
-                let request_endpoint = endpoint.clone();
-                let request_docs = docs.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = handle_async_presenter_request(
-                        request_store,
-                        request_state,
-                        request_provider_path,
-                        request_endpoint,
-                        request_docs,
-                        request_doc,
-                        author,
-                        stream,
-                    ).await {
-                        eprintln!("request failed: {error:?}");
-                    }
-                });
-            }
-            result = tokio::signal::ctrl_c() => {
-                result.context("waiting for Ctrl-C")?;
-                break;
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn serve_empty_host_until_ctrl_c(
     store: FsStore,
     provider_path: PathBuf,
@@ -3294,11 +2623,41 @@ async fn handle_empty_host_request(
         .await;
     }
 
-    if method == "GET" || method == "HEAD" {
-        if let Some(suffix) = tss_document_path(&path) {
-            let provider = load_provider_info(&provider_path).await?;
-            return match resolve_document_name(&provider, "tss") {
-                Ok(namespace) => {
+    if let Some(suffix) = tss_document_path(&path) {
+        let provider = load_provider_info(&provider_path).await?;
+        return match resolve_document_name(&provider, "tss") {
+            Ok(namespace) => {
+                let can_write = provider
+                    .doc_namespace
+                    .get(&namespace)
+                    .and_then(|doc| doc.write_ticket.as_ref())
+                    .is_some();
+                if method == "POST" && is_document_edit_path(suffix) && can_write {
+                    let response =
+                        apply_host_document_edit(&store, &docs, &namespace, suffix, &body).await;
+                    return match response {
+                        Ok(body) => {
+                            write_async_http_response(
+                                &mut stream,
+                                "200 OK",
+                                "application/json",
+                                &body,
+                            )
+                            .await
+                        }
+                        Err(error) => {
+                            let body = format!("{}\n", error);
+                            write_async_http_response(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                "text/plain; charset=utf-8",
+                                body.as_bytes(),
+                            )
+                            .await
+                        }
+                    };
+                }
+                if method == "GET" || method == "HEAD" {
                     write_document_path_response(
                         &mut stream,
                         &store,
@@ -3308,28 +2667,36 @@ async fn handle_empty_host_request(
                         suffix,
                     )
                     .await
-                }
-                Err(_) if suffix == "/" => {
+                } else {
                     write_async_http_response(
                         &mut stream,
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        landing_page(&provider).as_bytes(),
-                    )
-                    .await
-                }
-                Err(error) => {
-                    let body = format!("{}\n", error);
-                    write_async_http_response(
-                        &mut stream,
-                        "404 Not Found",
+                        "405 Method Not Allowed",
                         "text/plain; charset=utf-8",
-                        body.as_bytes(),
+                        b"method not allowed\n",
                     )
                     .await
                 }
-            };
-        }
+            }
+            Err(_) if suffix == "/" => {
+                write_async_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    landing_page(&provider).as_bytes(),
+                )
+                .await
+            }
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
     }
 
     if method == "POST" && path == "/import" {
@@ -3375,218 +2742,9 @@ async fn handle_empty_host_request(
         .get(route_namespace)
         .and_then(|doc| doc.write_ticket.as_ref())
         .is_some();
-    let response = route_presenter_request(
-        &store,
-        presenter_state.app_hash,
-        presenter_state.root_hash,
-        presenter_state.pages_hash,
-        can_write,
-        document_path,
-    )
-    .await;
-    match response {
-        Ok((status, content_type, body)) => {
-            write_async_http_response(&mut stream, status, content_type, &body).await
-        }
-        Err(error) => {
-            let body = format!("{}\n", error);
-            write_async_http_response(
-                &mut stream,
-                "500 Internal Server Error",
-                "text/plain; charset=utf-8",
-                body.as_bytes(),
-            )
-            .await
-        }
-    }
-}
-
-async fn handle_async_presenter_request(
-    store: FsStore,
-    state: Arc<Mutex<ProviderPresenterState>>,
-    provider_path: PathBuf,
-    endpoint: Endpoint,
-    docs: Docs,
-    doc: iroh_docs::api::Doc,
-    author: iroh_docs::AuthorId,
-    stream: tokio::net::TcpStream,
-) -> Result<()> {
-    let mut reader = TokioBufReader::new(stream);
-    let mut request_line = String::new();
-    reader
-        .read_line(&mut request_line)
-        .await
-        .context("reading async request line")?;
-    let mut request_parts = request_line.split_whitespace();
-    let method = request_parts.next().unwrap_or("GET").to_string();
-    let path = request_parts
-        .next()
-        .unwrap_or("/")
-        .split('?')
-        .next()
-        .unwrap_or("/")
-        .to_string();
-    let mut content_length = 0usize;
-    loop {
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .context("reading async header")?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some(value) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
-        {
-            content_length = value.trim().parse().unwrap_or(0);
-        }
-    }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body)
-            .await
-            .context("reading async request body")?;
-    }
-    let mut stream = reader.into_inner();
-    let namespace = {
-        let state = state.lock().await;
-        state.namespace.to_string()
-    };
-
-    if (method == "GET" || method == "HEAD") && path == "/" {
-        let provider = load_provider_info(&provider_path).await?;
-        return write_async_http_response(
-            &mut stream,
-            "200 OK",
-            "text/html; charset=utf-8",
-            landing_page(&provider).as_bytes(),
-        )
-        .await;
-    }
-
-    if method == "POST" && path == "/import" {
+    if method == "POST" && is_document_edit_path(document_path) && can_write {
         let response =
-            import_provider_document_ticket(&store, &endpoint, &docs, &provider_path, &body).await;
-        return match response {
-            Ok(location) => write_async_redirect(&mut stream, &location).await,
-            Err(error) => {
-                let body = format!("{}\n", error);
-                write_async_http_response(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    "text/plain; charset=utf-8",
-                    body.as_bytes(),
-                )
-                .await
-            }
-        };
-    }
-
-    if method == "GET" || method == "HEAD" {
-        if let Some((name, suffix)) = named_document_path(&path) {
-            let provider = load_provider_info(&provider_path).await?;
-            let namespace = resolve_document_name(&provider, name)?;
-            let location = format!("/documents/{namespace}{suffix}");
-            return write_async_redirect(&mut stream, &location).await;
-        }
-    }
-
-    if let Some(document_path) = tss_document_path(&path) {
-        let provider = load_provider_info(&provider_path).await?;
-        let route_namespace =
-            resolve_document_name(&provider, "tss").unwrap_or_else(|_| namespace.clone());
-
-        if method == "POST" && is_document_edit_path(document_path) && route_namespace == namespace
-        {
-            let response = apply_provider_document_edit(
-                &store,
-                state.clone(),
-                &doc,
-                author,
-                document_path,
-                &body,
-            )
-            .await;
-            return match response {
-                Ok(body) => {
-                    write_async_http_response(&mut stream, "200 OK", "application/json", &body)
-                        .await
-                }
-                Err(error) => {
-                    let body = format!("{}\n", error);
-                    write_async_http_response(
-                        &mut stream,
-                        "500 Internal Server Error",
-                        "text/plain; charset=utf-8",
-                        body.as_bytes(),
-                    )
-                    .await
-                }
-            };
-        }
-
-        let presenter_state = if route_namespace == namespace {
-            let state = state.lock().await;
-            ProviderPresenterState {
-                namespace: state.namespace,
-                app_hash: state.app_hash,
-                root_hash: state.root_hash,
-                pages_hash: state.pages_hash,
-                app_timestamp: state.app_timestamp,
-                root_timestamp: state.root_timestamp,
-                pages_timestamp: state.pages_timestamp,
-            }
-        } else {
-            load_presenter_state_for_namespace(&docs, &route_namespace).await?
-        };
-        let can_write = provider
-            .doc_namespace
-            .get(&route_namespace)
-            .and_then(|doc| doc.write_ticket.as_ref())
-            .is_some();
-        let response = route_presenter_request(
-            &store,
-            presenter_state.app_hash,
-            presenter_state.root_hash,
-            presenter_state.pages_hash,
-            can_write,
-            document_path,
-        )
-        .await;
-        return match response {
-            Ok((status, content_type, body)) => {
-                write_async_http_response(&mut stream, status, content_type, &body).await
-            }
-            Err(error) => {
-                let body = format!("{}\n", error);
-                write_async_http_response(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    "text/plain; charset=utf-8",
-                    body.as_bytes(),
-                )
-                .await
-            }
-        };
-    }
-
-    let Some((route_namespace, document_path)) = document_route_path(&path) else {
-        return write_async_http_response(
-            &mut stream,
-            "404 Not Found",
-            "text/plain; charset=utf-8",
-            b"not found\n",
-        )
-        .await;
-    };
-
-    if method == "POST" && is_document_edit_path(document_path) && route_namespace == namespace {
-        let response =
-            apply_provider_document_edit(&store, state.clone(), &doc, author, document_path, &body)
-                .await;
+            apply_host_document_edit(&store, &docs, route_namespace, document_path, &body).await;
         return match response {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
@@ -3603,27 +2761,6 @@ async fn handle_async_presenter_request(
             }
         };
     }
-
-    let presenter_state = if route_namespace == namespace {
-        let state = state.lock().await;
-        ProviderPresenterState {
-            namespace: state.namespace,
-            app_hash: state.app_hash,
-            root_hash: state.root_hash,
-            pages_hash: state.pages_hash,
-            app_timestamp: state.app_timestamp,
-            root_timestamp: state.root_timestamp,
-            pages_timestamp: state.pages_timestamp,
-        }
-    } else {
-        load_presenter_state_for_namespace(&docs, route_namespace).await?
-    };
-    let provider = load_provider_info(&provider_path).await?;
-    let can_write = provider
-        .doc_namespace
-        .get(route_namespace)
-        .and_then(|doc| doc.write_ticket.as_ref())
-        .is_some();
     let response = route_presenter_request(
         &store,
         presenter_state.app_hash,
@@ -3650,49 +2787,45 @@ async fn handle_async_presenter_request(
     }
 }
 
-async fn apply_provider_document_edit(
+async fn apply_host_document_edit(
     store: &FsStore,
-    state: Arc<Mutex<ProviderPresenterState>>,
-    doc: &iroh_docs::api::Doc,
-    author: iroh_docs::AuthorId,
+    docs: &Docs,
+    namespace_text: &str,
     endpoint: &str,
     body: &[u8],
 ) -> Result<Vec<u8>> {
-    let (previous_root_page_hash, previous_pages_hash) = {
-        let state = state.lock().await;
-        (state.root_hash, state.pages_hash)
-    };
+    let namespace =
+        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+    let doc = docs
+        .open(namespace)
+        .await?
+        .with_context(|| format!("document namespace {namespace} is not local"))?;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+    let state = load_presenter_state_for_namespace(docs, namespace_text).await?;
     let mutation =
-        build_document_mutation(store, &previous_pages_hash.to_string(), endpoint, body).await?;
-    publish_document_mutation(store, doc, author, previous_root_page_hash, &mutation).await?;
+        build_document_mutation(store, &state.pages_hash.to_string(), endpoint, body).await?;
+    publish_document_mutation(store, &doc, author, state.root_hash, &mutation).await?;
     store
         .as_ref()
         .sync_db()
         .await
-        .context("syncing provider blob store after document edit")?;
-    let root_entry = latest_doc_entry(doc, "root-page.collection").await?;
-    let pages_entry = latest_doc_entry(doc, "pages.collection").await?;
+        .context("syncing host blob store after document edit")?;
+    let root_entry = latest_doc_entry(&doc, "root-page.collection").await?;
+    let pages_entry = latest_doc_entry(&doc, "pages.collection").await?;
     println!(
-        "provider document edit confirmed root-page.collection: {} ({})",
+        "host document edit confirmed root-page.collection: {} ({})",
         root_entry.content_hash(),
         root_entry.timestamp()
     );
     println!(
-        "provider document edit confirmed pages.collection: {} ({})",
+        "host document edit confirmed pages.collection: {} ({})",
         pages_entry.content_hash(),
         pages_entry.timestamp()
     );
-
-    {
-        let mut state = state.lock().await;
-        state.root_hash = root_entry.content_hash();
-        state.pages_hash = pages_entry.content_hash();
-        state.root_timestamp = Some(root_entry.timestamp());
-        state.pages_timestamp = Some(pages_entry.timestamp());
-    }
-
-    serde_json::to_vec_pretty(&mutation.response)
-        .context("encoding provider document edit response")
+    serde_json::to_vec_pretty(&mutation.response).context("encoding host document edit response")
 }
 
 async fn write_async_http_response(
@@ -3815,13 +2948,9 @@ async fn load_presenter_state_for_namespace(
         .await?
         .with_context(|| format!("document namespace {namespace} is not local"))?;
     Ok(ProviderPresenterState {
-        namespace,
         app_hash: get_doc_entry_hash(&doc, "app.collection").await?,
         root_hash: get_doc_entry_hash(&doc, "root-page.collection").await?,
         pages_hash: get_doc_entry_hash(&doc, "pages.collection").await?,
-        app_timestamp: None,
-        root_timestamp: None,
-        pages_timestamp: None,
     })
 }
 
@@ -3900,77 +3029,8 @@ async fn import_provider_document_ticket(
         docs.clone(),
         namespace.clone(),
         read_ticket,
-        None,
     );
     Ok(format!("/documents/{namespace}/"))
-}
-
-fn onboarding_page() -> String {
-    r#"<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>tss receiver</title>
-  <style>
-    body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 52rem; }
-    textarea { box-sizing: border-box; min-height: 9rem; width: 100%; }
-    button { margin-top: 1rem; }
-  </style>
-</head>
-<body>
-  <h1>tss is not loaded yet</h1>
-  <form method="post" action="/import">
-    <label for="ticket">Read ticket</label>
-    <textarea id="ticket" name="ticket" autofocus></textarea>
-    <button type="submit">Import tss</button>
-  </form>
-</body>
-</html>
-"#
-    .to_string()
-}
-
-fn progress_page(progress: &ImportProgress) -> String {
-    let refresh = if progress.done || progress.error.is_some() {
-        ""
-    } else {
-        r#"<meta http-equiv="refresh" content="1">"#
-    };
-    let next = if progress.done {
-        r#"<p><a href="/tss/">Open tss</a></p>"#
-    } else {
-        ""
-    };
-    let error = progress
-        .error
-        .as_ref()
-        .map(|error| format!("<pre>{}</pre>", escape_html(error)))
-        .unwrap_or_default();
-    format!(
-        r#"<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  {refresh}
-  <title>tss import progress</title>
-  <style>
-    body {{ font-family: system-ui, sans-serif; margin: 2rem; max-width: 52rem; }}
-    progress {{ width: 100%; }}
-  </style>
-</head>
-<body>
-  <h1>{}</h1>
-  <p>{}</p>
-  {error}
-  {next}
-</body>
-</html>
-"#,
-        escape_html(&progress.step),
-        escape_html(&progress.detail)
-    )
 }
 
 fn form_value(body: &[u8], key: &str) -> Result<String> {
@@ -4472,25 +3532,9 @@ struct ReceiverNode {
 }
 
 struct ProviderPresenterState {
-    namespace: iroh_docs::NamespaceId,
     app_hash: Hash,
     root_hash: Hash,
     pages_hash: Hash,
-    app_timestamp: Option<u64>,
-    root_timestamp: Option<u64>,
-    pages_timestamp: Option<u64>,
-}
-
-impl ProviderPresenterState {
-    fn accepts_timestamp(&self, key: &str, timestamp: u64) -> bool {
-        let current = match key {
-            "app.collection" => self.app_timestamp,
-            "root-page.collection" => self.root_timestamp,
-            "pages.collection" => self.pages_timestamp,
-            _ => None,
-        };
-        !current.is_some_and(|current| timestamp <= current)
-    }
 }
 
 #[derive(Clone, Default)]
@@ -4519,17 +3563,6 @@ struct ReceiverImportState {
     read_ticket: Option<String>,
     #[serde(default)]
     write_ticket: Option<bool>,
-}
-
-impl ReceiverImportState {
-    fn set_timestamp(&mut self, key: &str, timestamp: u64) {
-        match key {
-            "app.collection" => self.app_collection_timestamp = Some(timestamp),
-            "root-page.collection" => self.root_page_collection_timestamp = Some(timestamp),
-            "pages.collection" => self.pages_collection_timestamp = Some(timestamp),
-            _ => {}
-        }
-    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
