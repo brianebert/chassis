@@ -47,6 +47,7 @@ const PROVIDER_INFO_FILE: &str = ".iroh-doc-index-provider.json";
 const IROH_SERVICES_API_KEY_FILE: &str = "iroh_api_key.txt";
 const DATA_DIR_ENV: &str = "DATA_DIR";
 const LISTEN_ENV: &str = "BOTTOM_UP_LISTEN";
+const PATH_PREFIX_ENV: &str = "BOTTOM_UP_PATH_PREFIX";
 const MAX_HOST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const HOST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -61,6 +62,18 @@ const DEFAULT_CKEDITOR_HASH: &str =
     "7fdc9cbd4e91adea8315239a3cbc61a5367a06a8c180f3480f57846dbaab575b";
 
 static APP_STATS: OnceLock<Arc<AppStats>> = OnceLock::new();
+
+/// External mount prefix (e.g. "/apps" when reverse-proxied under
+/// nobody.news/apps/), used only for the handful of absolute URLs this
+/// server generates itself (redirect Location headers, landing-page links).
+/// Client-side JS never needs this - it resolves everything relative to
+/// window.location.href, which already reflects whatever prefix the proxy
+/// exposed it under.
+static PATH_PREFIX: OnceLock<String> = OnceLock::new();
+
+fn path_prefix() -> &'static str {
+    PATH_PREFIX.get().map(String::as_str).unwrap_or("")
+}
 
 #[allow(dead_code)]
 const COLLECTION_CLIENT_JS: &str = r#"
@@ -756,6 +769,14 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .context("binding Iroh endpoint")?;
     println!("document host endpoint id: {}", endpoint.id());
     let _ = APP_STATS.set(Arc::new(AppStats::new(endpoint.id().to_string())));
+    let configured_prefix = std::env::var(PATH_PREFIX_ENV)
+        .ok()
+        .map(|value| value.trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty());
+    if let Some(prefix) = &configured_prefix {
+        println!("external mount prefix: {prefix}");
+    }
+    let _ = PATH_PREFIX.set(configured_prefix.unwrap_or_default());
     let _services_client =
         start_iroh_services_client(&bottom_up_dir, &endpoint, "bottom-up-host").await?;
     let gossip = Gossip::builder().spawn(endpoint.clone());
@@ -2939,83 +2960,6 @@ async fn handle_empty_host_request(
         .await;
     }
 
-    if let Some(suffix) = tss_document_path(&path) {
-        let provider = load_provider_info(&provider_path).await?;
-        return match resolve_document_name(&provider, "tss") {
-            Ok(namespace) => {
-                let can_write = provider
-                    .doc_namespace
-                    .get(&namespace)
-                    .and_then(|doc| doc.write_ticket.as_ref())
-                    .is_some();
-                if method == "POST" && is_document_edit_path(suffix) && can_write {
-                    let response =
-                        apply_host_document_edit(&store, &docs, &namespace, suffix, &body).await;
-                    return match response {
-                        Ok(body) => {
-                            write_async_http_response(
-                                &mut stream,
-                                "200 OK",
-                                "application/json",
-                                &body,
-                            )
-                            .await
-                        }
-                        Err(error) => {
-                            let body = format!("{}\n", error);
-                            write_async_http_response(
-                                &mut stream,
-                                "500 Internal Server Error",
-                                "text/plain; charset=utf-8",
-                                body.as_bytes(),
-                            )
-                            .await
-                        }
-                    };
-                }
-                if method == "GET" || method == "HEAD" {
-                    write_document_path_response(
-                        &mut stream,
-                        &store,
-                        &endpoint,
-                        &docs,
-                        &provider,
-                        &namespace,
-                        suffix,
-                    )
-                    .await
-                } else {
-                    write_async_http_response(
-                        &mut stream,
-                        "405 Method Not Allowed",
-                        "text/plain; charset=utf-8",
-                        b"method not allowed\n",
-                    )
-                    .await
-                }
-            }
-            Err(_) if suffix == "/" => {
-                write_async_http_response(
-                    &mut stream,
-                    "200 OK",
-                    "text/html; charset=utf-8",
-                    landing_page(&provider).as_bytes(),
-                )
-                .await
-            }
-            Err(error) => {
-                let body = format!("{}\n", error);
-                write_async_http_response(
-                    &mut stream,
-                    "404 Not Found",
-                    "text/plain; charset=utf-8",
-                    body.as_bytes(),
-                )
-                .await
-            }
-        };
-    }
-
     if method == "POST" && path == "/import" {
         let response =
             import_provider_document_ticket(&store, &endpoint, &docs, &provider_path, &body).await;
@@ -3034,16 +2978,20 @@ async fn handle_empty_host_request(
         };
     }
 
-    if method == "GET" || method == "HEAD" {
-        if let Some((name, suffix)) = named_document_path(&path) {
-            let provider = load_provider_info(&provider_path).await?;
-            let namespace = resolve_document_name(&provider, name)?;
-            let location = format!("/documents/{namespace}{suffix}");
-            return write_async_redirect(&mut stream, &location).await;
-        }
-    }
-
-    let Some((route_namespace, document_path)) = document_route_path(&path) else {
+    let provider = load_provider_info(&provider_path).await?;
+    // Every app is reachable two ways: by its stable namespace hash
+    // (/documents/<namespace>/...), or - if it's registered under a name -
+    // directly at /<name>/..., served with no redirect hop. This is how
+    // /tss/ has always worked; it's just not a special case of "tss"
+    // specifically anymore, any named app gets it for free.
+    let resolved = document_route_path(&path)
+        .map(|(namespace, suffix)| (namespace.to_string(), suffix))
+        .or_else(|| {
+            let (name, suffix) = top_level_named_path(&path)?;
+            let namespace = resolve_document_name(&provider, name).ok()?;
+            Some((namespace, suffix))
+        });
+    let Some((route_namespace, document_path)) = resolved else {
         return write_async_http_response(
             &mut stream,
             "404 Not Found",
@@ -3052,7 +3000,7 @@ async fn handle_empty_host_request(
         )
         .await;
     };
-    let provider = load_provider_info(&provider_path).await?;
+    let route_namespace = route_namespace.as_str();
     let can_write = provider
         .doc_namespace
         .get(route_namespace)
@@ -3558,55 +3506,23 @@ fn document_route_path(path: &str) -> Option<(&str, &str)> {
     ))
 }
 
-fn tss_document_path(path: &str) -> Option<&str> {
-    match path {
-        "/tss" | "/tss/" => Some("/"),
-        _ => path.strip_prefix("/tss"),
+/// Splits a bare top-level path into its first segment (a candidate app
+/// name) and the remainder, the same shape `document_route_path` returns for
+/// the explicit `/documents/<namespace>/...` form. Whether the first segment
+/// actually names a known app is for the caller to check via
+/// `resolve_document_name` - this is pure syntax, no lookup.
+fn top_level_named_path(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix('/')?;
+    if rest.is_empty() {
+        return None;
     }
-}
-
-async fn write_document_path_response(
-    stream: &mut tokio::net::TcpStream,
-    store: &FsStore,
-    endpoint: &Endpoint,
-    docs: &Docs,
-    provider: &ProviderInfo,
-    namespace: &str,
-    document_path: &str,
-) -> Result<()> {
-    let presenter_state = load_presenter_state_for_namespace(docs, namespace).await?;
-    let can_write = provider
-        .doc_namespace
-        .get(namespace)
-        .and_then(|doc| doc.write_ticket.as_ref())
-        .is_some();
-    let provider_ids = provider_ids_for_namespace(provider, namespace);
-    let response = route_presenter_request(
-        store,
-        endpoint,
-        &provider_ids,
-        presenter_state.app_hash,
-        presenter_state.root_hash,
-        presenter_state.pages_hash,
-        can_write,
-        document_path,
-    )
-    .await;
-    match response {
-        Ok((status, content_type, body)) => {
-            write_async_http_response(stream, status, content_type, &body).await
-        }
-        Err(error) => {
-            let body = format!("{}\n", error);
-            write_async_http_response(
-                stream,
-                "500 Internal Server Error",
-                "text/plain; charset=utf-8",
-                body.as_bytes(),
-            )
-            .await
-        }
+    let Some((name, suffix)) = rest.split_once('/') else {
+        return Some((rest, "/"));
+    };
+    if name.is_empty() {
+        return None;
     }
+    Some((name, &rest[name.len()..name.len() + suffix.len() + 1]))
 }
 
 async fn load_presenter_state_for_namespace(
@@ -3633,20 +3549,6 @@ async fn get_doc_entry_hash(doc: &iroh_docs::api::Doc, key: &'static str) -> Res
         .with_context(|| format!("querying doc entry {key}"))?
         .with_context(|| format!("document has no {key} entry"))?;
     Ok(entry.content_hash())
-}
-
-fn named_document_path(path: &str) -> Option<(&str, &str)> {
-    let rest = path.strip_prefix("/document/")?;
-    if rest.is_empty() {
-        return None;
-    }
-    let Some((name, _)) = rest.split_once('/') else {
-        return Some((rest, "/"));
-    };
-    if name.is_empty() {
-        return None;
-    }
-    Some((name, path.strip_prefix(&format!("/document/{name}"))?))
 }
 
 /// Provider node addresses known for a namespace, derived from its stored
@@ -3690,6 +3592,13 @@ async fn import_provider_document_ticket(
     } else {
         requested_name.trim().to_string()
     };
+    // Reserved so a registered app can never shadow a fixed top-level route
+    // (those are matched before the by-name lookup, so a colliding name
+    // would just be permanently unreachable rather than causing a conflict).
+    const RESERVED_DOCUMENT_NAMES: [&str; 3] = ["stats.json", "import", "documents"];
+    if RESERVED_DOCUMENT_NAMES.contains(&name.as_str()) {
+        anyhow::bail!("document name {name:?} is reserved");
+    }
 
     let mut provider = load_provider_info(provider_path).await?;
     provider.doc_namespace.insert(
@@ -3713,7 +3622,7 @@ async fn import_provider_document_ticket(
         namespace.clone(),
         read_ticket,
     );
-    Ok(format!("/documents/{namespace}/"))
+    Ok(format!("{}/documents/{namespace}/", path_prefix()))
 }
 
 fn query_value(query: &str, key: &str) -> Option<String> {
@@ -3859,10 +3768,11 @@ async fn persist_provider_info(path: &Path, provider: &ProviderInfo) -> Result<(
 }
 
 fn landing_page(provider: &ProviderInfo) -> String {
+    let prefix = path_prefix();
     let mut rows = String::new();
     for (namespace, doc) in &provider.doc_namespace {
         rows.push_str(&format!(
-            r#"<li><a href="/documents/{}/">{}</a><br><code>{}</code></li>"#,
+            r#"<li><a href="{prefix}/documents/{}/">{}</a><br><code>{}</code></li>"#,
             escape_html(namespace),
             escape_html(&doc.name),
             escape_html(namespace)
@@ -3888,7 +3798,7 @@ fn landing_page(provider: &ProviderInfo) -> String {
   <h1>Documents</h1>
   <ul>{rows}</ul>
   <h2>Add Document</h2>
-  <form method="post" action="/import">
+  <form method="post" action="{prefix}/import">
     <p>
       <label for="documentName">Name</label><br>
       <input id="documentName" name="name" type="text" placeholder="document name">
@@ -4525,12 +4435,10 @@ fn normalized_route(path: &str) -> &'static str {
         "/stats.json"
     } else if path == "/import" {
         "/import"
-    } else if tss_document_path(path).is_some() {
-        "/tss/*"
     } else if document_route_path(path).is_some() {
         "/documents/*"
-    } else if named_document_path(path).is_some() {
-        "/document/*"
+    } else if top_level_named_path(path).is_some() {
+        "/<name>/*"
     } else {
         "other"
     }
