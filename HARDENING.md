@@ -88,3 +88,47 @@ Ranked roughly by how much it matters, most first.
    root; no garbage collection of superseded versions was found, so
    sustained churn is a storage-growth vector as much as a CPU one.
    Fix: a light rate limit on the mutating endpoints specifically.
+
+## Data integrity
+
+Not a security issue on its own, but worth tracking alongside the above:
+
+8. **Lost-update race in document editing.** Every edit endpoint
+   (`build_document_mutation`, line 1279 — `/save-page`, `/add-child-page`,
+   `/link-page`, `/unlink-page`, `/delete-page`, `/rename-page`) follows
+   read-current-hashes → rebuild collections → `publish_document_mutation`
+   (line 1842) → `set_doc_hash` (line 1882), with no compare-and-swap or
+   lock guarding that sequence. Two concurrent writers — two requests
+   hitting the same process, or two different machines that both hold a
+   write ticket for the same document via live sync — can both read the
+   same starting hash and each publish independently; the second
+   `set_doc_hash` silently overwrites the first with no conflict error, so
+   one edit is dropped without a trace.
+   This is worse than a same-process bug: write tickets get imported and
+   honored by remote receivers (`is_write_ticket` checks at import time), so
+   the race isn't hypothetical — it's inherent to the current multi-writer
+   design.
+   Fix options, in order of how much they actually solve versus how much
+   they cost to build:
+     - **Single-writer funneling** — only one process ever holds a write
+       ticket; every other sidecar forwards edit requests to it over the
+       network instead of writing locally. A `tokio::sync::Mutex` around
+       the read-rebuild-publish sequence is then genuinely sufficient,
+       because there's only one writer. Smallest change, strictly correct.
+     - **Lease-based lock over iroh-docs itself** — a `lock` entry with an
+       owner, fencing token, and expiry, acquired before mutating and
+       settled with a short propagation delay before trusting it. Doesn't
+       require new infrastructure, but only reduces the race window (no
+       atomic compare-and-swap exists in iroh-docs to build a true mutex
+       on), and adds real complexity: acquire/settle/retry logic, tie-break
+       rules for simultaneous acquisition, and latency on every edit.
+     - **Conflict-tolerant data model** — stop treating "root/pages
+       collection hash" as one value to overwrite; make page edits
+       independent, mergeable entries so iroh-docs' per-key last-writer-wins
+       semantics are actually correct instead of a lossy compound operation.
+       Most invasive, but the only option that's correct without any
+       coordination step.
+   A `tokio::sync::Mutex` on its own — in-process only — does not fix this:
+   it has no visibility across machines, so it only helps the same-process
+   case (e.g. two browser tabs against one sidecar), not the cross-machine
+   case the live-sync design is built around.

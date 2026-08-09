@@ -509,6 +509,17 @@ async fn main() -> Result<()> {
     if args.get(1).map(String::as_str) == Some("relay-check") {
         return relay_check(&args[2..]).await;
     }
+    if args.get(1).map(String::as_str) == Some("watch-namespace-directory") {
+        let directory_ticket = args
+            .get(2)
+            .context("usage: watch-namespace-directory <directory-doc-ticket> <key-prefix>")?
+            .clone();
+        let key_prefix = args
+            .get(3)
+            .context("usage: watch-namespace-directory <directory-doc-ticket> <key-prefix>")?
+            .clone();
+        return watch_namespace_directory_command(&repo_root, directory_ticket, key_prefix).await;
+    }
 
     println!("opening bottom_up filesystem blob store");
     let runtime_dir = runtime_dir(&repo_root);
@@ -551,7 +562,7 @@ async fn main() -> Result<()> {
     }
 
     anyhow::bail!(
-        "usage: bottom_up [doc-index-import <ticket> | relay-check <endpoint-id> [docs|blobs|gossip|raw-alpn] | doc-index-set-app <namespace> [hash] | doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash> | build-app [ckeditor-hash] | present [app root pages addr]]"
+        "usage: bottom_up [doc-index-import <ticket> | relay-check <endpoint-id> [docs|blobs|gossip|raw-alpn] | doc-index-set-app <namespace> [hash] | doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash> | build-app [ckeditor-hash] | present [app root pages addr] | watch-namespace-directory <directory-doc-ticket> <key-prefix>]"
     )
 }
 
@@ -654,6 +665,13 @@ async fn present_from_collections(store: &FsStore, args: &[String]) -> Result<()
     verify_collection(store, app_hash, "presenter app").await?;
     verify_collection(store, root_hash, "presenter root page").await?;
     verify_collection(store, pages_hash, "presenter pages").await?;
+    // Every hash this handler can be asked to serve is already verified local
+    // above, so this endpoint never needs to fetch anything over the network;
+    // it exists only to satisfy route_presenter_request's signature.
+    let endpoint = Endpoint::builder(presets::N0)
+        .bind()
+        .await
+        .context("binding presenter endpoint")?;
     let listener = TcpListener::bind(listen).with_context(|| format!("binding {listen}"))?;
     println!("presenting collection-native TSS at http://{listen}/tss/");
     println!("app collection hash: {app_hash}");
@@ -662,8 +680,10 @@ async fn present_from_collections(store: &FsStore, args: &[String]) -> Result<()
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                if let Err(error) =
-                    handle_presenter_request(store, app_hash, root_hash, pages_hash, stream).await
+                if let Err(error) = handle_presenter_request(
+                    store, &endpoint, app_hash, root_hash, pages_hash, stream,
+                )
+                .await
                 {
                     eprintln!("request failed: {error:?}");
                 }
@@ -947,6 +967,42 @@ async fn set_doc_index_collection_entries(
     set_collection_hash(store, &doc, author, "root-page.collection", root_hash).await?;
     set_collection_hash(store, &doc, author, "pages.collection", pages_hash).await?;
     println!("updated document index entries for {namespace}");
+    Ok(())
+}
+
+/// Runs `supervise_namespace_directory` as its own long-lived process, using
+/// the receiver identity/store (separate from the main host's). This is the
+/// entry point for standing up a companion service that discovers and syncs
+/// namespaces referenced from a directory document at runtime — e.g. a
+/// chat/topics app's list of topic documents — without changing the default
+/// `bottom_up` serve path at all.
+async fn watch_namespace_directory_command(
+    repo_root: &Path,
+    directory_ticket: String,
+    key_prefix: String,
+) -> Result<()> {
+    let receiver = start_receiver_node(repo_root).await?;
+    let directory_namespace = DocTicket::from_str(&directory_ticket)
+        .context("parsing directory doc ticket")?
+        .capability
+        .id()
+        .to_string();
+    println!("watching namespace directory {directory_namespace} (prefix {key_prefix:?})");
+    tokio::select! {
+        () = supervise_namespace_directory(
+            receiver.store.clone(),
+            receiver.endpoint.clone(),
+            receiver.docs.clone(),
+            directory_namespace,
+            directory_ticket,
+            key_prefix,
+        ) => {}
+        result = tokio::signal::ctrl_c() => {
+            result.context("waiting for ctrl-c")?;
+            println!("shutting down namespace directory watch");
+        }
+    }
+    receiver.iroh_router.shutdown().await?;
     Ok(())
 }
 
@@ -1883,7 +1939,7 @@ async fn set_doc_hash(
     store: &FsStore,
     doc: &iroh_docs::api::Doc,
     author: iroh_docs::AuthorId,
-    key: &'static str,
+    key: &str,
     hash: Hash,
 ) -> Result<()> {
     let size = store
@@ -1891,7 +1947,7 @@ async fn set_doc_hash(
         .await
         .with_context(|| format!("reading {key} blob {hash}"))?
         .len() as u64;
-    doc.set_hash(author, key, hash, size)
+    doc.set_hash(author, key.to_string(), hash, size)
         .await
         .with_context(|| format!("publishing {key}"))?;
     Ok(())
@@ -2198,6 +2254,170 @@ async fn sync_provider_doc_index_entry(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct NamespaceDirectoryEntry {
+    namespace: String,
+    ticket: String,
+}
+
+/// Supervised, auto-restarting wrapper around `run_namespace_directory_watch_once`,
+/// mirroring `supervise_provider_live_sync`'s backoff shape. Not wired into any
+/// startup path today — this is additive infrastructure a future feature (e.g.
+/// a chat/topics app) can spawn once it has a directory document and key
+/// prefix to watch; it does not change default `bottom_up` behavior on its own.
+async fn supervise_namespace_directory(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    directory_namespace: String,
+    directory_ticket: String,
+    key_prefix: String,
+) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match run_namespace_directory_watch_once(
+            store.clone(),
+            endpoint.clone(),
+            docs.clone(),
+            directory_namespace.clone(),
+            directory_ticket.clone(),
+            key_prefix.clone(),
+        )
+        .await
+        {
+            Ok(()) => eprintln!("namespace directory watch ended unexpectedly for {directory_namespace}/{key_prefix}"),
+            Err(error) => eprintln!(
+                "namespace directory watch stopped for {directory_namespace}/{key_prefix}: {error:?}"
+            ),
+        }
+        record_live_sync_restart();
+        eprintln!(
+            "namespace directory watch restarting {directory_namespace}/{key_prefix} in {}s",
+            delay.as_secs()
+        );
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+/// Watches `key_prefix` on the directory document for entries whose content
+/// decodes as `{namespace, ticket}` and, for each newly-seen one, imports and
+/// starts a supervised live sync for that namespace (reusing
+/// `spawn_provider_live_sync`, the same mechanism static `ProviderInfo`
+/// entries use). This is how a document with a fixed, known namespace at
+/// startup (today's model) can grow into one that discovers new namespaces
+/// at runtime, driven by data instead of the `doc-index-import` CLI command.
+async fn run_namespace_directory_watch_once(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    directory_namespace: String,
+    directory_ticket: String,
+    key_prefix: String,
+) -> Result<()> {
+    let ticket = DocTicket::from_str(&directory_ticket)
+        .context("parsing namespace directory doc ticket")?;
+    let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+    let provider_addrs = ticket.nodes.clone();
+    let doc = docs
+        .import(ticket)
+        .await
+        .context("joining namespace directory doc ticket")?;
+    doc.start_sync(refreshed_sync_peers(&endpoint, &provider_addrs).await)
+        .await
+        .context("starting namespace directory doc sync")?;
+    println!("namespace directory watch subscribed to {directory_namespace}/{key_prefix}");
+
+    let mut seen = HashSet::new();
+    let initial = doc
+        .get_many(Query::single_latest_per_key().key_prefix(&key_prefix))
+        .await
+        .context("listing existing namespace directory entries")?;
+    tokio::pin!(initial);
+    while let Some(entry) = initial.next().await {
+        let entry = entry.context("reading existing namespace directory entry")?;
+        import_discovered_namespace(
+            &store,
+            &endpoint,
+            &docs,
+            &provider_ids,
+            &entry,
+            &mut seen,
+        )
+        .await;
+    }
+
+    let mut events = doc
+        .subscribe()
+        .await
+        .context("subscribing to namespace directory doc")?;
+    loop {
+        let event = events
+            .next()
+            .await
+            .context("namespace directory event stream ended")?
+            .context("reading namespace directory live event")?;
+        let entry = match event {
+            LiveEvent::InsertLocal { entry } => entry,
+            LiveEvent::InsertRemote { entry, .. } => entry,
+            _ => continue,
+        };
+        if !entry.key().starts_with(key_prefix.as_bytes()) {
+            continue;
+        }
+        import_discovered_namespace(&store, &endpoint, &docs, &provider_ids, &entry, &mut seen)
+            .await;
+    }
+}
+
+async fn import_discovered_namespace(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    directory_provider_ids: &[iroh::EndpointId],
+    entry: &iroh_docs::Entry,
+    seen: &mut HashSet<Vec<u8>>,
+) {
+    let key = entry.key().to_vec();
+    if seen.contains(&key) {
+        return;
+    }
+    let hash = entry.content_hash();
+    if let Err(error) = ensure_local(store, endpoint, directory_provider_ids, hash).await {
+        eprintln!("namespace directory: could not fetch entry content {hash}: {error:?}");
+        return;
+    }
+    let bytes = match store.get_bytes(hash).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("namespace directory: could not read entry content {hash}: {error:?}");
+            return;
+        }
+    };
+    let discovered: NamespaceDirectoryEntry = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!(
+                "namespace directory: entry {:?} is not a namespace pointer: {error:?}",
+                String::from_utf8_lossy(&key)
+            );
+            return;
+        }
+    };
+    seen.insert(key);
+    println!(
+        "namespace directory: discovered {} at {}",
+        discovered.namespace, discovered.ticket
+    );
+    spawn_provider_live_sync(
+        store.clone(),
+        endpoint.clone(),
+        docs.clone(),
+        discovered.namespace,
+        discovered.ticket,
+    );
+}
+
 fn index_entry_key(bytes: &[u8]) -> Result<Option<&'static str>> {
     let key = std::str::from_utf8(bytes).context("doc entry key is not UTF-8")?;
     Ok(match key {
@@ -2459,6 +2679,36 @@ async fn download_hash(
     Ok(())
 }
 
+/// Fetch a hash on demand if it isn't already local. This is the lazy
+/// counterpart to the eager `hydrate_*` functions: instead of prefetching a
+/// whole subtree when a doc key changes, individual hashes are fetched only
+/// when something actually asks to read them (e.g. a generic collection/blob
+/// GET). No-op if the hash is already local.
+async fn ensure_local(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    provider_ids: &[iroh::EndpointId],
+    hash: Hash,
+) -> Result<()> {
+    if store.get_bytes(hash).await.is_ok() {
+        return Ok(());
+    }
+    if provider_ids.is_empty() {
+        anyhow::bail!("blob {hash} is not local and no providers are known for this document");
+    }
+    let downloader = store.downloader(endpoint);
+    download_hash(
+        store,
+        &downloader,
+        provider_ids,
+        "on-demand",
+        hash,
+        BlobFormat::Raw,
+        BlobFormat::Raw,
+    )
+    .await
+}
+
 async fn load_downloaded_collection(
     store: &FsStore,
     downloader: &iroh_blobs::api::downloader::Downloader,
@@ -2627,13 +2877,10 @@ async fn handle_empty_host_request(
         .context("reading host request line")?;
     let mut request_parts = request_line.split_whitespace();
     let method = request_parts.next().unwrap_or("GET").to_string();
-    let path = request_parts
-        .next()
-        .unwrap_or("/")
-        .split('?')
-        .next()
-        .unwrap_or("/")
-        .to_string();
+    let raw_target = request_parts.next().unwrap_or("/").to_string();
+    let mut target_parts = raw_target.splitn(2, '?');
+    let path = target_parts.next().unwrap_or("/").to_string();
+    let query = target_parts.next().unwrap_or("").to_string();
     record_http_request(&method, &path);
     let mut content_length = 0usize;
     loop {
@@ -2730,6 +2977,7 @@ async fn handle_empty_host_request(
                     write_document_path_response(
                         &mut stream,
                         &store,
+                        &endpoint,
                         &docs,
                         &provider,
                         &namespace,
@@ -2804,13 +3052,13 @@ async fn handle_empty_host_request(
         )
         .await;
     };
-    let presenter_state = load_presenter_state_for_namespace(&docs, route_namespace).await?;
     let provider = load_provider_info(&provider_path).await?;
     let can_write = provider
         .doc_namespace
         .get(route_namespace)
         .and_then(|doc| doc.write_ticket.as_ref())
         .is_some();
+    let provider_ids = provider_ids_for_namespace(&provider, route_namespace);
     if method == "POST" && is_document_edit_path(document_path) && can_write {
         let response =
             apply_host_document_edit(&store, &docs, route_namespace, document_path, &body).await;
@@ -2830,8 +3078,138 @@ async fn handle_empty_host_request(
             }
         };
     }
+    if method == "POST" && can_write && document_path == "/blob" {
+        let response = handle_generic_blob_upload(&store, &body).await;
+        return match response {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+    if method == "POST" && can_write && document_path == "/collection" {
+        let response = handle_generic_collection_patch(&store, &body).await;
+        return match response {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+    if method == "POST" && can_write {
+        if let Some(key) = document_path.strip_prefix("/doc/") {
+            let response =
+                handle_generic_doc_publish(&store, &docs, route_namespace, key, &body).await;
+            return match response {
+                Ok(body) => {
+                    write_async_http_response(&mut stream, "200 OK", "application/json", &body)
+                        .await
+                }
+                Err(error) => {
+                    let body = format!("{}\n", error);
+                    write_async_http_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "text/plain; charset=utf-8",
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+            };
+        }
+    }
+    if (method == "GET" || method == "HEAD") && document_path == "/doc" {
+        let prefix = query_value(&query, "prefix").unwrap_or_default();
+        let response = handle_generic_doc_list(&docs, route_namespace, &prefix).await;
+        return match response {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+    if (method == "GET" || method == "HEAD") && document_path.starts_with("/collection/") {
+        let hash = &document_path["/collection/".len()..];
+        let response = read_generic_collection(&store, &endpoint, &provider_ids, hash).await;
+        return match response {
+            Ok((status, content_type, body)) => {
+                write_async_http_response(&mut stream, status, content_type, &body).await
+            }
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+    if (method == "GET" || method == "HEAD") && document_path.starts_with("/blob/") {
+        let rest = &document_path["/blob/".len()..];
+        let response = read_generic_blob(&store, &endpoint, &provider_ids, rest).await;
+        return match response {
+            Ok((status, content_type, body)) => {
+                write_async_http_response(&mut stream, status, content_type, &body).await
+            }
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+    let presenter_state = match load_presenter_state_for_namespace(&docs, route_namespace).await {
+        Ok(state) => state,
+        Err(error) => {
+            let body = format!("{}\n", error);
+            return write_async_http_response(
+                &mut stream,
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                body.as_bytes(),
+            )
+            .await;
+        }
+    };
     let response = route_presenter_request(
         &store,
+        &endpoint,
+        &provider_ids,
         presenter_state.app_hash,
         presenter_state.root_hash,
         presenter_state.pages_hash,
@@ -2895,6 +3273,225 @@ async fn apply_host_document_edit(
         pages_entry.timestamp()
     );
     serde_json::to_vec_pretty(&mutation.response).context("encoding host document edit response")
+}
+
+#[derive(Serialize)]
+struct HashSizeResponse {
+    hash: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct CollectionUpsertRequest {
+    name: String,
+    hash: String,
+    #[serde(default)]
+    match_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CollectionRemovalRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CollectionPatchRequest {
+    #[serde(default)]
+    base: Option<String>,
+    #[serde(default)]
+    upsert: Vec<CollectionUpsertRequest>,
+    #[serde(default)]
+    remove: Vec<CollectionRemovalRequest>,
+}
+
+#[derive(Deserialize)]
+struct DocPublishRequest {
+    hash: String,
+    size: u64,
+}
+
+#[derive(Serialize)]
+struct DocEntryResponse {
+    key: String,
+    hash: String,
+    size: u64,
+    author: String,
+    timestamp: u64,
+}
+
+/// Generic, app-agnostic blob store: any writer with a namespace's write ticket
+/// can add content-addressed bytes, independent of what document/app it's for.
+async fn handle_generic_blob_upload(store: &FsStore, body: &[u8]) -> Result<Vec<u8>> {
+    let hash = add_raw_blob(store, Bytes::copy_from_slice(body), "generic blob").await?;
+    serde_json::to_vec(&HashSizeResponse {
+        hash: hash.to_string(),
+        size: body.len() as u64,
+    })
+    .context("encoding blob response")
+}
+
+/// Generic collection patch: upserts/removals by name, or by `match_hash` when a
+/// caller needs to replace one specific instance of a name (e.g. a rename).
+/// Unifies what `rebuild_page_collection_with_children` and
+/// `rebuild_pages_collection_edits` each do for the tss app specifically.
+async fn handle_generic_collection_patch(store: &FsStore, body: &[u8]) -> Result<Vec<u8>> {
+    let request: CollectionPatchRequest =
+        serde_json::from_slice(body).context("parsing collection patch request")?;
+    let current = match &request.base {
+        Some(hash) => {
+            let hash = Hash::from_str(hash).context("parsing base collection hash")?;
+            load_collection(store, hash, "base").await?
+        }
+        None => Collection::default(),
+    };
+    let upserts = request
+        .upsert
+        .iter()
+        .map(|entry| {
+            let hash = Hash::from_str(&entry.hash).context("parsing upsert hash")?;
+            let match_hash = entry
+                .match_hash
+                .as_deref()
+                .map(Hash::from_str)
+                .transpose()
+                .context("parsing upsert match_hash")?;
+            Ok((entry.name.clone(), hash, match_hash))
+        })
+        .collect::<Result<Vec<(String, Hash, Option<Hash>)>>>()?;
+    let removals = request
+        .remove
+        .iter()
+        .map(|entry| {
+            let hash = entry
+                .hash
+                .as_deref()
+                .map(Hash::from_str)
+                .transpose()
+                .context("parsing removal hash")?;
+            Ok((entry.name.clone(), hash))
+        })
+        .collect::<Result<Vec<(Option<String>, Option<Hash>)>>>()?;
+
+    let mut next = Collection::default();
+    let mut applied = vec![false; upserts.len()];
+    for (name, hash) in collection_entries(&current) {
+        let removed = removals.iter().any(|(remove_name, remove_hash)| {
+            remove_name.as_deref() == Some(name.as_str()) || *remove_hash == Some(hash)
+        });
+        if removed {
+            continue;
+        }
+        let replacement =
+            upserts
+                .iter()
+                .enumerate()
+                .find(|(_, (upsert_name, _, match_hash))| match match_hash {
+                    Some(expected) => *expected == hash,
+                    None => *upsert_name == name,
+                });
+        if let Some((index, (_, new_hash, _))) = replacement {
+            next.push(name, *new_hash);
+            applied[index] = true;
+        } else {
+            next.push(name, hash);
+        }
+    }
+    for (index, (name, hash, _)) in upserts.iter().enumerate() {
+        if !applied[index] {
+            next.push(name.clone(), *hash);
+        }
+    }
+    let hash = store_collection_hash(store, next, "generic").await?;
+    let size = store
+        .get_bytes(hash)
+        .await
+        .context("reading patched collection size")?
+        .len() as u64;
+    serde_json::to_vec(&HashSizeResponse {
+        hash: hash.to_string(),
+        size,
+    })
+    .context("encoding collection response")
+}
+
+/// Generic doc-key publish: point `key` at an already-stored blob hash. Works for
+/// any key string, not just the tss app's three fixed collection keys.
+async fn handle_generic_doc_publish(
+    store: &FsStore,
+    docs: &Docs,
+    namespace_text: &str,
+    key: &str,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    let namespace =
+        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+    let doc = docs
+        .open(namespace)
+        .await?
+        .with_context(|| format!("document namespace {namespace} is not local"))?;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+    let request: DocPublishRequest =
+        serde_json::from_slice(body).context("parsing doc publish request")?;
+    let hash = Hash::from_str(&request.hash).context("parsing publish hash")?;
+    let actual_size = store
+        .get_bytes(hash)
+        .await
+        .with_context(|| format!("reading blob {hash} for publish"))?
+        .len() as u64;
+    if actual_size != request.size {
+        anyhow::bail!(
+            "publish size mismatch for {hash}: request said {}, blob is {actual_size}",
+            request.size
+        );
+    }
+    set_doc_hash(store, &doc, author, key, hash).await?;
+    let entry = latest_doc_entry(&doc, key).await?;
+    serde_json::to_vec(&DocEntryResponse {
+        key: key.to_string(),
+        hash: entry.content_hash().to_string(),
+        size: entry.content_len(),
+        author: entry.author().to_string(),
+        timestamp: entry.timestamp(),
+    })
+    .context("encoding doc publish response")
+}
+
+/// Generic doc read: list current entries under a key prefix. This is the read
+/// path a blob-tree app (tss) doesn't need, since it already has `/collection/<hash>`
+/// to walk, but an append-only app (e.g. chat, keyed by `msg/<author>/<seq>`)
+/// has no collection to walk and needs to ask the doc directly.
+async fn handle_generic_doc_list(
+    docs: &Docs,
+    namespace_text: &str,
+    prefix: &str,
+) -> Result<Vec<u8>> {
+    let namespace =
+        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+    let doc = docs
+        .open(namespace)
+        .await?
+        .with_context(|| format!("document namespace {namespace} is not local"))?;
+    let query = Query::single_latest_per_key().key_prefix(prefix).build();
+    let entries = doc.get_many(query).await.context("listing doc entries")?;
+    tokio::pin!(entries);
+    let mut results = Vec::new();
+    while let Some(entry) = entries.next().await {
+        let entry = entry.context("reading doc entry")?;
+        results.push(DocEntryResponse {
+            key: String::from_utf8_lossy(entry.key()).into_owned(),
+            hash: entry.content_hash().to_string(),
+            size: entry.content_len(),
+            author: entry.author().to_string(),
+            timestamp: entry.timestamp(),
+        });
+    }
+    serde_json::to_vec_pretty(&results).context("encoding doc list response")
 }
 
 async fn write_async_http_response(
@@ -2971,6 +3568,7 @@ fn tss_document_path(path: &str) -> Option<&str> {
 async fn write_document_path_response(
     stream: &mut tokio::net::TcpStream,
     store: &FsStore,
+    endpoint: &Endpoint,
     docs: &Docs,
     provider: &ProviderInfo,
     namespace: &str,
@@ -2982,8 +3580,11 @@ async fn write_document_path_response(
         .get(namespace)
         .and_then(|doc| doc.write_ticket.as_ref())
         .is_some();
+    let provider_ids = provider_ids_for_namespace(provider, namespace);
     let response = route_presenter_request(
         store,
+        endpoint,
+        &provider_ids,
         presenter_state.app_hash,
         presenter_state.root_hash,
         presenter_state.pages_hash,
@@ -3048,6 +3649,17 @@ fn named_document_path(path: &str) -> Option<(&str, &str)> {
     Some((name, path.strip_prefix(&format!("/document/{name}"))?))
 }
 
+/// Provider node addresses known for a namespace, derived from its stored
+/// ticket. Used to fetch-on-demand blobs that aren't local yet.
+fn provider_ids_for_namespace(provider: &ProviderInfo, namespace: &str) -> Vec<iroh::EndpointId> {
+    provider
+        .doc_namespace
+        .get(namespace)
+        .and_then(|doc| DocTicket::from_str(&doc.read_ticket).ok())
+        .map(|ticket| ticket.nodes.iter().map(|node| node.id).collect())
+        .unwrap_or_default()
+}
+
 fn resolve_document_name(provider: &ProviderInfo, name: &str) -> Result<String> {
     let matches = provider
         .doc_namespace
@@ -3102,6 +3714,10 @@ async fn import_provider_document_ticket(
         read_ticket,
     );
     Ok(format!("/documents/{namespace}/"))
+}
+
+fn query_value(query: &str, key: &str) -> Option<String> {
+    form_value(query.as_bytes(), key).ok()
 }
 
 fn form_value(body: &[u8], key: &str) -> Result<String> {
@@ -3163,7 +3779,7 @@ async fn set_collection_hash(
 
 async fn latest_doc_entry(
     doc: &iroh_docs::api::Doc,
-    key: &'static str,
+    key: &str,
 ) -> Result<iroh_docs::Entry> {
     doc.get_one(Query::single_latest_per_key().key_exact(key))
         .await
@@ -3291,6 +3907,7 @@ fn landing_page(provider: &ProviderInfo) -> String {
 
 async fn handle_presenter_request(
     store: &FsStore,
+    endpoint: &Endpoint,
     app_hash: Hash,
     root_hash: Hash,
     pages_hash: Hash,
@@ -3314,8 +3931,17 @@ async fn handle_presenter_request(
         !line.trim().is_empty()
     } {}
 
-    let response =
-        route_presenter_request(store, app_hash, root_hash, pages_hash, false, path).await;
+    let response = route_presenter_request(
+        store,
+        endpoint,
+        &[],
+        app_hash,
+        root_hash,
+        pages_hash,
+        false,
+        path,
+    )
+    .await;
     match response {
         Ok((status, content_type, body)) => {
             write_http_response(&mut stream, status, content_type, &body)
@@ -3332,8 +3958,54 @@ async fn handle_presenter_request(
     }
 }
 
+/// Generic, app-agnostic collection read: any hash, any document. Doesn't need
+/// a document's presenter state (app/root/pages keys) at all, just the store.
+async fn read_generic_collection(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    provider_ids: &[iroh::EndpointId],
+    hash: &str,
+) -> Result<(&'static str, &'static str, Vec<u8>)> {
+    let hash = Hash::from_str(hash).context("parsing collection hash")?;
+    ensure_local(store, endpoint, provider_ids, hash).await?;
+    let collection = load_collection(store, hash, "requested")
+        .await
+        .with_context(|| format!("loading collection {hash}"))?;
+    let response = CollectionResponse {
+        hash: hash.to_string(),
+        entries: collection
+            .iter()
+            .map(|(name, hash)| CollectionEntryResponse {
+                name: name.clone(),
+                hash: hash.to_string(),
+            })
+            .collect(),
+    };
+    Ok((
+        "200 OK",
+        "application/json",
+        serde_json::to_vec_pretty(&response).context("encoding collection response")?,
+    ))
+}
+
+/// Generic, app-agnostic blob read: same reasoning as `read_generic_collection`.
+async fn read_generic_blob(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    provider_ids: &[iroh::EndpointId],
+    rest: &str,
+) -> Result<(&'static str, &'static str, Vec<u8>)> {
+    let (hash, name) = rest.split_once('/').unwrap_or((rest, "blob"));
+    let hash = Hash::from_str(hash).context("parsing blob hash")?;
+    ensure_local(store, endpoint, provider_ids, hash).await?;
+    let bytes = store.get_bytes(hash).await.context("reading blob")?;
+    Ok(("200 OK", mime_for_name(name), bytes.to_vec()))
+}
+
 async fn route_presenter_request(
     store: &FsStore,
+    endpoint: &Endpoint,
+    provider_ids: &[iroh::EndpointId],
     app_hash: Hash,
     root_hash: Hash,
     pages_hash: Hash,
@@ -3361,31 +4033,10 @@ async fn route_presenter_request(
         ));
     }
     if let Some(hash) = path.strip_prefix("/collection/") {
-        let hash = Hash::from_str(hash).context("parsing collection hash")?;
-        let collection = load_collection(store, hash, "requested")
-            .await
-            .with_context(|| format!("loading collection {hash}"))?;
-        let response = CollectionResponse {
-            hash: hash.to_string(),
-            entries: collection
-                .iter()
-                .map(|(name, hash)| CollectionEntryResponse {
-                    name: name.clone(),
-                    hash: hash.to_string(),
-                })
-                .collect(),
-        };
-        return Ok((
-            "200 OK",
-            "application/json",
-            serde_json::to_vec_pretty(&response).context("encoding collection response")?,
-        ));
+        return read_generic_collection(store, endpoint, provider_ids, hash).await;
     }
     if let Some(rest) = path.strip_prefix("/blob/") {
-        let (hash, name) = rest.split_once('/').unwrap_or((rest, "blob"));
-        let hash = Hash::from_str(hash).context("parsing blob hash")?;
-        let bytes = store.get_bytes(hash).await.context("reading blob")?;
-        return Ok(("200 OK", mime_for_name(name), bytes.to_vec()));
+        return read_generic_blob(store, endpoint, provider_ids, rest).await;
     }
     if path == "/" || path == "/index.html" || path == "/tss/" || path == "/tss/index.html" {
         return app_collection_entry(store, app_hash, "index.html", "text/html; charset=utf-8")
