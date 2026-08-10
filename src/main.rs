@@ -48,6 +48,8 @@ const IROH_SERVICES_API_KEY_FILE: &str = "iroh_api_key.txt";
 const DATA_DIR_ENV: &str = "DATA_DIR";
 const LISTEN_ENV: &str = "BOTTOM_UP_LISTEN";
 const PATH_PREFIX_ENV: &str = "BOTTOM_UP_PATH_PREFIX";
+const WATCH_TOPICS_ENV: &str = "BOTTOM_UP_WATCH_TOPICS";
+const TOPICS_KEY_PREFIX: &str = "topics/";
 const MAX_HOST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const HOST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -805,6 +807,33 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             provider.doc_namespace.len()
         );
     }
+    // Opt-in: for each listed namespace (already known via ProviderInfo, e.g.
+    // a chat app's own document), also watch its "topics/" entries for child
+    // documents to discover and sync - in this same process, sharing this
+    // same store/endpoint/docs, so anything discovered is immediately usable
+    // by the HTTP handlers below. Empty by default; doesn't change behavior
+    // unless configured.
+    if let Ok(watch_list) = std::env::var(WATCH_TOPICS_ENV) {
+        for directory_namespace in watch_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match provider.doc_namespace.get(directory_namespace) {
+                Some(document) => {
+                    println!("watching {directory_namespace}/{TOPICS_KEY_PREFIX} for topics");
+                    tokio::spawn(supervise_namespace_directory(
+                        store.clone(),
+                        endpoint.clone(),
+                        docs.clone(),
+                        provider_path.clone(),
+                        directory_namespace.to_string(),
+                        document.read_ticket.clone(),
+                        TOPICS_KEY_PREFIX.to_string(),
+                    ));
+                }
+                None => eprintln!(
+                    "{WATCH_TOPICS_ENV} names {directory_namespace}, but it is not a known document"
+                ),
+            }
+        }
+    }
     println!("presenting documents at http://{listen}/");
     serve_empty_host_until_ctrl_c(store, provider_path, endpoint, docs, listen).await?;
     iroh_router.shutdown().await?;
@@ -1014,6 +1043,7 @@ async fn watch_namespace_directory_command(
             receiver.store.clone(),
             receiver.endpoint.clone(),
             receiver.docs.clone(),
+            receiver.receiver_dir.join(PROVIDER_INFO_FILE),
             directory_namespace,
             directory_ticket,
             key_prefix,
@@ -2215,6 +2245,13 @@ async fn run_provider_live_sync_once(
     }
 }
 
+/// Eagerly hydrates the tss app's three known keys, if they exist. This is
+/// tss-specific by nature (nothing else uses this fixed 3-key shape), so a
+/// missing key isn't an error - it just means the synced document isn't a
+/// tss-shaped one (e.g. a chat topic, keyed by `msg/<author>/<seq>` instead).
+/// Failing hard here would otherwise put a non-tss document into a permanent
+/// restart-with-backoff loop in `supervise_provider_live_sync`, since it
+/// would never acquire these keys.
 async fn sync_provider_doc_current_entries(
     store: &FsStore,
     endpoint: &Endpoint,
@@ -2224,7 +2261,13 @@ async fn sync_provider_doc_current_entries(
     include_editor: bool,
 ) -> Result<()> {
     for key in ["app.collection", "root-page.collection", "pages.collection"] {
-        let entry = wait_for_doc_entry(doc, key).await?;
+        let entry = match wait_for_doc_entry(doc, key).await {
+            Ok(entry) => entry,
+            Err(_) => {
+                println!("provider live sync {namespace}: no {key} entry, skipping tss hydration for this document");
+                continue;
+            }
+        };
         sync_provider_doc_index_entry(
             store,
             endpoint,
@@ -2275,7 +2318,7 @@ async fn sync_provider_doc_index_entry(
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct NamespaceDirectoryEntry {
     namespace: String,
     ticket: String,
@@ -2290,6 +2333,7 @@ async fn supervise_namespace_directory(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    provider_path: PathBuf,
     directory_namespace: String,
     directory_ticket: String,
     key_prefix: String,
@@ -2300,6 +2344,7 @@ async fn supervise_namespace_directory(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
+            provider_path.clone(),
             directory_namespace.clone(),
             directory_ticket.clone(),
             key_prefix.clone(),
@@ -2332,6 +2377,7 @@ async fn run_namespace_directory_watch_once(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    provider_path: PathBuf,
     directory_namespace: String,
     directory_ticket: String,
     key_prefix: String,
@@ -2361,7 +2407,9 @@ async fn run_namespace_directory_watch_once(
             &store,
             &endpoint,
             &docs,
+            &provider_path,
             &provider_ids,
+            &key_prefix,
             &entry,
             &mut seen,
         )
@@ -2386,16 +2434,33 @@ async fn run_namespace_directory_watch_once(
         if !entry.key().starts_with(key_prefix.as_bytes()) {
             continue;
         }
-        import_discovered_namespace(&store, &endpoint, &docs, &provider_ids, &entry, &mut seen)
-            .await;
+        import_discovered_namespace(
+            &store,
+            &endpoint,
+            &docs,
+            &provider_path,
+            &provider_ids,
+            &key_prefix,
+            &entry,
+            &mut seen,
+        )
+        .await;
     }
 }
 
+/// Imports a discovered namespace and - critically - persists it into
+/// `ProviderInfo`, the same as the manual `/import` flow does. Without this,
+/// the HTTP router's write gate (which only ever consults `ProviderInfo`, not
+/// the underlying `Docs` capability state) would treat every dynamically
+/// discovered namespace as read-only, even when the ticket actually grants
+/// write access.
 async fn import_discovered_namespace(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
+    provider_path: &Path,
     directory_provider_ids: &[iroh::EndpointId],
+    key_prefix: &str,
     entry: &iroh_docs::Entry,
     seen: &mut HashSet<Vec<u8>>,
 ) {
@@ -2425,11 +2490,36 @@ async fn import_discovered_namespace(
             return;
         }
     };
-    seen.insert(key);
+    seen.insert(key.clone());
     println!(
         "namespace directory: discovered {} at {}",
         discovered.namespace, discovered.ticket
     );
+    let name = String::from_utf8_lossy(&key)
+        .strip_prefix(key_prefix)
+        .unwrap_or(&String::from_utf8_lossy(&key))
+        .to_string();
+    let is_write_ticket = DocTicket::from_str(&discovered.ticket)
+        .map(|ticket| matches!(ticket.capability, Capability::Write(_)))
+        .unwrap_or(false);
+    match load_provider_info(provider_path).await {
+        Ok(mut provider) => {
+            provider.doc_namespace.insert(
+                discovered.namespace.clone(),
+                ProviderDocumentInfo {
+                    name,
+                    read_ticket: discovered.ticket.clone(),
+                    write_ticket: is_write_ticket.then(|| discovered.ticket.clone()),
+                },
+            );
+            if let Err(error) = persist_provider_info(provider_path, &provider).await {
+                eprintln!("namespace directory: failed to persist provider info: {error:?}");
+            }
+        }
+        Err(error) => {
+            eprintln!("namespace directory: failed to load provider info: {error:?}");
+        }
+    }
     spawn_provider_live_sync(
         store.clone(),
         endpoint.clone(),
@@ -3084,9 +3174,37 @@ async fn handle_empty_host_request(
             };
         }
     }
+    if method == "POST" && can_write && document_path == "/topics" {
+        let response = handle_create_topic(&store, &docs, route_namespace, &body).await;
+        return match response {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
     if (method == "GET" || method == "HEAD") && document_path == "/doc" {
         let prefix = query_value(&query, "prefix").unwrap_or_default();
-        let response = handle_generic_doc_list(&docs, route_namespace, &prefix).await;
+        let inline = query_value(&query, "inline").is_some();
+        let response = handle_generic_doc_list(
+            &store,
+            &endpoint,
+            &provider_ids,
+            &docs,
+            route_namespace,
+            &prefix,
+            inline,
+        )
+        .await;
         return match response {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
@@ -3140,6 +3258,37 @@ async fn handle_empty_host_request(
                 .await
             }
         };
+    }
+    if method == "GET" || method == "HEAD" {
+        let app_file = match document_path {
+            "/" | "/index.html" => Some(("index.html", "text/html; charset=utf-8")),
+            "/styles.css" => Some(("styles.css", "text/css; charset=utf-8")),
+            "/client.js" => Some(("client.js", "application/javascript; charset=utf-8")),
+            "/ckeditor.js" => Some(("ckeditor.js", "application/javascript; charset=utf-8")),
+            _ => None,
+        };
+        if let Some((name, content_type)) = app_file {
+            let response = match resolve_app_hash(&docs, route_namespace).await {
+                Ok(app_hash) => app_collection_entry(&store, app_hash, name, content_type).await,
+                Err(error) => Err(error),
+            };
+            return match response {
+                Ok((status, status_content_type, body)) => {
+                    write_async_http_response(&mut stream, status, status_content_type, &body)
+                        .await
+                }
+                Err(error) => {
+                    let body = format!("{}\n", error);
+                    write_async_http_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "text/plain; charset=utf-8",
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+            };
+        }
     }
     let presenter_state = match load_presenter_state_for_namespace(&docs, route_namespace).await {
         Ok(state) => state,
@@ -3261,6 +3410,19 @@ struct DocPublishRequest {
     size: u64,
 }
 
+#[derive(Deserialize)]
+struct CreateTopicRequest {
+    name: String,
+}
+
+#[derive(Serialize)]
+struct CreateTopicResponse {
+    name: String,
+    namespace: String,
+    read_ticket: String,
+    write_ticket: String,
+}
+
 #[derive(Serialize)]
 struct DocEntryResponse {
     key: String,
@@ -3268,6 +3430,8 @@ struct DocEntryResponse {
     size: u64,
     author: String,
     timestamp: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
 }
 
 /// Generic, app-agnostic blob store: any writer with a namespace's write ticket
@@ -3406,6 +3570,7 @@ async fn handle_generic_doc_publish(
         size: entry.content_len(),
         author: entry.author().to_string(),
         timestamp: entry.timestamp(),
+        content: None,
     })
     .context("encoding doc publish response")
 }
@@ -3414,10 +3579,20 @@ async fn handle_generic_doc_publish(
 /// path a blob-tree app (tss) doesn't need, since it already has `/collection/<hash>`
 /// to walk, but an append-only app (e.g. chat, keyed by `msg/<author>/<seq>`)
 /// has no collection to walk and needs to ask the doc directly.
+///
+/// `inline`, when set, fetches (with fetch-on-miss) and embeds each entry's
+/// content as UTF-8 text, so a caller with many small entries (e.g. a chat
+/// history) can load them in one round trip instead of one-per-entry. Binary
+/// or oversized-for-a-single-listing content just omits `content` rather than
+/// failing the whole response.
 async fn handle_generic_doc_list(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    provider_ids: &[iroh::EndpointId],
     docs: &Docs,
     namespace_text: &str,
     prefix: &str,
+    inline: bool,
 ) -> Result<Vec<u8>> {
     let namespace =
         iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
@@ -3431,15 +3606,101 @@ async fn handle_generic_doc_list(
     let mut results = Vec::new();
     while let Some(entry) = entries.next().await {
         let entry = entry.context("reading doc entry")?;
+        let hash = entry.content_hash();
+        let content = if inline && entry.content_len() <= MAX_HOST_BODY_BYTES as u64 {
+            match ensure_local(store, endpoint, provider_ids, hash).await {
+                Ok(()) => store
+                    .get_bytes(hash)
+                    .await
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok()),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         results.push(DocEntryResponse {
             key: String::from_utf8_lossy(entry.key()).into_owned(),
-            hash: entry.content_hash().to_string(),
+            hash: hash.to_string(),
             size: entry.content_len(),
             author: entry.author().to_string(),
             timestamp: entry.timestamp(),
+            content,
         });
     }
     serde_json::to_vec_pretty(&results).context("encoding doc list response")
+}
+
+/// Creates a new writable document and publishes a pointer to it
+/// (`{namespace, ticket}`, matching `NamespaceDirectoryEntry`) under
+/// `topics/<name>` on an existing directory document. This is the write side
+/// of `watch-namespace-directory` - the two together let a directory-holding
+/// app (e.g. chat) grow its own set of child documents at runtime, with no
+/// sidecar restart or manual ProviderInfo edit.
+async fn handle_create_topic(
+    store: &FsStore,
+    docs: &Docs,
+    directory_namespace_text: &str,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    let request: CreateTopicRequest =
+        serde_json::from_slice(body).context("parsing create-topic request")?;
+    let name = request.name.trim();
+    if name.is_empty() {
+        anyhow::bail!("topic name must not be empty");
+    }
+    if name.contains('/') {
+        anyhow::bail!("topic name must not contain '/'");
+    }
+
+    let topic_doc = docs.create().await.context("creating topic document")?;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+    topic_doc
+        .start_sync(Vec::new())
+        .await
+        .context("starting topic document sync")?;
+    let read_ticket = topic_doc
+        .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .context("sharing topic read ticket")?;
+    let write_ticket = topic_doc
+        .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .context("sharing topic write ticket")?;
+    let namespace = topic_doc.id().to_string();
+
+    let directory_namespace = iroh_docs::NamespaceId::from_str(directory_namespace_text)
+        .context("parsing directory namespace")?;
+    let directory_doc = docs
+        .open(directory_namespace)
+        .await?
+        .with_context(|| format!("directory namespace {directory_namespace} is not local"))?;
+    let entry = NamespaceDirectoryEntry {
+        namespace: namespace.clone(),
+        ticket: write_ticket.to_string(),
+    };
+    let entry_bytes = serde_json::to_vec(&entry).context("encoding topic directory entry")?;
+    directory_doc
+        .set_bytes(author, format!("topics/{name}"), entry_bytes)
+        .await
+        .context("publishing topic directory entry")?;
+
+    store
+        .as_ref()
+        .sync_db()
+        .await
+        .context("syncing host blob store after topic creation")?;
+
+    serde_json::to_vec(&CreateTopicResponse {
+        name: name.to_string(),
+        namespace,
+        read_ticket: read_ticket.to_string(),
+        write_ticket: write_ticket.to_string(),
+    })
+    .context("encoding create-topic response")
 }
 
 async fn write_async_http_response(
@@ -3523,6 +3784,21 @@ fn top_level_named_path(path: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((name, &rest[name.len()..name.len() + suffix.len() + 1]))
+}
+
+/// Resolves just `app.collection`, the one key every app needs to serve its
+/// own UI. Unlike `load_presenter_state_for_namespace`, this doesn't require
+/// `root-page.collection`/`pages.collection` - those are tss-specific, and
+/// requiring them here would make it impossible for any other app (e.g.
+/// chat, which only ever sets `app.collection`) to serve its own client.js.
+async fn resolve_app_hash(docs: &Docs, namespace_text: &str) -> Result<Hash> {
+    let namespace =
+        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+    let doc = docs
+        .open(namespace)
+        .await?
+        .with_context(|| format!("document namespace {namespace} is not local"))?;
+    get_doc_entry_hash(&doc, "app.collection").await
 }
 
 async fn load_presenter_state_for_namespace(
