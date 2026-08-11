@@ -77,6 +77,58 @@ fn path_prefix() -> &'static str {
     PATH_PREFIX.get().map(String::as_str).unwrap_or("")
 }
 
+/// Process-wide map of namespace -> the JoinHandle for its supervised live-sync
+/// task, so a later deletion (a topic removed from its directory) can
+/// `.abort()` it instead of leaving it running forever.
+///
+/// This originally also held a hash -> EndpointId "who delivered this entry"
+/// hint for `ensure_local` to try before falling back to a namespace's
+/// ticket-derived peer list. Dropped after checking iroh-docs' own source:
+/// every namespace bottom_up opens uses the default `DownloadPolicy`
+/// (`EverythingExcept([])` - fetch all content, from whoever reported it),
+/// which already auto-downloads content from the reporting peer for both
+/// live gossip inserts and full backfill sync, before any of bottom_up's own
+/// code runs. Confirmed by testing across two independent processes: the
+/// hinted fetch path never engaged (content was already local by the time it
+/// was read) even without it. What a hint map would still add - retrying a
+/// specific peer after their reported-Complete auto-download attempt fails
+/// transiently - was judged too narrow to justify the complexity.
+struct SyncRegistry {
+    tasks: StdMutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+}
+
+impl SyncRegistry {
+    fn new() -> Self {
+        Self {
+            tasks: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn register_task(&self, namespace: String, handle: tokio::task::JoinHandle<()>) {
+        let mut tasks = self.tasks.lock().expect("sync registry task lock poisoned");
+        if let Some(previous) = tasks.insert(namespace, handle) {
+            previous.abort();
+        }
+    }
+
+    fn abort_task(&self, namespace: &str) {
+        if let Some(handle) = self
+            .tasks
+            .lock()
+            .expect("sync registry task lock poisoned")
+            .remove(namespace)
+        {
+            handle.abort();
+        }
+    }
+}
+
+static SYNC_REGISTRY: OnceLock<SyncRegistry> = OnceLock::new();
+
+fn sync_registry() -> &'static SyncRegistry {
+    SYNC_REGISTRY.get_or_init(SyncRegistry::new)
+}
+
 #[allow(dead_code)]
 const COLLECTION_CLIENT_JS: &str = r#"
 const API_BASE = new URL('.', window.location.href);
@@ -912,6 +964,7 @@ async fn ensure_local_default_document(
             name: "tss".to_string(),
             read_ticket: read_ticket.to_string(),
             write_ticket: Some(write_ticket.to_string()),
+            listed: true,
         },
     );
     persist_provider_info(provider_path, &provider).await?;
@@ -2011,13 +2064,13 @@ fn spawn_provider_live_syncs(
     provider: ProviderInfo,
 ) {
     for (namespace, document) in provider.doc_namespace {
-        let ticket = document.read_ticket;
-        let store = store.clone();
-        let endpoint = endpoint.clone();
-        let docs = docs.clone();
-        tokio::spawn(async move {
-            supervise_provider_live_sync(store, endpoint, docs, namespace, ticket).await;
-        });
+        spawn_provider_live_sync(
+            store.clone(),
+            endpoint.clone(),
+            docs.clone(),
+            namespace,
+            document.read_ticket,
+        );
     }
 }
 
@@ -2028,9 +2081,11 @@ fn spawn_provider_live_sync(
     namespace: String,
     ticket: String,
 ) {
-    tokio::spawn(async move {
+    let registry_namespace = namespace.clone();
+    let handle = tokio::spawn(async move {
         supervise_provider_live_sync(store, endpoint, docs, namespace, ticket).await;
     });
+    sync_registry().register_task(registry_namespace, handle);
 }
 
 async fn supervise_provider_live_sync(
@@ -2228,7 +2283,7 @@ async fn run_provider_live_sync_once(
                     );
                     continue;
                 }
-                if let Err(error) = sync_provider_doc_current_entries(
+                if let Err(error) = sync_provider_doc_current_entries_once(
                     &store,
                     &endpoint,
                     &provider_ids,
@@ -2245,13 +2300,59 @@ async fn run_provider_live_sync_once(
     }
 }
 
-/// Eagerly hydrates the tss app's three known keys, if they exist. This is
-/// tss-specific by nature (nothing else uses this fixed 3-key shape), so a
-/// missing key isn't an error - it just means the synced document isn't a
-/// tss-shaped one (e.g. a chat topic, keyed by `msg/<author>/<seq>` instead).
-/// Failing hard here would otherwise put a non-tss document into a permanent
-/// restart-with-backoff loop in `supervise_provider_live_sync`, since it
-/// would never acquire these keys.
+/// Checks the tss app's three known keys once each, hydrating whichever are
+/// present, with no retry. Used on periodic resync, where a document that
+/// isn't tss-shaped (most chat topics) has already been established as such
+/// by the initial check - polling for up to 120s per key, every resync
+/// cycle, for every non-tss document, is pure waste, and with several
+/// documents open concurrently it backs up the shared Docs actor badly
+/// enough to stall unrelated requests. The live event stream (InsertLocal/
+/// InsertRemote) already handles genuinely new arrivals reactively; this is
+/// just a light catch-up pass, not the primary mechanism.
+async fn sync_provider_doc_current_entries_once(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    provider_ids: &[iroh::EndpointId],
+    namespace: &str,
+    doc: &iroh_docs::api::Doc,
+    include_editor: bool,
+) -> Result<()> {
+    for key in ["app.collection", "root-page.collection", "pages.collection"] {
+        let entry = doc
+            .get_one(Query::single_latest_per_key().key_exact(key))
+            .await
+            .with_context(|| format!("querying doc entry {key}"))?;
+        let Some(entry) = entry else {
+            continue;
+        };
+        sync_provider_doc_index_entry(
+            store,
+            endpoint,
+            provider_ids,
+            namespace,
+            key,
+            entry.content_hash(),
+            entry.timestamp(),
+            include_editor,
+        )
+        .await
+        .with_context(|| format!("hydrating current provider entry {key}"))?;
+    }
+    Ok(())
+}
+
+/// Eagerly hydrates the tss app's three known keys, if they exist, retrying
+/// for a while if not. This is tss-specific by nature (nothing else uses
+/// this fixed 3-key shape), so a missing key isn't an error - it just means
+/// the synced document isn't a tss-shaped one (e.g. a chat topic, keyed by
+/// `msg/<author>/<seq>` instead). Failing hard here would otherwise put a
+/// non-tss document into a permanent restart-with-backoff loop in
+/// `supervise_provider_live_sync`, since it would never acquire these keys.
+///
+/// Only used for the initial sync right after connecting, where a genuine
+/// tss doc's content may legitimately still be arriving - see
+/// `sync_provider_doc_current_entries_once` for the cheap periodic-resync
+/// counterpart, which doesn't retry.
 async fn sync_provider_doc_current_entries(
     store: &FsStore,
     endpoint: &Endpoint,
@@ -2395,7 +2496,11 @@ async fn run_namespace_directory_watch_once(
         .context("starting namespace directory doc sync")?;
     println!("namespace directory watch subscribed to {directory_namespace}/{key_prefix}");
 
-    let mut seen = HashSet::new();
+    // key -> namespace, for entries we've successfully processed. Doubles as
+    // both the "already handled" check and the lookup a later tombstone
+    // needs to know which namespace to tear down (a tombstone's own content
+    // is empty, so it can't carry that information itself).
+    let mut seen: HashMap<Vec<u8>, String> = HashMap::new();
     let initial = doc
         .get_many(Query::single_latest_per_key().key_prefix(&key_prefix))
         .await
@@ -2403,7 +2508,7 @@ async fn run_namespace_directory_watch_once(
     tokio::pin!(initial);
     while let Some(entry) = initial.next().await {
         let entry = entry.context("reading existing namespace directory entry")?;
-        import_discovered_namespace(
+        handle_directory_entry(
             &store,
             &endpoint,
             &docs,
@@ -2434,7 +2539,7 @@ async fn run_namespace_directory_watch_once(
         if !entry.key().starts_with(key_prefix.as_bytes()) {
             continue;
         }
-        import_discovered_namespace(
+        handle_directory_entry(
             &store,
             &endpoint,
             &docs,
@@ -2448,13 +2553,16 @@ async fn run_namespace_directory_watch_once(
     }
 }
 
-/// Imports a discovered namespace and - critically - persists it into
-/// `ProviderInfo`, the same as the manual `/import` flow does. Without this,
-/// the HTTP router's write gate (which only ever consults `ProviderInfo`, not
-/// the underlying `Docs` capability state) would treat every dynamically
-/// discovered namespace as read-only, even when the ticket actually grants
-/// write access.
-async fn import_discovered_namespace(
+/// Handles one entry under a watched directory prefix - either a new/updated
+/// `{namespace, ticket}` pointer to import, or a tombstone (iroh-docs models
+/// deletion as an empty entry at the same key) tearing one down.
+///
+/// On import, this - critically - persists into `ProviderInfo`, the same as
+/// the manual `/import` flow does. Without this, the HTTP router's write gate
+/// (which only ever consults `ProviderInfo`, not the underlying `Docs`
+/// capability state) would treat every dynamically discovered namespace as
+/// read-only, even when the ticket actually grants write access.
+async fn handle_directory_entry(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
@@ -2462,10 +2570,34 @@ async fn import_discovered_namespace(
     directory_provider_ids: &[iroh::EndpointId],
     key_prefix: &str,
     entry: &iroh_docs::Entry,
-    seen: &mut HashSet<Vec<u8>>,
+    seen: &mut HashMap<Vec<u8>, String>,
 ) {
     let key = entry.key().to_vec();
-    if seen.contains(&key) {
+    if entry.content_len() == 0 {
+        let Some(namespace) = seen.remove(&key) else {
+            return;
+        };
+        sync_registry().abort_task(&namespace);
+        match load_provider_info(provider_path).await {
+            Ok(mut provider) => {
+                provider.doc_namespace.remove(&namespace);
+                if let Err(error) = persist_provider_info(provider_path, &provider).await {
+                    eprintln!(
+                        "namespace directory: failed to persist provider info after removing {namespace}: {error:?}"
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("namespace directory: failed to load provider info: {error:?}");
+            }
+        }
+        println!(
+            "namespace directory: removed {namespace} ({:?})",
+            String::from_utf8_lossy(&key)
+        );
+        return;
+    }
+    if seen.contains_key(&key) {
         return;
     }
     let hash = entry.content_hash();
@@ -2490,7 +2622,7 @@ async fn import_discovered_namespace(
             return;
         }
     };
-    seen.insert(key.clone());
+    seen.insert(key.clone(), discovered.namespace.clone());
     println!(
         "namespace directory: discovered {} at {}",
         discovered.namespace, discovered.ticket
@@ -2510,6 +2642,7 @@ async fn import_discovered_namespace(
                     name,
                     read_ticket: discovered.ticket.clone(),
                     write_ticket: is_write_ticket.then(|| discovered.ticket.clone()),
+                    listed: false,
                 },
             );
             if let Err(error) = persist_provider_info(provider_path, &provider).await {
@@ -2558,8 +2691,16 @@ async fn hydrate_app_collection_hash(
     .await?;
     let app_collection =
         load_downloaded_collection(store, downloader, provider_ids, "app.collection", hash).await?;
+    // "index.html"/"styles.css"/"client.js" is tss's own naming convention,
+    // not a requirement - other apps (e.g. chat) are free to name their
+    // assets however their own index.html references them (see
+    // app_collection_entry, which serves any name generically). A name not
+    // being present here just means this app doesn't use it; the actual
+    // asset still gets fetched lazily on first read regardless.
     for name in ["index.html", "styles.css", "client.js"] {
-        let entry_hash = collection_hash_by_name(&app_collection, name)?;
+        let Ok(entry_hash) = collection_hash_by_name(&app_collection, name) else {
+            continue;
+        };
         download_hash(
             store,
             downloader,
@@ -2795,6 +2936,13 @@ async fn download_hash(
 /// whole subtree when a doc key changes, individual hashes are fetched only
 /// when something actually asks to read them (e.g. a generic collection/blob
 /// GET). No-op if the hash is already local.
+/// Fetches a hash on demand if it isn't already local. In practice this is
+/// mostly a backstop: every namespace bottom_up opens uses iroh-docs' default
+/// download policy, which already fetches entry content automatically (both
+/// for live inserts and full backfill sync) from whichever peer reported it,
+/// before any of bottom_up's own code runs. This only actually does anything
+/// for content that fell through that - e.g. no peer we've synced with yet
+/// has reported holding it.
 async fn ensure_local(
     store: &FsStore,
     endpoint: &Endpoint,
@@ -3192,6 +3340,30 @@ async fn handle_empty_host_request(
             }
         };
     }
+    if method == "POST" && can_write {
+        if let Some(name) = document_path
+            .strip_prefix("/topics/")
+            .and_then(|rest| rest.strip_suffix("/delete"))
+        {
+            let response = handle_delete_topic(&docs, route_namespace, name).await;
+            return match response {
+                Ok(body) => {
+                    write_async_http_response(&mut stream, "200 OK", "application/json", &body)
+                        .await
+                }
+                Err(error) => {
+                    let body = format!("{}\n", error);
+                    write_async_http_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "text/plain; charset=utf-8",
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+            };
+        }
+    }
     if (method == "GET" || method == "HEAD") && document_path == "/doc" {
         let prefix = query_value(&query, "prefix").unwrap_or_default();
         let inline = query_value(&query, "inline").is_some();
@@ -3260,22 +3432,17 @@ async fn handle_empty_host_request(
         };
     }
     if method == "GET" || method == "HEAD" {
-        let app_file = match document_path {
-            "/" | "/index.html" => Some(("index.html", "text/html; charset=utf-8")),
-            "/styles.css" => Some(("styles.css", "text/css; charset=utf-8")),
-            "/client.js" => Some(("client.js", "application/javascript; charset=utf-8")),
-            "/ckeditor.js" => Some(("ckeditor.js", "application/javascript; charset=utf-8")),
-            _ => None,
-        };
-        if let Some((name, content_type)) = app_file {
+        if document_path == "/" || document_path == "/index.html" {
             let response = match resolve_app_hash(&docs, route_namespace).await {
-                Ok(app_hash) => app_collection_entry(&store, app_hash, name, content_type).await,
+                Ok(app_hash) => {
+                    app_collection_entry(&store, &endpoint, &provider_ids, app_hash, "index.html")
+                        .await
+                }
                 Err(error) => Err(error),
             };
             return match response {
-                Ok((status, status_content_type, body)) => {
-                    write_async_http_response(&mut stream, status, status_content_type, &body)
-                        .await
+                Ok((status, content_type, body)) => {
+                    write_async_http_response(&mut stream, status, content_type, &body).await
                 }
                 Err(error) => {
                     let body = format!("{}\n", error);
@@ -3288,6 +3455,25 @@ async fn handle_empty_host_request(
                     .await
                 }
             };
+        }
+        // Any other bare top-level filename is looked up generically in the
+        // app's own app.collection (its own .css/.js under whatever name it
+        // likes, images, etc.) - not a fixed enumeration. If it's not there
+        // (or the app can't be resolved), fall through rather than 404
+        // immediately: tss's /root.json and other non-file routes are still
+        // handled below, by route_presenter_request.
+        if let Some(name) = document_path.strip_prefix('/') {
+            if !name.is_empty() && !name.contains('/') {
+                if let Ok(app_hash) = resolve_app_hash(&docs, route_namespace).await {
+                    if let Ok((status, content_type, body)) =
+                        app_collection_entry(&store, &endpoint, &provider_ids, app_hash, name)
+                            .await
+                    {
+                        return write_async_http_response(&mut stream, status, content_type, &body)
+                            .await;
+                    }
+                }
+            }
         }
     }
     let presenter_state = match load_presenter_state_for_namespace(&docs, route_namespace).await {
@@ -3421,6 +3607,12 @@ struct CreateTopicResponse {
     namespace: String,
     read_ticket: String,
     write_ticket: String,
+}
+
+#[derive(Serialize)]
+struct DeleteTopicResponse {
+    name: String,
+    deleted: bool,
 }
 
 #[derive(Serialize)]
@@ -3703,6 +3895,40 @@ async fn handle_create_topic(
     .context("encoding create-topic response")
 }
 
+/// Deletes a topic by writing a tombstone at its directory key. The actual
+/// teardown (aborting its sync task, removing it from `ProviderInfo`) isn't
+/// done here - it happens reactively in `handle_directory_entry` once the
+/// watcher observes the tombstone, the same as it would for a tombstone
+/// written by any other peer with write access to the directory.
+async fn handle_delete_topic(
+    docs: &Docs,
+    directory_namespace_text: &str,
+    name: &str,
+) -> Result<Vec<u8>> {
+    if name.is_empty() {
+        anyhow::bail!("topic name must not be empty");
+    }
+    let directory_namespace = iroh_docs::NamespaceId::from_str(directory_namespace_text)
+        .context("parsing directory namespace")?;
+    let directory_doc = docs
+        .open(directory_namespace)
+        .await?
+        .with_context(|| format!("directory namespace {directory_namespace} is not local"))?;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+    directory_doc
+        .del(author, format!("{TOPICS_KEY_PREFIX}{name}"))
+        .await
+        .context("deleting topic directory entry")?;
+    serde_json::to_vec(&DeleteTopicResponse {
+        name: name.to_string(),
+        deleted: true,
+    })
+    .context("encoding delete-topic response")
+}
+
 async fn write_async_http_response(
     stream: &mut tokio::net::TcpStream,
     status: &str,
@@ -3883,6 +4109,7 @@ async fn import_provider_document_ticket(
             name,
             read_ticket: ticket.clone(),
             write_ticket: state.write_ticket.unwrap_or(false).then_some(ticket),
+            listed: true,
         },
     );
     persist_provider_info(provider_path, &provider).await?;
@@ -4047,6 +4274,9 @@ fn landing_page(provider: &ProviderInfo) -> String {
     let prefix = path_prefix();
     let mut rows = String::new();
     for (namespace, doc) in &provider.doc_namespace {
+        if !doc.listed {
+            continue;
+        }
         rows.push_str(&format!(
             r#"<li><a href="{prefix}/documents/{}/">{}</a><br><code>{}</code></li>"#,
             escape_html(namespace),
@@ -4224,31 +4454,17 @@ async fn route_presenter_request(
     if let Some(rest) = path.strip_prefix("/blob/") {
         return read_generic_blob(store, endpoint, provider_ids, rest).await;
     }
-    if path == "/" || path == "/index.html" || path == "/tss/" || path == "/tss/index.html" {
-        return app_collection_entry(store, app_hash, "index.html", "text/html; charset=utf-8")
-            .await;
+    if path == "/" || path == "/index.html" {
+        return app_collection_entry(store, endpoint, provider_ids, app_hash, "index.html").await;
     }
-    if path == "/styles.css" || path == "/tss/styles.css" {
-        return app_collection_entry(store, app_hash, "styles.css", "text/css; charset=utf-8")
-            .await;
-    }
-    if path == "/client.js" || path == "/tss/client.js" {
-        return app_collection_entry(
-            store,
-            app_hash,
-            "client.js",
-            "application/javascript; charset=utf-8",
-        )
-        .await;
-    }
-    if path == "/ckeditor.js" || path == "/tss/ckeditor.js" {
-        return app_collection_entry(
-            store,
-            app_hash,
-            "ckeditor.js",
-            "application/javascript; charset=utf-8",
-        )
-        .await;
+    if let Some(name) = path.strip_prefix('/') {
+        if !name.is_empty() && !name.contains('/') {
+            if let Ok(response) =
+                app_collection_entry(store, endpoint, provider_ids, app_hash, name).await
+            {
+                return Ok(response);
+            }
+        }
     }
     Ok((
         "404 Not Found",
@@ -4257,21 +4473,32 @@ async fn route_presenter_request(
     ))
 }
 
+/// Serves any single named entry from an app's `app.collection` - not just a
+/// fixed enumeration of "known" filenames. An app's own `index.html` decides
+/// what else it references (its own `.css`/`.js` under whatever name it
+/// likes, images, fonts, ...); the server doesn't need to know the set in
+/// advance, the same way `/blob/<hash>/<name>` doesn't. Content-type comes
+/// from `mime_for_name`, and both the collection root and the resolved entry
+/// go through `ensure_local` first, matching the fetch-on-miss behavior
+/// `/collection` and `/blob` already have.
 async fn app_collection_entry(
     store: &FsStore,
+    endpoint: &Endpoint,
+    provider_ids: &[iroh::EndpointId],
     app_hash: Hash,
     name: &str,
-    content_type: &'static str,
 ) -> Result<(&'static str, &'static str, Vec<u8>)> {
+    ensure_local(store, endpoint, provider_ids, app_hash).await?;
     let collection = load_collection(store, app_hash, "app")
         .await
         .context("loading app collection")?;
     let hash = collection_hash_by_name(&collection, name)?;
+    ensure_local(store, endpoint, provider_ids, hash).await?;
     let bytes = store
         .get_bytes(hash)
         .await
         .with_context(|| format!("reading app asset {name}"))?;
-    Ok(("200 OK", content_type, bytes.to_vec()))
+    Ok(("200 OK", mime_for_name(name), bytes.to_vec()))
 }
 
 fn collection_hash_by_name(collection: &Collection, name: &str) -> Result<Hash> {
@@ -4759,6 +4986,19 @@ struct ProviderDocumentInfo {
     read_ticket: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     write_ticket: Option<String>,
+    /// Whether this document should appear on the `/apps/` landing page.
+    /// True for real top-level apps (tss, and anything imported by hand via
+    /// `/import`); false for documents discovered dynamically as a directory
+    /// app's children (e.g. chat topics), which would otherwise clutter the
+    /// same shared listing every app appears on. Defaults to true so
+    /// existing persisted entries, written before this field existed,
+    /// continue to be listed exactly as before.
+    #[serde(default = "default_listed")]
+    listed: bool,
+}
+
+fn default_listed() -> bool {
+    true
 }
 
 struct ReceiverNode {
