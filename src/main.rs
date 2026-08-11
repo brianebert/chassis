@@ -1213,12 +1213,10 @@ async fn hydrate_doc_index_ticket_into(
     update_progress(
         progress,
         "[3/7] waiting for doc index entries",
-        "Waiting for app/root/pages collection hashes.",
+        "Waiting for app collection hash.",
     )
     .await;
     let app_entry = wait_for_doc_entry(&doc, "app.collection").await?;
-    let root_entry = wait_for_doc_entry(&doc, "root-page.collection").await?;
-    let pages_entry = wait_for_doc_entry(&doc, "pages.collection").await?;
     let downloader = store.downloader(endpoint);
 
     update_progress(
@@ -1246,8 +1244,14 @@ async fn hydrate_doc_index_ticket_into(
     )
     .await?;
     let app_entries = collection_entries(&app_collection);
+    // "index.html"/"styles.css"/"client.js" is tss's own naming convention,
+    // not a requirement - other apps (e.g. chat) are free to name their
+    // assets however their own index.html references them. A name not
+    // being present just means this app doesn't use it.
     for name in ["index.html", "styles.css", "client.js"] {
-        let hash = collection_hash_by_name(&app_collection, name)?;
+        let Ok(hash) = collection_hash_by_name(&app_collection, name) else {
+            continue;
+        };
         update_progress(
             progress,
             "[4/7] fetching app shell",
@@ -1266,86 +1270,11 @@ async fn hydrate_doc_index_ticket_into(
         .await?;
     }
 
-    update_progress(
-        progress,
-        "[5/7] fetching pages collection",
-        "Fetching pages collection.",
-    )
-    .await;
-    download_hash(
-        store,
-        &downloader,
-        &provider_ids,
-        "pages.collection",
-        pages_entry.content_hash(),
-        BlobFormat::Raw,
-        BlobFormat::HashSeq,
-    )
-    .await?;
-    let pages_collection = load_downloaded_collection(
-        store,
-        &downloader,
-        &provider_ids,
-        "pages.collection",
-        pages_entry.content_hash(),
-    )
-    .await?;
-    let page_entries = collection_entries(&pages_collection)
-        .into_iter()
-        .filter(|(name, _)| name.starts_with("page::"))
-        .collect::<Vec<_>>();
-
-    let mut asset_count = 0usize;
-    for (index, (page_name, page_hash)) in page_entries.iter().enumerate() {
-        update_progress(
-            progress,
-            "[6/7] fetching pages and assets",
-            &format!(
-                "{}/{} pages, {} assets. Fetching {page_name}.",
-                index,
-                page_entries.len(),
-                asset_count
-            ),
-        )
-        .await;
-        download_hash(
-            store,
-            &downloader,
-            &provider_ids,
-            page_name,
-            *page_hash,
-            BlobFormat::Raw,
-            BlobFormat::HashSeq,
-        )
-        .await?;
-        let page_collection =
-            load_downloaded_collection(store, &downloader, &provider_ids, page_name, *page_hash)
-                .await
-                .with_context(|| format!("loading {page_name} collection"))?;
-        for (entry_name, hash) in collection_entries(&page_collection) {
-            if entry_name == "presentation.html" || entry_name.starts_with("images::") {
-                download_hash(
-                    store,
-                    &downloader,
-                    &provider_ids,
-                    &format!("{page_name}/{entry_name}"),
-                    hash,
-                    BlobFormat::Raw,
-                    BlobFormat::Raw,
-                )
-                .await?;
-                if entry_name.starts_with("images::") {
-                    asset_count += 1;
-                }
-            }
-        }
-    }
-
     if is_write_ticket {
         update_progress(
             progress,
-            "[7/7] fetching editor",
-            "Write ticket detected; fetching ckeditor.js.",
+            "[5/7] fetching editor",
+            "Write ticket detected; fetching ckeditor.js if present.",
         )
         .await;
         if let Some(hash) = app_entries
@@ -1363,25 +1292,137 @@ async fn hydrate_doc_index_ticket_into(
             )
             .await?;
         }
-    } else {
-        update_progress(
-            progress,
-            "[7/7] finishing",
-            "Read ticket detected; skipping ckeditor.js.",
-        )
-        .await;
     }
 
-    download_hash(
-        store,
-        &downloader,
-        &provider_ids,
-        "root-page.collection",
-        root_entry.content_hash(),
-        BlobFormat::Raw,
-        BlobFormat::HashSeq,
-    )
-    .await?;
+    // "root-page.collection"/"pages.collection" are tss's own page-tree
+    // shape, not something every app has - chat's directory/topic docs, for
+    // instance, only ever set app.collection and topics/msg keys. A quick
+    // presence check here, rather than wait_for_doc_entry's up-to-120s retry
+    // loop, keeps importing a non-tss doc from hanging until it times out
+    // (and Apache in front of the HTTP /import endpoint gives up first at
+    // its own, shorter timeout, turning a slow-but-eventual failure into a
+    // silent hang from the caller's perspective).
+    let has_page_tree = doc
+        .get_one(Query::single_latest_per_key().key_exact("root-page.collection"))
+        .await
+        .context("checking for root-page.collection")?
+        .is_some();
+    let (root_hash, pages_hash, root_timestamp, pages_timestamp, page_count, asset_count) =
+        if has_page_tree {
+            update_progress(
+                progress,
+                "[6/7] waiting for page tree",
+                "Waiting for root/pages collection hashes.",
+            )
+            .await;
+            let root_entry = wait_for_doc_entry(&doc, "root-page.collection").await?;
+            let pages_entry = wait_for_doc_entry(&doc, "pages.collection").await?;
+
+            update_progress(
+                progress,
+                "[6/7] fetching pages collection",
+                "Fetching pages collection.",
+            )
+            .await;
+            download_hash(
+                store,
+                &downloader,
+                &provider_ids,
+                "pages.collection",
+                pages_entry.content_hash(),
+                BlobFormat::Raw,
+                BlobFormat::HashSeq,
+            )
+            .await?;
+            let pages_collection = load_downloaded_collection(
+                store,
+                &downloader,
+                &provider_ids,
+                "pages.collection",
+                pages_entry.content_hash(),
+            )
+            .await?;
+            let page_entries = collection_entries(&pages_collection)
+                .into_iter()
+                .filter(|(name, _)| name.starts_with("page::"))
+                .collect::<Vec<_>>();
+
+            let mut asset_count = 0usize;
+            for (index, (page_name, page_hash)) in page_entries.iter().enumerate() {
+                update_progress(
+                    progress,
+                    "[7/7] fetching pages and assets",
+                    &format!(
+                        "{}/{} pages, {} assets. Fetching {page_name}.",
+                        index,
+                        page_entries.len(),
+                        asset_count
+                    ),
+                )
+                .await;
+                download_hash(
+                    store,
+                    &downloader,
+                    &provider_ids,
+                    page_name,
+                    *page_hash,
+                    BlobFormat::Raw,
+                    BlobFormat::HashSeq,
+                )
+                .await?;
+                let page_collection = load_downloaded_collection(
+                    store, &downloader, &provider_ids, page_name, *page_hash,
+                )
+                .await
+                .with_context(|| format!("loading {page_name} collection"))?;
+                for (entry_name, hash) in collection_entries(&page_collection) {
+                    if entry_name == "presentation.html" || entry_name.starts_with("images::") {
+                        download_hash(
+                            store,
+                            &downloader,
+                            &provider_ids,
+                            &format!("{page_name}/{entry_name}"),
+                            hash,
+                            BlobFormat::Raw,
+                            BlobFormat::Raw,
+                        )
+                        .await?;
+                        if entry_name.starts_with("images::") {
+                            asset_count += 1;
+                        }
+                    }
+                }
+            }
+
+            download_hash(
+                store,
+                &downloader,
+                &provider_ids,
+                "root-page.collection",
+                root_entry.content_hash(),
+                BlobFormat::Raw,
+                BlobFormat::HashSeq,
+            )
+            .await?;
+
+            (
+                root_entry.content_hash().to_string(),
+                pages_entry.content_hash().to_string(),
+                Some(root_entry.timestamp()),
+                Some(pages_entry.timestamp()),
+                page_entries.len(),
+                asset_count,
+            )
+        } else {
+            update_progress(
+                progress,
+                "[6/7] no page tree",
+                "No root-page.collection; not a tss-shaped document.",
+            )
+            .await;
+            (String::new(), String::new(), None, None, 0, 0)
+        };
+
     store
         .as_ref()
         .sync_db()
@@ -1389,13 +1430,13 @@ async fn hydrate_doc_index_ticket_into(
         .context("syncing receiver blob store")?;
     let state = ReceiverImportState {
         app_collection_hash: app_entry.content_hash().to_string(),
-        root_page_collection_hash: root_entry.content_hash().to_string(),
-        pages_collection_hash: pages_entry.content_hash().to_string(),
+        root_page_collection_hash: root_hash,
+        pages_collection_hash: pages_hash,
         app_collection_timestamp: Some(app_entry.timestamp()),
-        root_page_collection_timestamp: Some(root_entry.timestamp()),
-        pages_collection_timestamp: Some(pages_entry.timestamp()),
+        root_page_collection_timestamp: root_timestamp,
+        pages_collection_timestamp: pages_timestamp,
         doc_namespace: doc.id().to_string(),
-        page_count: page_entries.len(),
+        page_count,
         asset_count,
         read_ticket: None,
         write_ticket: Some(is_write_ticket),
