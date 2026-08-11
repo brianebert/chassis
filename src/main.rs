@@ -3405,6 +3405,24 @@ async fn handle_empty_host_request(
             };
         }
     }
+    if (method == "GET" || method == "HEAD") && document_path == "/ticket" {
+        let response = handle_generic_ticket(&docs, route_namespace, can_write).await;
+        return match response {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
     if (method == "GET" || method == "HEAD") && document_path == "/doc" {
         let prefix = query_value(&query, "prefix").unwrap_or_default();
         let inline = query_value(&query, "inline").is_some();
@@ -3667,6 +3685,14 @@ struct DocEntryResponse {
     content: Option<String>,
 }
 
+#[derive(Serialize)]
+struct TicketResponse {
+    namespace: String,
+    read_ticket: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    write_ticket: Option<String>,
+}
+
 /// Generic, app-agnostic blob store: any writer with a namespace's write ticket
 /// can add content-addressed bytes, independent of what document/app it's for.
 async fn handle_generic_blob_upload(store: &FsStore, body: &[u8]) -> Result<Vec<u8>> {
@@ -3818,6 +3844,47 @@ async fn handle_generic_doc_publish(
 /// history) can load them in one round trip instead of one-per-entry. Binary
 /// or oversized-for-a-single-listing content just omits `content` rather than
 /// failing the whole response.
+/// Shares a fresh ticket for an already-imported namespace, addressed at
+/// this process's own current endpoint - unlike `ProviderInfo`'s stored
+/// `read_ticket`/`write_ticket`, which are just whatever ticket string was
+/// passed in at import time and keep pointing at whichever peer originally
+/// shared it, even after that peer goes offline. Useful for handing out a
+/// namespace to a new peer once the original sharer may no longer be
+/// reachable. `write_ticket` is only present if this process itself holds
+/// write access.
+async fn handle_generic_ticket(
+    docs: &Docs,
+    namespace_text: &str,
+    can_write: bool,
+) -> Result<Vec<u8>> {
+    let namespace =
+        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+    let doc = docs
+        .open(namespace)
+        .await?
+        .with_context(|| format!("document namespace {namespace} is not local"))?;
+    let read_ticket = doc
+        .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .context("sharing read ticket")?;
+    let write_ticket = if can_write {
+        Some(
+            doc.share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+                .await
+                .context("sharing write ticket")?
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    serde_json::to_vec_pretty(&TicketResponse {
+        namespace: namespace.to_string(),
+        read_ticket: read_ticket.to_string(),
+        write_ticket,
+    })
+    .context("encoding ticket response")
+}
+
 async fn handle_generic_doc_list(
     store: &FsStore,
     endpoint: &Endpoint,
