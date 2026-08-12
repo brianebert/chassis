@@ -2672,7 +2672,9 @@ async fn handle_directory_entry(
         .strip_prefix(key_prefix)
         .unwrap_or(&String::from_utf8_lossy(&key))
         .to_string();
-    let is_write_ticket = DocTicket::from_str(&discovered.ticket)
+    let parsed_ticket = DocTicket::from_str(&discovered.ticket).ok();
+    let is_write_ticket = parsed_ticket
+        .as_ref()
         .map(|ticket| matches!(ticket.capability, Capability::Write(_)))
         .unwrap_or(false);
     match load_provider_info(provider_path).await {
@@ -2694,12 +2696,36 @@ async fn handle_directory_entry(
             eprintln!("namespace directory: failed to load provider info: {error:?}");
         }
     }
+    // Seed the new sync task with the directory's own known-reachable peers,
+    // in addition to whatever nodes the topic's own ticket embeds. A ticket
+    // is only as fresh as whoever originally shared it - if that peer has
+    // since gone offline, its addresses are dead weight, but any peer we
+    // already know serves the directory itself is a reasonable bet to also
+    // have this specific topic (exactly the case where one process watches
+    // topics/ and mirrors everything it finds), so it's worth trying
+    // alongside the ticket's own nodes rather than only those.
+    let sync_ticket = match parsed_ticket {
+        Some(mut ticket) => {
+            let known_ids = ticket
+                .nodes
+                .iter()
+                .map(|node| node.id)
+                .collect::<HashSet<_>>();
+            for &id in directory_provider_ids {
+                if !known_ids.contains(&id) {
+                    ticket.nodes.push(EndpointAddr::new(id));
+                }
+            }
+            ticket.to_string()
+        }
+        None => discovered.ticket,
+    };
     spawn_provider_live_sync(
         store.clone(),
         endpoint.clone(),
         docs.clone(),
         discovered.namespace,
-        discovered.ticket,
+        sync_ticket,
     );
 }
 
