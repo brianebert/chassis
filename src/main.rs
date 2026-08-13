@@ -1226,16 +1226,14 @@ async fn hydrate_doc_index_ticket_into(
 
     // Not every imported document is app-shaped - a chat *topic* (as
     // opposed to chat's own directory doc) only ever has msg/* keys, no
-    // app.collection at all. A quick presence check here, rather than
+    // app.collection at all. A brief bounded check here, rather than
     // wait_for_doc_entry's up-to-120s retry loop, keeps importing a topic
     // ticket directly from hanging until it times out - the same class of
     // bug already fixed below for root-page.collection/pages.collection,
-    // just for the one wait that ran before either of those.
-    let has_app_collection = doc
-        .get_one(Query::single_latest_per_key().key_exact("app.collection"))
-        .await
-        .context("checking for app.collection")?
-        .is_some();
+    // just for the one wait that ran before either of those. See
+    // key_exists_soon's own comment for why this can't be a single
+    // immediate check either.
+    let has_app_collection = key_exists_soon(&doc, "app.collection").await?;
     let (app_hash, app_timestamp) = if has_app_collection {
         update_progress(
             progress,
@@ -1333,17 +1331,13 @@ async fn hydrate_doc_index_ticket_into(
 
     // "root-page.collection"/"pages.collection" are tss's own page-tree
     // shape, not something every app has - chat's directory/topic docs, for
-    // instance, only ever set app.collection and topics/msg keys. A quick
-    // presence check here, rather than wait_for_doc_entry's up-to-120s retry
+    // instance, only ever set app.collection and topics/msg keys. A brief
+    // bounded check here, rather than wait_for_doc_entry's up-to-120s retry
     // loop, keeps importing a non-tss doc from hanging until it times out
     // (and Apache in front of the HTTP /import endpoint gives up first at
     // its own, shorter timeout, turning a slow-but-eventual failure into a
     // silent hang from the caller's perspective).
-    let has_page_tree = doc
-        .get_one(Query::single_latest_per_key().key_exact("root-page.collection"))
-        .await
-        .context("checking for root-page.collection")?
-        .is_some();
+    let has_page_tree = key_exists_soon(&doc, "root-page.collection").await?;
     let (root_hash, pages_hash, root_timestamp, pages_timestamp, page_count, asset_count) =
         if has_page_tree {
             update_progress(
@@ -3180,6 +3174,32 @@ async fn wait_for_doc_entry(
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
     anyhow::bail!("timed out waiting for doc entry {key}");
+}
+
+/// Checks whether `key` exists on `doc`, retrying briefly rather than either
+/// a single immediate check or `wait_for_doc_entry`'s up-to-120s wait.
+/// Immediately after `start_sync`, a genuinely app-shaped (or tss-shaped)
+/// document's own keys haven't had any time to actually arrive over the
+/// network yet - a single one-shot check races that sync and reliably loses,
+/// misjudging a real app/tss document as "doesn't have this key" the moment
+/// it's freshly imported. A document that will truly never have the key
+/// (e.g. a chat topic checked for "app.collection") still fails fast here,
+/// just a few seconds later rather than instantly.
+async fn key_exists_soon(doc: &iroh_docs::api::Doc, key: &str) -> Result<bool> {
+    for attempt in 0..10u32 {
+        if doc
+            .get_one(Query::single_latest_per_key().key_exact(key))
+            .await
+            .with_context(|| format!("checking for {key}"))?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        if attempt + 1 < 10 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+    Ok(false)
 }
 
 async fn download_hash(
