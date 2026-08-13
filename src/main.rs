@@ -2751,26 +2751,43 @@ async fn handle_directory_entry(
 /// without the secret itself ever appearing here. See `verify_apps_proof`.
 #[derive(Serialize, Deserialize)]
 struct AppsDirectoryEntry {
+    name: String,
     namespace: String,
     read_ticket: String,
     proof: String,
 }
 
-/// Verifies that `proof` is a valid signature, over `namespace`'s own raw
-/// bytes, produced by `namespace`'s write secret - proving the publisher
-/// held write access to that namespace without the secret ever having been
-/// transmitted. This proves possession, not exclusive ownership of the
-/// claimed app *name*: two different publishers racing to claim the same
-/// name is a separate, unresolved race (see HARDENING.md #8), not something
-/// this check can or does prevent.
-fn verify_apps_proof(namespace: iroh_docs::NamespaceId, proof_hex: &str) -> Result<()> {
+/// The exact bytes signed/verified for an apps/ proof - binds `name` and
+/// `namespace` together, not just the namespace alone, so the signature
+/// attests "the holder of this namespace's write secret specifically
+/// endorsed this name for it," not merely "holds some namespace." A NUL
+/// separator keeps the two fields unambiguous (names can't contain NUL;
+/// namespace bytes are fixed-width anyway, but this keeps the scheme
+/// obviously correct rather than relying on that).
+fn apps_proof_message(name: &str, namespace: iroh_docs::NamespaceId) -> Vec<u8> {
+    let mut message = name.as_bytes().to_vec();
+    message.push(0);
+    message.extend_from_slice(namespace.as_bytes());
+    message
+}
+
+/// Verifies that `proof` is a valid signature, over `name` and `namespace`
+/// together (see `apps_proof_message`), produced by `namespace`'s write
+/// secret - proving the publisher held write access to that namespace *and*
+/// specifically endorsed this name for it, without the secret itself ever
+/// having been transmitted. This proves possession and endorsement, not
+/// exclusive ownership of the name: two different publishers racing to
+/// claim the same name is a separate, unresolved race (see HARDENING.md
+/// #8) governed by iroh-docs' own last-write-wins on the `apps/<name>` key,
+/// not something a valid signature can or does prevent.
+fn verify_apps_proof(name: &str, namespace: iroh_docs::NamespaceId, proof_hex: &str) -> Result<()> {
     let bytes = hex::decode(proof_hex).context("proof is not valid hex")?;
     let signature =
         Signature::try_from(bytes.as_slice()).context("proof is not a valid signature")?;
     let key = namespace
         .into_public_key()
         .context("namespace is not a valid key")?;
-    key.verify(namespace.as_bytes(), &signature)
+    key.verify(&apps_proof_message(name, namespace), &signature)
         .context("proof does not verify")
 }
 
@@ -2946,7 +2963,24 @@ async fn handle_apps_directory_entry(
         );
         return;
     };
-    if let Err(error) = verify_apps_proof(namespace, &discovered.proof) {
+    // The key is the canonical identity of the entry (it's what iroh-docs
+    // actually indexes on); the signed `name` inside the value must match
+    // it exactly, not just be *a* validly-signed name for this namespace -
+    // otherwise a legitimately-signed entry for "foo" could be republished
+    // verbatim under key apps/bar and still pass verification.
+    let key_name = String::from_utf8_lossy(&key)
+        .strip_prefix(APPS_KEY_PREFIX)
+        .unwrap_or(&String::from_utf8_lossy(&key))
+        .to_string();
+    if discovered.name != key_name {
+        eprintln!(
+            "apps directory: entry {:?} claims name {:?}, discarding",
+            String::from_utf8_lossy(&key),
+            discovered.name
+        );
+        return;
+    }
+    if let Err(error) = verify_apps_proof(&key_name, namespace, &discovered.proof) {
         eprintln!(
             "apps directory: entry {:?} failed proof verification, discarding: {error:?}",
             String::from_utf8_lossy(&key)
@@ -2955,10 +2989,7 @@ async fn handle_apps_directory_entry(
     }
     seen.insert(key.clone(), discovered.namespace.clone());
     println!("apps directory: discovered {} at {key:?}", discovered.namespace);
-    let name = String::from_utf8_lossy(&key)
-        .strip_prefix(APPS_KEY_PREFIX)
-        .unwrap_or(&String::from_utf8_lossy(&key))
-        .to_string();
+    let name = key_name;
     // Never clobber a write ticket this sidecar already holds for this
     // namespace: a sidecar that both publishes an app and watches apps/
     // would otherwise downgrade its own write access to read-only the
@@ -4365,13 +4396,14 @@ async fn handle_publish_app(
     else {
         anyhow::bail!("stored ticket for {namespace} is not a write ticket");
     };
-    let proof = secret.sign(namespace.as_bytes());
     let name = request.name.unwrap_or_else(|| app_info.name.clone());
     if name.is_empty() || name.contains('/') {
         anyhow::bail!("app name must be non-empty and must not contain '/'");
     }
+    let proof = secret.sign(&apps_proof_message(&name, namespace));
 
     let entry = AppsDirectoryEntry {
+        name: name.clone(),
         namespace: namespace.to_string(),
         read_ticket: app_info.read_ticket.clone(),
         proof: hex::encode(proof.to_bytes()),
