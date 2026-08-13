@@ -3368,6 +3368,38 @@ async fn handle_empty_host_request(
         };
     }
     if method == "POST" && can_write {
+        // Checked before the plain "/doc/<key>" publish route below, since
+        // that route's strip_prefix is greedy over everything after "/doc/"
+        // (slashes included) and would otherwise swallow this path too.
+        if let Some(key) = document_path
+            .strip_prefix("/doc/")
+            .and_then(|rest| rest.strip_suffix("/delete"))
+        {
+            let response = handle_generic_doc_delete(&docs, route_namespace, key).await;
+            return match response {
+                Ok(body) => {
+                    write_async_http_response(&mut stream, "200 OK", "application/json", &body)
+                        .await
+                }
+                Err(error) => {
+                    let status = if error.downcast_ref::<AuthorMismatch>().is_some() {
+                        "403 Forbidden"
+                    } else {
+                        "500 Internal Server Error"
+                    };
+                    let body = format!("{}\n", error);
+                    write_async_http_response(
+                        &mut stream,
+                        status,
+                        "text/plain; charset=utf-8",
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+            };
+        }
+    }
+    if method == "POST" && can_write {
         if let Some(key) = document_path.strip_prefix("/doc/") {
             let response =
                 handle_generic_doc_publish(&store, &docs, route_namespace, key, &body).await;
@@ -3419,10 +3451,15 @@ async fn handle_empty_host_request(
                         .await
                 }
                 Err(error) => {
+                    let status = if error.downcast_ref::<AuthorMismatch>().is_some() {
+                        "403 Forbidden"
+                    } else {
+                        "500 Internal Server Error"
+                    };
                     let body = format!("{}\n", error);
                     write_async_http_response(
                         &mut stream,
-                        "500 Internal Server Error",
+                        status,
                         "text/plain; charset=utf-8",
                         body.as_bytes(),
                     )
@@ -3712,6 +3749,12 @@ struct DocEntryResponse {
 }
 
 #[derive(Serialize)]
+struct DocDeleteResponse {
+    key: String,
+    deleted: bool,
+}
+
+#[derive(Serialize)]
 struct TicketResponse {
     namespace: String,
     read_ticket: String,
@@ -3858,6 +3901,33 @@ async fn handle_generic_doc_publish(
         content: None,
     })
     .context("encoding doc publish response")
+}
+
+/// Generic doc delete: removes the current entry at `key`, but only if this
+/// process's own default author wrote it (see `delete_doc_entry_as_owner`).
+/// Mirrors `handle_generic_doc_publish` so any app built on the generic
+/// `/doc/<key>` surface gets author-gated deletion for free, not just chat.
+async fn handle_generic_doc_delete(
+    docs: &Docs,
+    namespace_text: &str,
+    key: &str,
+) -> Result<Vec<u8>> {
+    let namespace =
+        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+    let doc = docs
+        .open(namespace)
+        .await?
+        .with_context(|| format!("document namespace {namespace} is not local"))?;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+    let deleted = delete_doc_entry_as_owner(&doc, author, key).await?;
+    serde_json::to_vec(&DocDeleteResponse {
+        key: key.to_string(),
+        deleted,
+    })
+    .context("encoding doc delete response")
 }
 
 /// Generic doc read: list current entries under a key prefix. This is the read
@@ -4052,13 +4122,15 @@ async fn handle_delete_topic(
         .author_default()
         .await
         .context("getting default author")?;
-    directory_doc
-        .del(author, format!("{TOPICS_KEY_PREFIX}{name}"))
-        .await
-        .context("deleting topic directory entry")?;
+    let deleted = delete_doc_entry_as_owner(
+        &directory_doc,
+        author,
+        &format!("{TOPICS_KEY_PREFIX}{name}"),
+    )
+    .await?;
     serde_json::to_vec(&DeleteTopicResponse {
         name: name.to_string(),
-        deleted: true,
+        deleted,
     })
     .context("encoding delete-topic response")
 }
@@ -4331,6 +4403,60 @@ async fn latest_doc_entry(
         .await
         .with_context(|| format!("querying latest doc entry {key}"))?
         .with_context(|| format!("doc entry {key} was not found after save"))
+}
+
+/// A delete was refused because the caller's own default author doesn't
+/// match the entry's author. Kept as a distinct error type (rather than an
+/// anyhow string) so HTTP dispatch can distinguish "not allowed" (403) from
+/// any other failure (500) without parsing error text.
+#[derive(Debug)]
+struct AuthorMismatch {
+    key: String,
+}
+
+impl std::fmt::Display for AuthorMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "doc entry {} was written by a different author; refusing to delete",
+            self.key
+        )
+    }
+}
+
+impl std::error::Error for AuthorMismatch {}
+
+/// Deletes the current entry at `key`, but only if it was written by
+/// `author` (this process's own `docs.author_default()`) - "same signer
+/// must delete", enforced at sidecar-process granularity since that's the
+/// only identity bottom_up has today (one persistent default author per
+/// DATA_DIR, not per HTTP caller). A key with no current entry is treated
+/// as already-gone (idempotent no-op: `Ok(false)`, no `doc.del` call) -
+/// deliberately not layered on `latest_doc_entry` above, since that helper
+/// turns "not found" into an `Err`, which would break this idempotency.
+/// Generic over any key shape - reused by `handle_delete_topic`, and
+/// intended for `apps/<name>` deletion once that exists.
+async fn delete_doc_entry_as_owner(
+    doc: &iroh_docs::api::Doc,
+    author: iroh_docs::AuthorId,
+    key: &str,
+) -> Result<bool> {
+    let existing = doc
+        .get_one(Query::single_latest_per_key().key_exact(key))
+        .await
+        .with_context(|| format!("querying doc entry {key} before delete"))?;
+    let Some(entry) = existing else {
+        return Ok(false);
+    };
+    if entry.author() != author {
+        return Err(anyhow::Error::new(AuthorMismatch {
+            key: key.to_string(),
+        }));
+    }
+    doc.del(author, key.to_string())
+        .await
+        .with_context(|| format!("deleting doc entry {key}"))?;
+    Ok(true)
 }
 
 async fn doc_hash_or_initialize(
