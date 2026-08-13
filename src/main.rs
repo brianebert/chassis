@@ -18,7 +18,7 @@ use futures_util::StreamExt;
 use iroh::{
     endpoint::presets, endpoint::RemoteInfo, protocol::Router as IrohRouter, Endpoint, EndpointAddr,
 };
-use iroh::{EndpointId, SecretKey};
+use iroh::{EndpointId, SecretKey, Signature};
 use iroh_blobs::{
     api::downloader::{DownloadProgressItem, Shuffled},
     format::collection::Collection,
@@ -49,6 +49,8 @@ const DATA_DIR_ENV: &str = "DATA_DIR";
 const LISTEN_ENV: &str = "BOTTOM_UP_LISTEN";
 const PATH_PREFIX_ENV: &str = "BOTTOM_UP_PATH_PREFIX";
 const WATCH_TOPICS_ENV: &str = "BOTTOM_UP_WATCH_TOPICS";
+const ROOT_TICKET_ENV: &str = "BOTTOM_UP_ROOT_TICKET";
+const APPS_KEY_PREFIX: &str = "apps/";
 const TOPICS_KEY_PREFIX: &str = "topics/";
 const MAX_HOST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const HOST_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -127,6 +129,27 @@ static SYNC_REGISTRY: OnceLock<SyncRegistry> = OnceLock::new();
 
 fn sync_registry() -> &'static SyncRegistry {
     SYNC_REGISTRY.get_or_init(SyncRegistry::new)
+}
+
+/// In-memory replacement for the host's use of `ProviderInfo`. The struct
+/// itself is unchanged and still doubles as the on-disk format for the
+/// standalone receiver CLI tools (`import_doc_index`,
+/// `watch_namespace_directory_command`) - those remain file-backed via
+/// `load_provider_info`/`persist_provider_info`, since they're one-shot
+/// processes with their own store, not the long-running host's request
+/// path. The host itself no longer touches disk for this at all: its
+/// registry is populated reactively (by `/import`, by the existing chat
+/// topics/ directory watch, and by the apps/ root-document watch) and read
+/// fresh per request from this shared handle instead of being reloaded from
+/// a JSON file on every request.
+type SharedProviderInfo = Arc<std::sync::RwLock<ProviderInfo>>;
+
+fn provider_snapshot(provider: &SharedProviderInfo) -> ProviderInfo {
+    provider.read().expect("provider lock poisoned").clone()
+}
+
+fn update_provider<R>(provider: &SharedProviderInfo, f: impl FnOnce(&mut ProviderInfo) -> R) -> R {
+    f(&mut provider.write().expect("provider lock poisoned"))
 }
 
 #[allow(dead_code)]
@@ -627,9 +650,12 @@ async fn main() -> Result<()> {
         )
         .await;
     }
+    if args.get(1).map(String::as_str) == Some("create-root-document") {
+        return create_root_document(&repo_root, &store).await;
+    }
 
     anyhow::bail!(
-        "usage: bottom_up [doc-index-import <ticket> | relay-check <endpoint-id> [docs|blobs|gossip|raw-alpn] | doc-index-set-app <namespace> [hash] | doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash> | build-app [ckeditor-hash] | present [app root pages addr] | watch-namespace-directory <directory-doc-ticket> <key-prefix>]"
+        "usage: bottom_up [doc-index-import <ticket> | relay-check <endpoint-id> [docs|blobs|gossip|raw-alpn] | doc-index-set-app <namespace> [hash] | doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash> | build-app [ckeditor-hash] | present [app root pages addr] | watch-namespace-directory <directory-doc-ticket> <key-prefix> | create-root-document]"
     )
 }
 
@@ -843,20 +869,15 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .accept(GOSSIP_ALPN, gossip)
         .accept(DOCS_ALPN, docs.clone())
         .spawn();
-    let provider_path = bottom_up_dir.join(PROVIDER_INFO_FILE);
-    let provider = ensure_local_default_document(&store, &endpoint, &docs, &provider_path).await?;
-    spawn_provider_live_syncs(
-        store.clone(),
-        endpoint.clone(),
-        docs.clone(),
-        provider.clone(),
-    );
-    if provider.doc_namespace.is_empty() {
+    let provider: SharedProviderInfo = Arc::new(std::sync::RwLock::new(ProviderInfo::default()));
+    let info = ensure_local_default_document(&store, &endpoint, &docs, &provider).await?;
+    spawn_provider_live_syncs(store.clone(), endpoint.clone(), docs.clone(), info.clone());
+    if info.doc_namespace.is_empty() {
         println!("document host ready with no known documents");
     } else {
         println!(
             "document host ready with {} known document(s)",
-            provider.doc_namespace.len()
+            info.doc_namespace.len()
         );
     }
     // Opt-in: for each listed namespace (already known via ProviderInfo, e.g.
@@ -867,14 +888,14 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
     // unless configured.
     if let Ok(watch_list) = std::env::var(WATCH_TOPICS_ENV) {
         for directory_namespace in watch_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            match provider.doc_namespace.get(directory_namespace) {
+            match info.doc_namespace.get(directory_namespace) {
                 Some(document) => {
                     println!("watching {directory_namespace}/{TOPICS_KEY_PREFIX} for topics");
                     tokio::spawn(supervise_namespace_directory(
                         store.clone(),
                         endpoint.clone(),
                         docs.clone(),
-                        provider_path.clone(),
+                        provider.clone(),
                         directory_namespace.to_string(),
                         document.read_ticket.clone(),
                         TOPICS_KEY_PREFIX.to_string(),
@@ -886,8 +907,37 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             }
         }
     }
+    // Opt-in, mirrors BOTTOM_UP_WATCH_TOPICS above: joins a shared "root"
+    // document and watches its "apps/" prefix for {namespace, read_ticket,
+    // proof} pointers, each proving (via a signature only the app's own
+    // write-secret holder could produce) that its publisher held write
+    // access to the named app - without that secret ever appearing in the
+    // (potentially broadly-readable) root document itself. Absent by
+    // default; doesn't change behavior unless configured.
+    let mut root_namespace: Option<iroh_docs::NamespaceId> = None;
+    if let Ok(root_ticket_text) = std::env::var(ROOT_TICKET_ENV) {
+        let root_ticket =
+            DocTicket::from_str(&root_ticket_text).context("parsing BOTTOM_UP_ROOT_TICKET")?;
+        let root_can_write = matches!(root_ticket.capability, Capability::Write(_));
+        let namespace = root_ticket.capability.id();
+        let root_doc = docs.import(root_ticket).await.context("joining root document")?;
+        root_doc
+            .start_sync(refreshed_sync_peers(&endpoint, &[]).await)
+            .await
+            .context("starting root document sync")?;
+        root_namespace = Some(namespace);
+        println!("joined root document {namespace} (write: {root_can_write})");
+        tokio::spawn(supervise_apps_directory(
+            store.clone(),
+            endpoint.clone(),
+            docs.clone(),
+            provider.clone(),
+            namespace,
+            root_ticket_text,
+        ));
+    }
     println!("presenting documents at http://{listen}/");
-    serve_empty_host_until_ctrl_c(store, provider_path, endpoint, docs, listen).await?;
+    serve_empty_host_until_ctrl_c(store, provider, root_namespace, endpoint, docs, listen).await?;
     iroh_router.shutdown().await?;
     Ok(())
 }
@@ -896,11 +946,11 @@ async fn ensure_local_default_document(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
-    provider_path: &Path,
+    provider: &SharedProviderInfo,
 ) -> Result<ProviderInfo> {
-    let mut provider = load_provider_info(provider_path).await?;
-    if !provider.doc_namespace.is_empty() {
-        return Ok(provider);
+    let mut info = provider_snapshot(provider);
+    if !info.doc_namespace.is_empty() {
+        return Ok(info);
     }
 
     let default_app_hash =
@@ -920,7 +970,7 @@ async fn ensure_local_default_document(
             .await
             .is_err()
     {
-        return Ok(provider);
+        return Ok(info);
     }
 
     let doc = docs.create().await.context("creating initial tss doc")?;
@@ -956,9 +1006,9 @@ async fn ensure_local_default_document(
         .await
         .context("sharing doc index write ticket")?;
     let namespace = doc.id().to_string();
-    provider.endpoint_id = endpoint.id().to_string();
-    provider.endpoint_addr = format!("{:?}", endpoint.addr());
-    provider.doc_namespace.insert(
+    info.endpoint_id = endpoint.id().to_string();
+    info.endpoint_addr = format!("{:?}", endpoint.addr());
+    info.doc_namespace.insert(
         namespace.clone(),
         ProviderDocumentInfo {
             name: "tss".to_string(),
@@ -967,13 +1017,13 @@ async fn ensure_local_default_document(
             listed: true,
         },
     );
-    persist_provider_info(provider_path, &provider).await?;
+    update_provider(provider, |p| *p = info.clone());
 
     println!("initialized local writable tss document");
-    println!("provider endpoint id: {}", provider.endpoint_id);
-    println!("provider endpoint addr: {}", provider.endpoint_addr);
+    println!("provider endpoint id: {}", info.endpoint_id);
+    println!("provider endpoint addr: {}", info.endpoint_addr);
     println!("doc namespace: {namespace}");
-    let provider_doc = provider
+    let provider_doc = info
         .doc_namespace
         .get(&namespace)
         .context("provider document was not persisted")?;
@@ -982,11 +1032,7 @@ async fn ensure_local_default_document(
     if let Some(write_ticket) = &provider_doc.write_ticket {
         println!("write ticket:\n{write_ticket}");
     }
-    println!(
-        "provider/sync peer info persisted at {}",
-        provider_path.display()
-    );
-    Ok(provider)
+    Ok(info)
 }
 
 async fn set_doc_index_app_collection(
@@ -1073,6 +1119,56 @@ async fn set_doc_index_collection_entries(
     Ok(())
 }
 
+/// Mints a fresh root document - the shared registry `apps/<name>` entries
+/// live in - and prints its read and write tickets. Uses the main blob/docs
+/// store directly (not the standalone receiver path), so whoever runs this
+/// already has the root document locally the moment they start their own
+/// `serve_document_host` against the same DATA_DIR. Does not persist
+/// anything into `ProviderInfo` or start a router - it mints, prints, and
+/// exits; the document becomes reachable once a long-running host process
+/// (same or different DATA_DIR, with BOTTOM_UP_ROOT_TICKET set) joins it.
+async fn create_root_document(repo_root: &Path, store: &FsStore) -> Result<()> {
+    let bottom_up_dir = runtime_dir(repo_root);
+    let docs_dir = bottom_up_dir.join(DOCS_DIR);
+    tokio::fs::create_dir_all(&docs_dir)
+        .await
+        .with_context(|| format!("creating {}", docs_dir.display()))?;
+    let endpoint_secret = load_or_create_endpoint_secret(&bottom_up_dir).await?;
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(endpoint_secret)
+        .bind()
+        .await
+        .context("binding Iroh endpoint")?;
+    let gossip = Gossip::builder().spawn(endpoint.clone());
+    let docs = Docs::persistent(docs_dir)
+        .spawn(endpoint.clone(), store.as_ref().clone(), gossip)
+        .await
+        .context("spawning Iroh docs protocol")?;
+    let doc = docs.create().await.context("creating root document")?;
+    doc.start_sync(Vec::new())
+        .await
+        .context("starting root document sync")?;
+    let read_ticket = doc
+        .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .context("sharing root read ticket")?;
+    let write_ticket = doc
+        .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .context("sharing root write ticket")?;
+    println!("root document namespace: {}", doc.id());
+    println!(
+        "\nBOTTOM_UP_ROOT_TICKET (read-only; set on every sidecar that should discover apps):\n{read_ticket}"
+    );
+    println!(
+        "\nroot write ticket (liberal write access by design; use THIS as BOTTOM_UP_ROOT_TICKET on any sidecar that should be able to POST /apps):\n{write_ticket}"
+    );
+    println!(
+        "\nNote: publishing proves possession of an app's own namespace, not exclusive ownership of a name - two publishers racing on the same apps/<name> key is an accepted, unresolved race (see HARDENING.md #8)."
+    );
+    Ok(())
+}
+
 /// Runs `supervise_namespace_directory` as its own long-lived process, using
 /// the receiver identity/store (separate from the main host's). This is the
 /// entry point for standing up a companion service that discovers and syncs
@@ -1091,12 +1187,20 @@ async fn watch_namespace_directory_command(
         .id()
         .to_string();
     println!("watching namespace directory {directory_namespace} (prefix {key_prefix:?})");
+    // This standalone CLI watcher's whole purpose is discovering entries for
+    // a human operator to inspect/reuse afterward, so - unlike the host's
+    // now purely in-memory registry - it still round-trips through the
+    // provider file: pre-loaded here, and persisted back on shutdown below.
+    let provider_path = receiver.receiver_dir.join(PROVIDER_INFO_FILE);
+    let provider: SharedProviderInfo = Arc::new(std::sync::RwLock::new(
+        load_provider_info(&provider_path).await?,
+    ));
     tokio::select! {
         () = supervise_namespace_directory(
             receiver.store.clone(),
             receiver.endpoint.clone(),
             receiver.docs.clone(),
-            receiver.receiver_dir.join(PROVIDER_INFO_FILE),
+            provider.clone(),
             directory_namespace,
             directory_ticket,
             key_prefix,
@@ -1106,6 +1210,7 @@ async fn watch_namespace_directory_command(
             println!("shutting down namespace directory watch");
         }
     }
+    persist_provider_info(&provider_path, &provider_snapshot(&provider)).await?;
     receiver.iroh_router.shutdown().await?;
     Ok(())
 }
@@ -2475,7 +2580,7 @@ async fn supervise_namespace_directory(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
-    provider_path: PathBuf,
+    provider: SharedProviderInfo,
     directory_namespace: String,
     directory_ticket: String,
     key_prefix: String,
@@ -2486,7 +2591,7 @@ async fn supervise_namespace_directory(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
-            provider_path.clone(),
+            provider.clone(),
             directory_namespace.clone(),
             directory_ticket.clone(),
             key_prefix.clone(),
@@ -2519,7 +2624,7 @@ async fn run_namespace_directory_watch_once(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
-    provider_path: PathBuf,
+    provider: SharedProviderInfo,
     directory_namespace: String,
     directory_ticket: String,
     key_prefix: String,
@@ -2553,7 +2658,7 @@ async fn run_namespace_directory_watch_once(
             &store,
             &endpoint,
             &docs,
-            &provider_path,
+            &provider,
             &provider_ids,
             &key_prefix,
             &entry,
@@ -2584,7 +2689,7 @@ async fn run_namespace_directory_watch_once(
             &store,
             &endpoint,
             &docs,
-            &provider_path,
+            &provider,
             &provider_ids,
             &key_prefix,
             &entry,
@@ -2607,7 +2712,7 @@ async fn handle_directory_entry(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
-    provider_path: &Path,
+    provider: &SharedProviderInfo,
     directory_provider_ids: &[iroh::EndpointId],
     key_prefix: &str,
     entry: &iroh_docs::Entry,
@@ -2619,19 +2724,7 @@ async fn handle_directory_entry(
             return;
         };
         sync_registry().abort_task(&namespace);
-        match load_provider_info(provider_path).await {
-            Ok(mut provider) => {
-                provider.doc_namespace.remove(&namespace);
-                if let Err(error) = persist_provider_info(provider_path, &provider).await {
-                    eprintln!(
-                        "namespace directory: failed to persist provider info after removing {namespace}: {error:?}"
-                    );
-                }
-            }
-            Err(error) => {
-                eprintln!("namespace directory: failed to load provider info: {error:?}");
-            }
-        }
+        update_provider(provider, |p| p.doc_namespace.remove(&namespace));
         println!(
             "namespace directory: removed {namespace} ({:?})",
             String::from_utf8_lossy(&key)
@@ -2677,25 +2770,17 @@ async fn handle_directory_entry(
         .as_ref()
         .map(|ticket| matches!(ticket.capability, Capability::Write(_)))
         .unwrap_or(false);
-    match load_provider_info(provider_path).await {
-        Ok(mut provider) => {
-            provider.doc_namespace.insert(
-                discovered.namespace.clone(),
-                ProviderDocumentInfo {
-                    name,
-                    read_ticket: discovered.ticket.clone(),
-                    write_ticket: is_write_ticket.then(|| discovered.ticket.clone()),
-                    listed: false,
-                },
-            );
-            if let Err(error) = persist_provider_info(provider_path, &provider).await {
-                eprintln!("namespace directory: failed to persist provider info: {error:?}");
-            }
-        }
-        Err(error) => {
-            eprintln!("namespace directory: failed to load provider info: {error:?}");
-        }
-    }
+    update_provider(provider, |p| {
+        p.doc_namespace.insert(
+            discovered.namespace.clone(),
+            ProviderDocumentInfo {
+                name,
+                read_ticket: discovered.ticket.clone(),
+                write_ticket: is_write_ticket.then(|| discovered.ticket.clone()),
+                listed: false,
+            },
+        );
+    });
     // Seed the new sync task with the directory's own known-reachable peers,
     // in addition to whatever nodes the topic's own ticket embeds. A ticket
     // is only as fresh as whoever originally shared it - if that peer has
@@ -2726,6 +2811,254 @@ async fn handle_directory_entry(
         docs.clone(),
         discovered.namespace,
         sync_ticket,
+    );
+}
+
+/// A pointer entry under a root document's "apps/" prefix. Unlike
+/// `NamespaceDirectoryEntry` (chat topics), this never carries a write
+/// ticket - write access to the root document is meant to be liberal, and a
+/// raw write ticket embeds the app's actual write secret, so storing one
+/// here would hand write access to the named app to anyone who can merely
+/// read the (potentially broadly-shared) root document. `proof` instead
+/// demonstrates - via a signature only the app's own write-secret holder
+/// could produce - that the publisher held write access at publish time,
+/// without the secret itself ever appearing here. See `verify_apps_proof`.
+#[derive(Serialize, Deserialize)]
+struct AppsDirectoryEntry {
+    namespace: String,
+    read_ticket: String,
+    proof: String,
+}
+
+/// Verifies that `proof` is a valid signature, over `namespace`'s own raw
+/// bytes, produced by `namespace`'s write secret - proving the publisher
+/// held write access to that namespace without the secret ever having been
+/// transmitted. This proves possession, not exclusive ownership of the
+/// claimed app *name*: two different publishers racing to claim the same
+/// name is a separate, unresolved race (see HARDENING.md #8), not something
+/// this check can or does prevent.
+fn verify_apps_proof(namespace: iroh_docs::NamespaceId, proof_hex: &str) -> Result<()> {
+    let bytes = hex::decode(proof_hex).context("proof is not valid hex")?;
+    let signature =
+        Signature::try_from(bytes.as_slice()).context("proof is not a valid signature")?;
+    let key = namespace
+        .into_public_key()
+        .context("namespace is not a valid key")?;
+    key.verify(namespace.as_bytes(), &signature)
+        .context("proof does not verify")
+}
+
+/// Supervised, auto-restarting wrapper around `run_apps_directory_watch_once`,
+/// mirroring `supervise_namespace_directory`'s backoff shape. Kept as a
+/// separate, dedicated trio rather than a generalization of the topics one:
+/// the entry shape differs (proof-verified, never write-ticket-bearing) and
+/// the insert behavior differs (must preserve a locally-held write ticket
+/// rather than ever setting one from a discovered entry) enough that sharing
+/// one generic implementation isn't worth the abstraction cost here.
+async fn supervise_apps_directory(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    provider: SharedProviderInfo,
+    root_namespace: iroh_docs::NamespaceId,
+    root_ticket: String,
+) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match run_apps_directory_watch_once(
+            store.clone(),
+            endpoint.clone(),
+            docs.clone(),
+            provider.clone(),
+            root_namespace,
+            root_ticket.clone(),
+        )
+        .await
+        {
+            Ok(()) => eprintln!("apps directory watch ended unexpectedly for {root_namespace}"),
+            Err(error) => {
+                eprintln!("apps directory watch stopped for {root_namespace}: {error:?}")
+            }
+        }
+        record_live_sync_restart();
+        eprintln!(
+            "apps directory watch restarting {root_namespace} in {}s",
+            delay.as_secs()
+        );
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+async fn run_apps_directory_watch_once(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    provider: SharedProviderInfo,
+    root_namespace: iroh_docs::NamespaceId,
+    root_ticket: String,
+) -> Result<()> {
+    let ticket = DocTicket::from_str(&root_ticket).context("parsing root document ticket")?;
+    let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+    let provider_addrs = ticket.nodes.clone();
+    let doc = docs
+        .import(ticket)
+        .await
+        .context("joining root document")?;
+    doc.start_sync(refreshed_sync_peers(&endpoint, &provider_addrs).await)
+        .await
+        .context("starting root document sync")?;
+    println!("apps directory watch subscribed to {root_namespace}/{APPS_KEY_PREFIX}");
+
+    let mut seen: HashMap<Vec<u8>, String> = HashMap::new();
+    let initial = doc
+        .get_many(Query::single_latest_per_key().key_prefix(APPS_KEY_PREFIX))
+        .await
+        .context("listing existing apps directory entries")?;
+    tokio::pin!(initial);
+    while let Some(entry) = initial.next().await {
+        let entry = entry.context("reading existing apps directory entry")?;
+        handle_apps_directory_entry(
+            &store,
+            &endpoint,
+            &docs,
+            &provider,
+            &provider_ids,
+            &entry,
+            &mut seen,
+        )
+        .await;
+    }
+
+    let mut events = doc
+        .subscribe()
+        .await
+        .context("subscribing to apps directory doc")?;
+    loop {
+        let event = events
+            .next()
+            .await
+            .context("apps directory event stream ended")?
+            .context("reading apps directory live event")?;
+        let entry = match event {
+            LiveEvent::InsertLocal { entry } => entry,
+            LiveEvent::InsertRemote { entry, .. } => entry,
+            _ => continue,
+        };
+        if !entry.key().starts_with(APPS_KEY_PREFIX.as_bytes()) {
+            continue;
+        }
+        handle_apps_directory_entry(
+            &store,
+            &endpoint,
+            &docs,
+            &provider,
+            &provider_ids,
+            &entry,
+            &mut seen,
+        )
+        .await;
+    }
+}
+
+/// Handles one entry under the root document's "apps/" prefix - either a
+/// new/updated, proof-verified `AppsDirectoryEntry` to register, or a
+/// tombstone tearing one down. Entries that fail proof verification are
+/// silently discarded (logged, not treated as fatal), the same tolerant
+/// posture `handle_directory_entry` already takes toward malformed JSON.
+async fn handle_apps_directory_entry(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    provider: &SharedProviderInfo,
+    directory_provider_ids: &[iroh::EndpointId],
+    entry: &iroh_docs::Entry,
+    seen: &mut HashMap<Vec<u8>, String>,
+) {
+    let key = entry.key().to_vec();
+    if entry.content_len() == 0 {
+        let Some(namespace) = seen.remove(&key) else {
+            return;
+        };
+        sync_registry().abort_task(&namespace);
+        update_provider(provider, |p| p.doc_namespace.remove(&namespace));
+        println!(
+            "apps directory: removed {namespace} ({:?})",
+            String::from_utf8_lossy(&key)
+        );
+        return;
+    }
+    if seen.contains_key(&key) {
+        return;
+    }
+    let hash = entry.content_hash();
+    if let Err(error) = ensure_local(store, endpoint, directory_provider_ids, hash).await {
+        eprintln!("apps directory: could not fetch entry content {hash}: {error:?}");
+        return;
+    }
+    let bytes = match store.get_bytes(hash).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("apps directory: could not read entry content {hash}: {error:?}");
+            return;
+        }
+    };
+    let discovered: AppsDirectoryEntry = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!(
+                "apps directory: entry {:?} is not an apps pointer: {error:?}",
+                String::from_utf8_lossy(&key)
+            );
+            return;
+        }
+    };
+    let Ok(namespace) = iroh_docs::NamespaceId::from_str(&discovered.namespace) else {
+        eprintln!(
+            "apps directory: entry {:?} has an invalid namespace id",
+            String::from_utf8_lossy(&key)
+        );
+        return;
+    };
+    if let Err(error) = verify_apps_proof(namespace, &discovered.proof) {
+        eprintln!(
+            "apps directory: entry {:?} failed proof verification, discarding: {error:?}",
+            String::from_utf8_lossy(&key)
+        );
+        return;
+    }
+    seen.insert(key.clone(), discovered.namespace.clone());
+    println!("apps directory: discovered {} at {key:?}", discovered.namespace);
+    let name = String::from_utf8_lossy(&key)
+        .strip_prefix(APPS_KEY_PREFIX)
+        .unwrap_or(&String::from_utf8_lossy(&key))
+        .to_string();
+    // Never clobber a write ticket this sidecar already holds for this
+    // namespace: a sidecar that both publishes an app and watches apps/
+    // would otherwise downgrade its own write access to read-only the
+    // moment it observes its own published (necessarily write-ticket-free)
+    // entry.
+    update_provider(provider, |p| {
+        let existing_write = p
+            .doc_namespace
+            .get(&discovered.namespace)
+            .and_then(|d| d.write_ticket.clone());
+        p.doc_namespace.insert(
+            discovered.namespace.clone(),
+            ProviderDocumentInfo {
+                name,
+                read_ticket: discovered.read_ticket.clone(),
+                write_ticket: existing_write,
+                listed: true,
+            },
+        );
+    });
+    spawn_provider_live_sync(
+        store.clone(),
+        endpoint.clone(),
+        docs.clone(),
+        discovered.namespace.clone(),
+        discovered.read_ticket.clone(),
     );
 }
 
@@ -3137,7 +3470,8 @@ fn parse_optional_hash(value: &str, label: &str) -> Result<Option<Hash>> {
 
 async fn serve_empty_host_until_ctrl_c(
     store: FsStore,
-    provider_path: PathBuf,
+    provider: SharedProviderInfo,
+    root_namespace: Option<iroh_docs::NamespaceId>,
     endpoint: Endpoint,
     docs: Docs,
     listen: &'static str,
@@ -3156,7 +3490,7 @@ async fn serve_empty_host_until_ctrl_c(
                     continue;
                 };
                 let request_store = store.clone();
-                let request_provider_path = provider_path.clone();
+                let request_provider = provider.clone();
                 let request_endpoint = endpoint.clone();
                 let request_docs = docs.clone();
                 tokio::spawn(async move {
@@ -3165,7 +3499,8 @@ async fn serve_empty_host_until_ctrl_c(
                         HOST_REQUEST_TIMEOUT,
                         handle_empty_host_request(
                             request_store,
-                            request_provider_path,
+                            request_provider,
+                            root_namespace,
                             request_endpoint,
                             request_docs,
                             stream,
@@ -3190,7 +3525,8 @@ async fn serve_empty_host_until_ctrl_c(
 
 async fn handle_empty_host_request(
     store: FsStore,
-    provider_path: PathBuf,
+    provider: SharedProviderInfo,
+    root_namespace: Option<iroh_docs::NamespaceId>,
     endpoint: Endpoint,
     docs: Docs,
     stream: tokio::net::TcpStream,
@@ -3255,19 +3591,19 @@ async fn handle_empty_host_request(
     }
 
     if (method == "GET" || method == "HEAD") && path == "/" {
-        let provider = load_provider_info(&provider_path).await?;
+        let info = provider_snapshot(&provider);
         return write_async_http_response(
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
-            landing_page(&provider).as_bytes(),
+            landing_page(&info).as_bytes(),
         )
         .await;
     }
 
     if method == "POST" && path == "/import" {
         let response =
-            import_provider_document_ticket(&store, &endpoint, &docs, &provider_path, &body).await;
+            import_provider_document_ticket(&store, &endpoint, &docs, &provider, &body).await;
         return match response {
             Ok(location) => write_async_redirect(&mut stream, &location).await,
             Err(error) => {
@@ -3283,7 +3619,56 @@ async fn handle_empty_host_request(
         };
     }
 
-    let provider = load_provider_info(&provider_path).await?;
+    if method == "POST" && path == "/apps" {
+        let response = handle_publish_app(&docs, &provider, root_namespace, &body).await;
+        return match response {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+
+    if method == "POST" {
+        if let Some(name) = path
+            .strip_prefix("/apps/")
+            .and_then(|rest| rest.strip_suffix("/delete"))
+        {
+            let response = handle_delete_app(&docs, root_namespace, name).await;
+            return match response {
+                Ok(body) => {
+                    write_async_http_response(&mut stream, "200 OK", "application/json", &body)
+                        .await
+                }
+                Err(error) => {
+                    let status = if error.downcast_ref::<AuthorMismatch>().is_some() {
+                        "403 Forbidden"
+                    } else {
+                        "500 Internal Server Error"
+                    };
+                    let body = format!("{}\n", error);
+                    write_async_http_response(
+                        &mut stream,
+                        status,
+                        "text/plain; charset=utf-8",
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+            };
+        }
+    }
+
+    let info = provider_snapshot(&provider);
     // Every app is reachable two ways: by its stable namespace hash
     // (/documents/<namespace>/...), or - if it's registered under a name -
     // directly at /<name>/..., served with no redirect hop. This is how
@@ -3293,7 +3678,7 @@ async fn handle_empty_host_request(
         .map(|(namespace, suffix)| (namespace.to_string(), suffix))
         .or_else(|| {
             let (name, suffix) = top_level_named_path(&path)?;
-            let namespace = resolve_document_name(&provider, name).ok()?;
+            let namespace = resolve_document_name(&info, name).ok()?;
             Some((namespace, suffix))
         });
     let Some((route_namespace, document_path)) = resolved else {
@@ -3306,12 +3691,12 @@ async fn handle_empty_host_request(
         .await;
     };
     let route_namespace = route_namespace.as_str();
-    let can_write = provider
+    let can_write = info
         .doc_namespace
         .get(route_namespace)
         .and_then(|doc| doc.write_ticket.as_ref())
         .is_some();
-    let provider_ids = provider_ids_for_namespace(&provider, route_namespace);
+    let provider_ids = provider_ids_for_namespace(&info, route_namespace);
     if method == "POST" && is_document_edit_path(document_path) && can_write {
         let response =
             apply_host_document_edit(&store, &docs, route_namespace, document_path, &body).await;
@@ -3981,6 +4366,118 @@ async fn handle_generic_ticket(
     .context("encoding ticket response")
 }
 
+#[derive(Deserialize)]
+struct PublishAppRequest {
+    namespace: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PublishAppResponse {
+    name: String,
+    namespace: String,
+}
+
+/// Publishes `apps/<name>` on the root document, proving this sidecar holds
+/// write access to `namespace` without ever putting that write secret on
+/// the wire: it looks the namespace up in what this process already knows
+/// locally (via `provider`, populated by prior `/import`/create flows), and
+/// if that entry has a write ticket, signs `namespace`'s own bytes with the
+/// secret extracted from it. The signature (`proof`) is what gets published,
+/// never the secret or the write ticket itself.
+async fn handle_publish_app(
+    docs: &Docs,
+    provider: &SharedProviderInfo,
+    root_namespace: Option<iroh_docs::NamespaceId>,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    let root_namespace =
+        root_namespace.context("no root document configured (BOTTOM_UP_ROOT_TICKET not set)")?;
+    let request: PublishAppRequest =
+        serde_json::from_slice(body).context("parsing publish-app request")?;
+    let namespace = iroh_docs::NamespaceId::from_str(&request.namespace)
+        .context("parsing app namespace")?;
+
+    let snapshot = provider_snapshot(provider);
+    let app_info = snapshot
+        .doc_namespace
+        .get(&namespace.to_string())
+        .context("namespace is not known locally on this sidecar; create or /import it first")?;
+    let write_ticket_text = app_info
+        .write_ticket
+        .as_ref()
+        .context("this sidecar does not hold write access to that namespace")?;
+    let Capability::Write(secret) = DocTicket::from_str(write_ticket_text)
+        .context("parsing stored write ticket")?
+        .capability
+    else {
+        anyhow::bail!("stored ticket for {namespace} is not a write ticket");
+    };
+    let proof = secret.sign(namespace.as_bytes());
+    let name = request.name.unwrap_or_else(|| app_info.name.clone());
+    if name.is_empty() || name.contains('/') {
+        anyhow::bail!("app name must be non-empty and must not contain '/'");
+    }
+
+    let entry = AppsDirectoryEntry {
+        namespace: namespace.to_string(),
+        read_ticket: app_info.read_ticket.clone(),
+        proof: hex::encode(proof.to_bytes()),
+    };
+    let root_doc = docs
+        .open(root_namespace)
+        .await?
+        .context("root document is not local")?;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+    root_doc
+        .set_bytes(
+            author,
+            format!("{APPS_KEY_PREFIX}{name}"),
+            serde_json::to_vec(&entry).context("encoding apps directory entry")?,
+        )
+        .await
+        .context("publishing apps directory entry")?;
+    serde_json::to_vec(&PublishAppResponse {
+        name,
+        namespace: namespace.to_string(),
+    })
+    .context("encoding publish-app response")
+}
+
+/// Deletes `apps/<name>` from the root document, gated the same way as
+/// `handle_delete_topic`: only the same author that published the entry can
+/// remove it (`delete_doc_entry_as_owner`).
+async fn handle_delete_app(
+    docs: &Docs,
+    root_namespace: Option<iroh_docs::NamespaceId>,
+    name: &str,
+) -> Result<Vec<u8>> {
+    let root_namespace =
+        root_namespace.context("no root document configured (BOTTOM_UP_ROOT_TICKET not set)")?;
+    if name.is_empty() {
+        anyhow::bail!("app name must not be empty");
+    }
+    let root_doc = docs
+        .open(root_namespace)
+        .await?
+        .context("root document is not local")?;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+    let deleted =
+        delete_doc_entry_as_owner(&root_doc, author, &format!("{APPS_KEY_PREFIX}{name}")).await?;
+    serde_json::to_vec(&DeleteTopicResponse {
+        name: name.to_string(),
+        deleted,
+    })
+    .context("encoding delete-app response")
+}
+
 async fn handle_generic_doc_list(
     store: &FsStore,
     endpoint: &Endpoint,
@@ -4287,7 +4784,7 @@ async fn import_provider_document_ticket(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
-    provider_path: &Path,
+    provider: &SharedProviderInfo,
     body: &[u8],
 ) -> Result<String> {
     let ticket = form_value(body, "ticket").context("POST /import requires ticket")?;
@@ -4303,27 +4800,23 @@ async fn import_provider_document_ticket(
     // Reserved so a registered app can never shadow a fixed top-level route
     // (those are matched before the by-name lookup, so a colliding name
     // would just be permanently unreachable rather than causing a conflict).
-    const RESERVED_DOCUMENT_NAMES: [&str; 3] = ["stats.json", "import", "documents"];
+    const RESERVED_DOCUMENT_NAMES: [&str; 4] = ["stats.json", "import", "documents", "apps"];
     if RESERVED_DOCUMENT_NAMES.contains(&name.as_str()) {
         anyhow::bail!("document name {name:?} is reserved");
     }
 
-    let mut provider = load_provider_info(provider_path).await?;
-    provider.doc_namespace.insert(
-        namespace.clone(),
-        ProviderDocumentInfo {
-            name,
-            read_ticket: ticket.clone(),
-            write_ticket: state.write_ticket.unwrap_or(false).then_some(ticket),
-            listed: true,
-        },
-    );
-    persist_provider_info(provider_path, &provider).await?;
-    let read_ticket = provider
-        .doc_namespace
-        .get(&namespace)
-        .map(|doc| doc.read_ticket.clone())
-        .context("imported document missing from provider info")?;
+    let read_ticket = update_provider(provider, |p| {
+        p.doc_namespace.insert(
+            namespace.clone(),
+            ProviderDocumentInfo {
+                name,
+                read_ticket: ticket.clone(),
+                write_ticket: state.write_ticket.unwrap_or(false).then_some(ticket.clone()),
+                listed: true,
+            },
+        );
+        ticket
+    });
     spawn_provider_live_sync(
         store.clone(),
         endpoint.clone(),
