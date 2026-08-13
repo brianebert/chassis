@@ -870,7 +870,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .accept(DOCS_ALPN, docs.clone())
         .spawn();
     let provider: SharedProviderInfo = Arc::new(std::sync::RwLock::new(ProviderInfo::default()));
-    let info = ensure_local_default_document(&store, &endpoint, &docs, &provider).await?;
+    let info = provider_snapshot(&provider);
     spawn_provider_live_syncs(store.clone(), endpoint.clone(), docs.clone(), info.clone());
     if info.doc_namespace.is_empty() {
         println!("document host ready with no known documents");
@@ -940,99 +940,6 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
     serve_empty_host_until_ctrl_c(store, provider, root_namespace, endpoint, docs, listen).await?;
     iroh_router.shutdown().await?;
     Ok(())
-}
-
-async fn ensure_local_default_document(
-    store: &FsStore,
-    endpoint: &Endpoint,
-    docs: &Docs,
-    provider: &SharedProviderInfo,
-) -> Result<ProviderInfo> {
-    let mut info = provider_snapshot(provider);
-    if !info.doc_namespace.is_empty() {
-        return Ok(info);
-    }
-
-    let default_app_hash =
-        Hash::from_str(DEFAULT_APP_COLLECTION_HASH).context("parsing app hash")?;
-    let default_root_hash =
-        Hash::from_str(DEFAULT_ROOT_PAGE_COLLECTION_HASH).context("parsing root page hash")?;
-    let default_pages_hash =
-        Hash::from_str(DEFAULT_PAGES_COLLECTION_HASH).context("parsing pages hash")?;
-
-    if verify_collection(store, default_app_hash, "default app")
-        .await
-        .is_err()
-        || verify_collection(store, default_root_hash, "default root page")
-            .await
-            .is_err()
-        || verify_collection(store, default_pages_hash, "default pages")
-            .await
-            .is_err()
-    {
-        return Ok(info);
-    }
-
-    let doc = docs.create().await.context("creating initial tss doc")?;
-    let author = docs
-        .author_default()
-        .await
-        .context("getting default author")?;
-
-    let _app_hash =
-        doc_hash_or_initialize(&store, &doc, author, "app.collection", default_app_hash).await?;
-    let _root_hash = doc_hash_or_initialize(
-        &store,
-        &doc,
-        author,
-        "root-page.collection",
-        default_root_hash,
-    )
-    .await?;
-    let _pages_hash =
-        doc_hash_or_initialize(&store, &doc, author, "pages.collection", default_pages_hash)
-            .await?;
-
-    doc.start_sync(Vec::new())
-        .await
-        .context("starting document sync")?;
-
-    let read_ticket = doc
-        .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
-        .await
-        .context("sharing doc index read ticket")?;
-    let write_ticket = doc
-        .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
-        .await
-        .context("sharing doc index write ticket")?;
-    let namespace = doc.id().to_string();
-    info.endpoint_id = endpoint.id().to_string();
-    info.endpoint_addr = format!("{:?}", endpoint.addr());
-    info.doc_namespace.insert(
-        namespace.clone(),
-        ProviderDocumentInfo {
-            name: "tss".to_string(),
-            read_ticket: read_ticket.to_string(),
-            write_ticket: Some(write_ticket.to_string()),
-            listed: true,
-        },
-    );
-    update_provider(provider, |p| *p = info.clone());
-
-    println!("initialized local writable tss document");
-    println!("provider endpoint id: {}", info.endpoint_id);
-    println!("provider endpoint addr: {}", info.endpoint_addr);
-    println!("doc namespace: {namespace}");
-    let provider_doc = info
-        .doc_namespace
-        .get(&namespace)
-        .context("provider document was not persisted")?;
-    println!("document name: {}", provider_doc.name);
-    println!("read ticket:\n{}", provider_doc.read_ticket);
-    if let Some(write_ticket) = &provider_doc.write_ticket {
-        println!("write ticket:\n{write_ticket}");
-    }
-    Ok(info)
 }
 
 async fn set_doc_index_app_collection(
@@ -4975,26 +4882,6 @@ async fn delete_doc_entry_as_owner(
         .await
         .with_context(|| format!("deleting doc entry {key}"))?;
     Ok(true)
-}
-
-async fn doc_hash_or_initialize(
-    store: &FsStore,
-    doc: &iroh_docs::api::Doc,
-    author: iroh_docs::AuthorId,
-    key: &'static str,
-    default_hash: Hash,
-) -> Result<Hash> {
-    if let Some(entry) = doc
-        .get_one(Query::single_latest_per_key().key_exact(key))
-        .await
-        .with_context(|| format!("querying doc entry {key}"))?
-    {
-        let hash = entry.content_hash();
-        println!("{key}: existing {hash}");
-        return Ok(hash);
-    }
-    set_collection_hash(store, doc, author, key, default_hash).await?;
-    Ok(default_hash)
 }
 
 async fn load_or_create_endpoint_secret(bottom_up_dir: &Path) -> Result<SecretKey> {
