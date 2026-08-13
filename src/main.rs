@@ -1315,89 +1315,114 @@ async fn hydrate_doc_index_ticket_into(
         .await
         .context("starting doc sync with ticket providers")?;
 
-    update_progress(
-        progress,
-        "[3/7] waiting for doc index entries",
-        "Waiting for app collection hash.",
-    )
-    .await;
-    let app_entry = wait_for_doc_entry(&doc, "app.collection").await?;
     let downloader = store.downloader(endpoint);
 
-    update_progress(
-        progress,
-        "[4/7] fetching app shell",
-        "Fetching app collection.",
-    )
-    .await;
-    download_hash(
-        store,
-        &downloader,
-        &provider_ids,
-        "app.collection",
-        app_entry.content_hash(),
-        BlobFormat::Raw,
-        BlobFormat::HashSeq,
-    )
-    .await?;
-    let app_collection = load_downloaded_collection(
-        store,
-        &downloader,
-        &provider_ids,
-        "app.collection",
-        app_entry.content_hash(),
-    )
-    .await?;
-    let app_entries = collection_entries(&app_collection);
-    // "index.html"/"styles.css"/"client.js" is tss's own naming convention,
-    // not a requirement - other apps (e.g. chat) are free to name their
-    // assets however their own index.html references them. A name not
-    // being present just means this app doesn't use it.
-    for name in ["index.html", "styles.css", "client.js"] {
-        let Ok(hash) = collection_hash_by_name(&app_collection, name) else {
-            continue;
-        };
+    // Not every imported document is app-shaped - a chat *topic* (as
+    // opposed to chat's own directory doc) only ever has msg/* keys, no
+    // app.collection at all. A quick presence check here, rather than
+    // wait_for_doc_entry's up-to-120s retry loop, keeps importing a topic
+    // ticket directly from hanging until it times out - the same class of
+    // bug already fixed below for root-page.collection/pages.collection,
+    // just for the one wait that ran before either of those.
+    let has_app_collection = doc
+        .get_one(Query::single_latest_per_key().key_exact("app.collection"))
+        .await
+        .context("checking for app.collection")?
+        .is_some();
+    let (app_hash, app_timestamp) = if has_app_collection {
+        update_progress(
+            progress,
+            "[3/7] waiting for doc index entries",
+            "Waiting for app collection hash.",
+        )
+        .await;
+        let app_entry = wait_for_doc_entry(&doc, "app.collection").await?;
+
         update_progress(
             progress,
             "[4/7] fetching app shell",
-            &format!("Fetching {name}."),
+            "Fetching app collection.",
         )
         .await;
         download_hash(
             store,
             &downloader,
             &provider_ids,
-            name,
-            hash,
+            "app.collection",
+            app_entry.content_hash(),
             BlobFormat::Raw,
-            BlobFormat::Raw,
+            BlobFormat::HashSeq,
         )
         .await?;
-    }
-
-    if is_write_ticket {
-        update_progress(
-            progress,
-            "[5/7] fetching editor",
-            "Write ticket detected; fetching ckeditor.js if present.",
+        let app_collection = load_downloaded_collection(
+            store,
+            &downloader,
+            &provider_ids,
+            "app.collection",
+            app_entry.content_hash(),
         )
-        .await;
-        if let Some(hash) = app_entries
-            .iter()
-            .find_map(|(name, hash)| (name == "ckeditor.js").then_some(*hash))
-        {
+        .await?;
+        let app_entries = collection_entries(&app_collection);
+        // "index.html"/"styles.css"/"client.js" is tss's own naming
+        // convention, not a requirement - other apps (e.g. chat) are free
+        // to name their assets however their own index.html references
+        // them. A name not being present just means this app doesn't use
+        // it.
+        for name in ["index.html", "styles.css", "client.js"] {
+            let Ok(hash) = collection_hash_by_name(&app_collection, name) else {
+                continue;
+            };
+            update_progress(
+                progress,
+                "[4/7] fetching app shell",
+                &format!("Fetching {name}."),
+            )
+            .await;
             download_hash(
                 store,
                 &downloader,
                 &provider_ids,
-                "ckeditor.js",
+                name,
                 hash,
                 BlobFormat::Raw,
                 BlobFormat::Raw,
             )
             .await?;
         }
-    }
+
+        if is_write_ticket {
+            update_progress(
+                progress,
+                "[5/7] fetching editor",
+                "Write ticket detected; fetching ckeditor.js if present.",
+            )
+            .await;
+            if let Some(hash) = app_entries
+                .iter()
+                .find_map(|(name, hash)| (name == "ckeditor.js").then_some(*hash))
+            {
+                download_hash(
+                    store,
+                    &downloader,
+                    &provider_ids,
+                    "ckeditor.js",
+                    hash,
+                    BlobFormat::Raw,
+                    BlobFormat::Raw,
+                )
+                .await?;
+            }
+        }
+        (app_entry.content_hash().to_string(), Some(app_entry.timestamp()))
+    } else {
+        update_progress(
+            progress,
+            "[3/7] no app collection",
+            "No app.collection; not an app-shaped document.",
+        )
+        .await;
+        (String::new(), None)
+    };
 
     // "root-page.collection"/"pages.collection" are tss's own page-tree
     // shape, not something every app has - chat's directory/topic docs, for
@@ -1534,10 +1559,10 @@ async fn hydrate_doc_index_ticket_into(
         .await
         .context("syncing receiver blob store")?;
     let state = ReceiverImportState {
-        app_collection_hash: app_entry.content_hash().to_string(),
+        app_collection_hash: app_hash,
         root_page_collection_hash: root_hash,
         pages_collection_hash: pages_hash,
-        app_collection_timestamp: Some(app_entry.timestamp()),
+        app_collection_timestamp: app_timestamp,
         root_page_collection_timestamp: root_timestamp,
         pages_collection_timestamp: pages_timestamp,
         doc_namespace: doc.id().to_string(),
