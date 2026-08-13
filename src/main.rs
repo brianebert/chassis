@@ -3786,7 +3786,7 @@ async fn handle_empty_host_request(
         }
     }
     if (method == "GET" || method == "HEAD") && document_path == "/ticket" {
-        let response = handle_generic_ticket(&docs, route_namespace, can_write).await;
+        let response = handle_generic_ticket(&docs, route_namespace).await;
         return match response {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
@@ -4265,11 +4265,7 @@ async fn handle_generic_doc_delete(
 /// namespace to a new peer once the original sharer may no longer be
 /// reachable. `write_ticket` is only present if this process itself holds
 /// write access.
-async fn handle_generic_ticket(
-    docs: &Docs,
-    namespace_text: &str,
-    can_write: bool,
-) -> Result<Vec<u8>> {
+async fn handle_generic_ticket(docs: &Docs, namespace_text: &str) -> Result<Vec<u8>> {
     let namespace =
         iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
     let doc = docs
@@ -4280,16 +4276,19 @@ async fn handle_generic_ticket(
         .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
         .await
         .context("sharing read ticket")?;
-    let write_ticket = if can_write {
-        Some(
-            doc.share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
-                .await
-                .context("sharing write ticket")?
-                .to_string(),
-        )
-    } else {
-        None
-    };
+    // Whether this process can produce a write ticket is a property of the
+    // doc's own capability (baked in when this replica was originally
+    // created or imported), not of ProviderInfo - which is just this
+    // process's own bookkeeping of what it has been told about, and starts
+    // empty on every restart. Attempting the share and treating failure as
+    // "read-only" (rather than trusting a caller-supplied can_write flag
+    // sourced from ProviderInfo) means a write-capable replica's ticket
+    // stays recoverable even if ProviderInfo doesn't yet know about it.
+    let write_ticket = doc
+        .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .ok()
+        .map(|ticket| ticket.to_string());
     serde_json::to_vec_pretty(&TicketResponse {
         namespace: namespace.to_string(),
         read_ticket: read_ticket.to_string(),
