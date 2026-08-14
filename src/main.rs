@@ -584,6 +584,17 @@ setInterval(checkForLiveRefresh, 1500);
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Opt-in via RUST_LOG (e.g. RUST_LOG=iroh_docs=debug): with no filter set,
+    // this initializes to nothing and prints nothing, so it's a no-op by
+    // default. Without this, iroh/iroh-docs/iroh-gossip's own internal
+    // debug!/warn!/error! logging (their actual sync-protocol diagnostics)
+    // has no subscriber at all and is silently discarded - a real blind
+    // spot when diagnosing sync behavior from the outside.
+    if std::env::var("RUST_LOG").is_ok() {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .init();
+    }
     let repo_root = repo_root()?;
     let args = std::env::args().collect::<Vec<_>>();
     if args.len() == 1 {
@@ -857,8 +868,15 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         println!("external mount prefix: {prefix}");
     }
     let _ = PATH_PREFIX.set(configured_prefix.unwrap_or_default());
+    // Distinguished by listen address, not a fixed literal: iroh-services
+    // doesn't enforce name uniqueness server-side, so every sidecar that had
+    // telemetry enabled under the old "bottom-up-host" constant would
+    // register as the same logical endpoint, collapsing to one entry on the
+    // metrics dashboard regardless of how many processes were actually
+    // reporting.
     let _services_client =
-        start_iroh_services_client(&bottom_up_dir, &endpoint, "bottom-up-host").await?;
+        start_iroh_services_client(&bottom_up_dir, &endpoint, &format!("bottom-up-host-{listen}"))
+            .await?;
     let gossip = Gossip::builder().spawn(endpoint.clone());
     let docs = Docs::persistent(docs_dir)
         .spawn(endpoint.clone(), store.as_ref().clone(), gossip.clone())
@@ -1190,6 +1208,7 @@ async fn hydrate_doc_index_ticket(
         &receiver.docs,
         ticket_text,
         progress,
+        false,
     )
     .await
 }
@@ -1200,6 +1219,7 @@ async fn hydrate_doc_index_ticket_into(
     docs: &Docs,
     ticket_text: &str,
     progress: &Arc<Mutex<ImportProgress>>,
+    skip_shape_detection: bool,
 ) -> Result<ReceiverImportState> {
     update_progress(
         progress,
@@ -1233,7 +1253,17 @@ async fn hydrate_doc_index_ticket_into(
     // just for the one wait that ran before either of those. See
     // key_exists_soon's own comment for why this can't be a single
     // immediate check either.
-    let has_app_collection = key_exists_soon(&doc, "app.collection").await?;
+    //
+    // skip_shape_detection lets a caller that already knows structurally
+    // it's importing a topic (chat.js, via /import's topic form field) skip
+    // both this and the root-page.collection check below entirely - a topic
+    // never has either key, by construction (handle_create_topic always
+    // starts one empty), so probing for them can only ever time out its
+    // full ~4.5s budget rather than resolve early. That was the entire cost
+    // of a topic's first-ever open on a given sidecar: ~9s of confirming an
+    // answer that was already certain before the ticket was even parsed.
+    let has_app_collection =
+        !skip_shape_detection && key_exists_soon(&doc, "app.collection").await?;
     let (app_hash, app_timestamp) = if has_app_collection {
         update_progress(
             progress,
@@ -1337,7 +1367,8 @@ async fn hydrate_doc_index_ticket_into(
     // (and Apache in front of the HTTP /import endpoint gives up first at
     // its own, shorter timeout, turning a slow-but-eventual failure into a
     // silent hang from the caller's perspective).
-    let has_page_tree = key_exists_soon(&doc, "root-page.collection").await?;
+    let has_page_tree =
+        !skip_shape_detection && key_exists_soon(&doc, "root-page.collection").await?;
     let (root_hash, pages_hash, root_timestamp, pages_timestamp, page_count, asset_count) =
         if has_page_tree {
             update_progress(
@@ -2136,12 +2167,17 @@ fn spawn_provider_live_syncs(
     provider: ProviderInfo,
 ) {
     for (namespace, document) in provider.doc_namespace {
+        // false: shape isn't known in advance for whatever's already in
+        // ProviderInfo at startup - key_exists_soon-bounded detection inside
+        // sync_provider_doc_current_entries still keeps this fast for the
+        // non-tss case, just not free.
         spawn_provider_live_sync(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
             namespace,
             document.read_ticket,
+            false,
         );
     }
 }
@@ -2152,10 +2188,12 @@ fn spawn_provider_live_sync(
     docs: Docs,
     namespace: String,
     ticket: String,
+    skip_tss_hydration: bool,
 ) {
     let registry_namespace = namespace.clone();
     let handle = tokio::spawn(async move {
-        supervise_provider_live_sync(store, endpoint, docs, namespace, ticket).await;
+        supervise_provider_live_sync(store, endpoint, docs, namespace, ticket, skip_tss_hydration)
+            .await;
     });
     sync_registry().register_task(registry_namespace, handle);
 }
@@ -2166,6 +2204,7 @@ async fn supervise_provider_live_sync(
     docs: Docs,
     namespace: String,
     ticket_text: String,
+    skip_tss_hydration: bool,
 ) {
     let mut delay = Duration::from_secs(1);
     loop {
@@ -2175,6 +2214,7 @@ async fn supervise_provider_live_sync(
             docs.clone(),
             namespace.clone(),
             ticket_text.clone(),
+            skip_tss_hydration,
         )
         .await
         {
@@ -2244,6 +2284,7 @@ async fn run_provider_live_sync_once(
     docs: Docs,
     namespace: String,
     ticket_text: String,
+    skip_tss_hydration: bool,
 ) -> Result<()> {
     let ticket = DocTicket::from_str(&ticket_text).context("parsing provider sync doc ticket")?;
     let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
@@ -2266,6 +2307,7 @@ async fn run_provider_live_sync_once(
         &namespace,
         &doc,
         is_write_ticket,
+        skip_tss_hydration,
     )
     .await?;
     let mut events = doc
@@ -2425,6 +2467,22 @@ async fn sync_provider_doc_current_entries_once(
 /// tss doc's content may legitimately still be arriving - see
 /// `sync_provider_doc_current_entries_once` for the cheap periodic-resync
 /// counterpart, which doesn't retry.
+///
+/// `skip_entirely`, when true, bypasses all three tss-specific checks
+/// outright rather than just bounding them - for a caller that already
+/// knows structurally this namespace is never tss-shaped (a chat topic, or
+/// any /import caller that said so), even the bounded ~4.5s-per-key cost
+/// below is pure waste. It still calls `nudge_doc_sync` first, though: that
+/// waste-avoidance doesn't extend to skipping active polling altogether -
+/// see that function's own comment for why. Absent skip_entirely (the
+/// general case - apps/ discovery, generic /import, startup wiring), each
+/// key is still bounded via key_exists_soon rather than wait_for_doc_entry's
+/// raw up-to-120s retry: this function
+/// runs once per namespace on every live-sync task's initial connect, so an
+/// unbounded per-key wait here was blocking the shared iroh-docs actor for
+/// up to 360s on first connect for *any* non-tss-shaped document - not just
+/// topics, but chat's own directory doc too (it only ever sets
+/// app.collection, never the two page-tree keys).
 async fn sync_provider_doc_current_entries(
     store: &FsStore,
     endpoint: &Endpoint,
@@ -2432,15 +2490,18 @@ async fn sync_provider_doc_current_entries(
     namespace: &str,
     doc: &iroh_docs::api::Doc,
     include_editor: bool,
+    skip_entirely: bool,
 ) -> Result<()> {
+    if skip_entirely {
+        nudge_doc_sync(doc).await;
+        return Ok(());
+    }
     for key in ["app.collection", "root-page.collection", "pages.collection"] {
-        let entry = match wait_for_doc_entry(doc, key).await {
-            Ok(entry) => entry,
-            Err(_) => {
-                println!("provider live sync {namespace}: no {key} entry, skipping tss hydration for this document");
-                continue;
-            }
-        };
+        if !key_exists_soon(doc, key).await? {
+            println!("provider live sync {namespace}: no {key} entry, skipping tss hydration for this document");
+            continue;
+        }
+        let entry = wait_for_doc_entry(doc, key).await?;
         sync_provider_doc_index_entry(
             store,
             endpoint,
@@ -2731,12 +2792,16 @@ async fn handle_directory_entry(
         }
         None => discovered.ticket,
     };
+    // true: this watcher only ever discovers topics/<name> entries, which
+    // are always plain topic docs (handle_create_topic always starts one
+    // empty) - never tss- or app-shaped.
     spawn_provider_live_sync(
         store.clone(),
         endpoint.clone(),
         docs.clone(),
         discovered.namespace,
         sync_ticket,
+        true,
     );
 }
 
@@ -3010,12 +3075,18 @@ async fn handle_apps_directory_entry(
             },
         );
     });
+    // false: apps/ holds a genuine mix of shapes (tss is tss-shaped, chat is
+    // app-shaped but never tss-shaped, future apps could be either) - not
+    // knowable here. key_exists_soon-bounded detection inside
+    // sync_provider_doc_current_entries still keeps this well under the
+    // previous up-to-360s worst case.
     spawn_provider_live_sync(
         store.clone(),
         endpoint.clone(),
         docs.clone(),
         discovered.namespace.clone(),
         discovered.read_ticket.clone(),
+        false,
     );
 }
 
@@ -3231,6 +3302,35 @@ async fn key_exists_soon(doc: &iroh_docs::api::Doc, key: &str) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Actively polls a freshly-imported document a handful of times, on the
+/// empirically-observed (if not fully understood) basis that iroh-docs'
+/// initial sync exchange with a peer reliably converges within about a
+/// second of first contact *when nudged by active queries* - exactly what
+/// key_exists_soon/wait_for_doc_entry already do for tss's three known
+/// keys, timed and confirmed: ~1.02s from first peer dial to a page's
+/// content being fully fetched. Calling doc.start_sync() and then only
+/// passively waiting on the live-event subscription does not reliably
+/// converge on its own - observed directly: a topic's msg/* entries never
+/// arrived even after 90+s without this.
+///
+/// Used for a namespace whose shape is already known (a topic, via
+/// skip_shape_detection/skip_entirely) - where actually determining shape
+/// via key_exists_soon on app.collection/root-page.collection would be pure
+/// waste (~9s to reconfirm an answer that can't change), but skipping the
+/// underlying active-query nudge entirely leaves sync visibly stuck. Checks
+/// for the existence of *any* entry rather than a specific key, since a
+/// topic's message keys are dynamic (`msg/<timestamp>-<rand>`) - there's no
+/// fixed key to name in advance the way tss's three keys are fixed.
+async fn nudge_doc_sync(doc: &iroh_docs::api::Doc) {
+    for _ in 0..6u32 {
+        if doc.get_one(Query::single_latest_per_key()).await.is_ok() {
+            // Not checked for Some/None: existing content already being
+            // local isn't the signal here - each call is the nudge itself.
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
 
 async fn download_hash(
@@ -4402,10 +4502,29 @@ async fn handle_publish_app(
     }
     let proof = secret.sign(&apps_proof_message(&name, namespace));
 
+    // Deliberately not app_info.read_ticket: that field only records
+    // whichever ticket string this sidecar was most recently /import-ed
+    // with for this namespace, which can itself be a write ticket (e.g.
+    // after recovering this sidecar's own write access via /import). The
+    // apps/ directory is broadly readable by design, so what gets published
+    // here must be a freshly-minted, genuinely read-only share regardless of
+    // what this process happens to have cached - reusing app_info.read_ticket
+    // previously let a write ticket leak into the directory disguised as a
+    // read-only pointer.
+    let doc = docs
+        .open(namespace)
+        .await?
+        .with_context(|| format!("document namespace {namespace} is not local"))?;
+    let read_ticket = doc
+        .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .context("sharing app read ticket")?
+        .to_string();
+
     let entry = AppsDirectoryEntry {
         name: name.clone(),
         namespace: namespace.to_string(),
-        read_ticket: app_info.read_ticket.clone(),
+        read_ticket,
         proof: hex::encode(proof.to_bytes()),
     };
     let root_doc = docs
@@ -4772,9 +4891,45 @@ async fn import_provider_document_ticket(
 ) -> Result<String> {
     let ticket = form_value(body, "ticket").context("POST /import requires ticket")?;
     let requested_name = form_value(body, "name").unwrap_or_default();
-    let progress = Arc::new(Mutex::new(ImportProgress::default()));
-    let state = hydrate_doc_index_ticket_into(store, endpoint, docs, &ticket, &progress).await?;
-    let namespace = state.doc_namespace.clone();
+    // Opt-in: a caller that already knows structurally what it's importing
+    // (chat.js, for topics) can skip hydrate_doc_index_ticket_into's
+    // app/tss-shape probing outright. Left unset, every ticket still gets
+    // probed as before - this only saves the ~9s cost when the caller can
+    // already guarantee the answer.
+    let skip_shape_detection = form_value(body, "skip_shape_detection").is_ok();
+
+    // If this ticket's namespace is already open locally, this is a repeat
+    // import of a document already fully known to this process - e.g. a
+    // chat topic being re-opened, which chat.js does unconditionally on
+    // every click rather than tracking what's already imported. Skip
+    // hydrate_doc_index_ticket_into entirely in that case: for a document
+    // that will never be app-shaped (a topic), its two key_exists_soon
+    // checks always exhaust their full ~4.5s budget each (since the answer
+    // "no app.collection" never changes), costing ~9s on every single
+    // re-open for no benefit - the namespace's own spawn_provider_live_sync
+    // task (started below, same as the full path) already keeps its content
+    // fresh independent of this handler.
+    let parsed_ticket = DocTicket::from_str(&ticket).context("parsing doc ticket")?;
+    let is_write_ticket = matches!(parsed_ticket.capability, Capability::Write(_));
+    let already_local = docs
+        .open(parsed_ticket.capability.id())
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    let namespace = parsed_ticket.capability.id().to_string();
+    if !already_local {
+        let progress = Arc::new(Mutex::new(ImportProgress::default()));
+        hydrate_doc_index_ticket_into(
+            store,
+            endpoint,
+            docs,
+            &ticket,
+            &progress,
+            skip_shape_detection,
+        )
+        .await?;
+    }
     let name = if requested_name.trim().is_empty() {
         format!("document-{}", &namespace[..namespace.len().min(12)])
     } else {
@@ -4788,14 +4943,20 @@ async fn import_provider_document_ticket(
         anyhow::bail!("document name {name:?} is reserved");
     }
 
+    // Not listed when the caller already told us this is a topic
+    // (skip_shape_detection) - matches handle_directory_entry's own
+    // listed: false for the same class of document, discovered reactively
+    // rather than via this on-demand /import path. A topic belongs under
+    // chat's own topics/ prefix, not as an independent top-level entry on
+    // this sidecar's landing page next to real apps like tss/chat.
     let read_ticket = update_provider(provider, |p| {
         p.doc_namespace.insert(
             namespace.clone(),
             ProviderDocumentInfo {
                 name,
                 read_ticket: ticket.clone(),
-                write_ticket: state.write_ticket.unwrap_or(false).then_some(ticket.clone()),
-                listed: true,
+                write_ticket: is_write_ticket.then_some(ticket.clone()),
+                listed: !skip_shape_detection,
             },
         );
         ticket
@@ -4806,6 +4967,7 @@ async fn import_provider_document_ticket(
         docs.clone(),
         namespace.clone(),
         read_ticket,
+        skip_shape_detection,
     );
     Ok(format!("{}/documents/{namespace}/", path_prefix()))
 }
