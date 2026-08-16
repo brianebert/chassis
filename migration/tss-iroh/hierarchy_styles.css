@@ -1,0 +1,210 @@
+/**
+ * Minimal tss shell styles. Page content uses CKEditor-compatible classes so
+ * read-only display and editing share the same content box.
+ */
+
+:root {
+  --ck-sample-editor-min-height: 400px;
+  --ck-sample-editor-z-index: 10;
+  color: #1f2320;
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  padding: 0 5%;
+  background: #f7f7f7;
+}
+
+a {
+  color: #145c94;
+}
+
+button,
+select,
+input {
+  border: 1px solid #9d9fa6;
+  border-radius: 2px;
+  font: inherit;
+}
+
+button {
+  background: #fff;
+  cursor: pointer;
+  font-weight: bold;
+}
+
+button:disabled,
+select:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+output {
+  font-style: oblique;
+  font-weight: bold;
+  margin: 0.5em;
+}
+
+.editor,
+#myContainer.ck-content.tss-readonly-content,
+.editor__editable,
+main .ck-editor[role='application'] .ck.ck-content,
+.ck.editor__editable[role='textbox'],
+.ck.ck-editor__editable[role='textbox'],
+.ck.editor[role='textbox'] {
+  width: 100%;
+  background: #fff;
+  font-size: 1em;
+  line-height: 1.6em;
+  min-height: var(--ck-sample-editor-min-height);
+  padding: 1.5em 2em;
+}
+
+.editor,
+#myContainer.ck-content.tss-readonly-content,
+.ck.ck-editor__editable {
+  border: 1px solid hsl(0, 0%, 70%);
+  position: relative;
+  z-index: var(--ck-sample-editor-z-index);
+}
+
+#myContainer {
+  max-width: 100%;
+}
+
+#myContainer img,
+#myContainer.ck-content.tss-readonly-content img {
+  max-width: 100%;
+  height: auto;
+}
+
+#myContainer.ck-content figure.image {
+  clear: both;
+  display: table;
+  margin: 0.9em auto;
+  text-align: center;
+}
+
+#myContainer.ck-content figure.image img {
+  display: block;
+  margin: 0 auto;
+  min-width: 50px;
+}
+
+#myContainer.ck-content figure.image > figcaption {
+  caption-side: bottom;
+  color: #333;
+  background: #f7f7f7;
+  display: table-caption;
+  font-size: 0.75em;
+  outline-offset: -1px;
+  padding: 0.6em;
+  word-break: break-word;
+}
+
+#myContainer.ck-content .image-style-side {
+  float: right;
+  margin-left: 1.5em;
+  max-width: 50%;
+}
+
+#myContainer.ck-content .image-style-align-left {
+  float: left;
+  margin-right: 1.5em;
+}
+
+#myContainer.ck-content .image-style-align-center {
+  margin-left: auto;
+  margin-right: auto;
+}
+
+#myContainer.ck-content .image-style-align-right {
+  float: right;
+  margin-left: 1.5em;
+}
+
+#myContainer.ck-content figure.table {
+  display: table;
+  margin: 0.9em auto;
+}
+
+#myContainer.ck-content figure.table table {
+  border-collapse: collapse;
+}
+
+.documentFooter {
+  border: 1px solid #ccced1;
+  border-radius: 2px;
+}
+
+.documentFooter footer {
+  margin: 0;
+  padding: 0 1em;
+}
+
+.ioBar {
+  position: sticky;
+  z-index: 100;
+  bottom: 0;
+  left: 5%;
+  right: 5%;
+  padding: 0 2em;
+  border: 1px solid #ccced1;
+  border-radius: 2px;
+  background: #f2f2f3;
+  font-size: 0.75em;
+}
+
+#theForm {
+  padding: 0.5em 0 0.25em;
+}
+
+.rightControls {
+  float: right;
+}
+
+.saveButton {
+  background: #ccffcc;
+}
+
+#pageSelect {
+  font-weight: bold;
+}
+
+.documentEdits {
+  border: none;
+  outline: none;
+}
+
+.documentEdits input,
+.documentEdits output {
+  outline: none;
+}
+
+@media (max-width: 900px) {
+  body {
+    padding: 0;
+  }
+
+  .ioBar {
+    left: 0;
+    right: 0;
+    padding: 0 0.75em;
+  }
+
+  .rightControls {
+    float: none;
+    display: inline-block;
+  }
+
+  #linkAddress,
+  #rmAddress {
+    max-width: 100%;
+  }
+}
