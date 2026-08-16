@@ -1,0 +1,707 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TSS Sidecar Architecture</title>
+  <style>
+    :root {
+      --ink: #16202a;
+      --muted: #5d6a73;
+      --line: #d7dee4;
+      --paper: #f7f8fa;
+      --panel: #ffffff;
+      --accent: #116d6e;
+      --accent-2: #814c12;
+      --code: #eef3f3;
+      --warn: #9d3b2f;
+      --ok: #246b35;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      color: var(--ink);
+      background: var(--paper);
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.4;
+    }
+
+    main {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    .slide {
+      display: none;
+      width: 100vw;
+      height: 100vh;
+      padding: 4.2rem 5.4rem 4.8rem;
+      background:
+        linear-gradient(90deg, rgba(17, 109, 110, 0.08), transparent 38%),
+        var(--paper);
+    }
+
+    .slide.active {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      gap: 2rem;
+    }
+
+    .kicker {
+      margin: 0 0 0.65rem;
+      color: var(--accent);
+      font-size: 0.88rem;
+      font-weight: 760;
+      letter-spacing: 0;
+      text-transform: uppercase;
+    }
+
+    h1,
+    h2 {
+      margin: 0;
+      letter-spacing: 0;
+      line-height: 1.02;
+    }
+
+    h1 {
+      max-width: 12ch;
+      font-size: clamp(4rem, 8vw, 8rem);
+      font-weight: 820;
+    }
+
+    h2 {
+      max-width: 18ch;
+      font-size: clamp(3.2rem, 6vw, 6.2rem);
+      font-weight: 800;
+    }
+
+    h3 {
+      margin: 0 0 0.6rem;
+      color: var(--accent);
+      font-size: 1.05rem;
+      letter-spacing: 0;
+      text-transform: uppercase;
+    }
+
+    p {
+      margin: 0;
+      max-width: 52rem;
+      color: var(--muted);
+      font-size: 1.45rem;
+    }
+
+    ul,
+    ol {
+      margin: 0;
+      padding-left: 1.35rem;
+      color: var(--ink);
+      font-size: 1.35rem;
+    }
+
+    li {
+      margin: 0.48rem 0;
+    }
+
+    code {
+      padding: 0.14rem 0.36rem;
+      border-radius: 0.25rem;
+      background: var(--code);
+      color: #263b43;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.86em;
+    }
+
+    .body {
+      display: grid;
+      align-items: center;
+      gap: 2rem;
+    }
+
+    .two {
+      grid-template-columns: minmax(0, 1fr) minmax(22rem, 0.85fr);
+      align-items: center;
+    }
+
+    .three {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      align-items: stretch;
+    }
+
+    .lead {
+      color: var(--ink);
+      font-size: clamp(1.55rem, 2.4vw, 2.4rem);
+      line-height: 1.22;
+    }
+
+    .small {
+      color: var(--muted);
+      font-size: 1.05rem;
+    }
+
+    .panel,
+    .item {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel);
+      box-shadow: 0 18px 50px rgba(34, 45, 55, 0.08);
+    }
+
+    .panel {
+      padding: 1.4rem;
+    }
+
+    .item {
+      padding: 1.25rem;
+    }
+
+    .item p {
+      font-size: 1rem;
+    }
+
+    .stack {
+      display: grid;
+      gap: 1rem;
+    }
+
+    .diagram {
+      display: grid;
+      gap: 0.8rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 1rem;
+    }
+
+    .node {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 0.9rem 1rem;
+      background: #fff;
+    }
+
+    .node.accent {
+      border-color: rgba(17, 109, 110, 0.5);
+      background: #edf6f5;
+    }
+
+    .node.warn {
+      border-color: rgba(157, 59, 47, 0.45);
+      background: #fff2ef;
+    }
+
+    .flow {
+      display: grid;
+      gap: 0.55rem;
+    }
+
+    .flow .step {
+      display: grid;
+      grid-template-columns: 2.2rem 1fr;
+      gap: 0.8rem;
+      align-items: start;
+    }
+
+    .num {
+      display: grid;
+      place-items: center;
+      width: 2.1rem;
+      height: 2.1rem;
+      border-radius: 50%;
+      background: var(--accent);
+      color: #fff;
+      font-weight: 800;
+    }
+
+    .callout {
+      border-left: 4px solid var(--accent);
+      padding: 1rem 1.1rem;
+      background: #edf6f5;
+      color: var(--ink);
+      font-size: 1.18rem;
+    }
+
+    .callout.warn {
+      border-left-color: var(--warn);
+      background: #fff2ef;
+    }
+
+    .status {
+      display: inline-flex;
+      align-items: center;
+      min-height: 2rem;
+      padding: 0.25rem 0.55rem;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: #fff;
+      color: var(--muted);
+      font-size: 0.9rem;
+      font-weight: 700;
+    }
+
+    .status.ok {
+      color: var(--ok);
+    }
+
+    .status.warn {
+      color: var(--warn);
+    }
+
+    .footer {
+      position: fixed;
+      right: 1.2rem;
+      bottom: 1rem;
+      display: flex;
+      gap: 0.7rem;
+      align-items: center;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+
+    .controls {
+      display: flex;
+      gap: 0.35rem;
+    }
+
+    button {
+      width: 2.1rem;
+      height: 2.1rem;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: #fff;
+      color: var(--ink);
+      cursor: pointer;
+      font: inherit;
+      font-weight: 800;
+    }
+
+    button:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .progress {
+      position: fixed;
+      left: 0;
+      bottom: 0;
+      width: 100%;
+      height: 4px;
+      background: rgba(0, 0, 0, 0.08);
+    }
+
+    .bar {
+      height: 100%;
+      width: 0;
+      background: var(--accent);
+      transition: width 160ms ease;
+    }
+
+    @media (max-width: 860px) {
+      .slide {
+        padding: 2.4rem 1.2rem 4.2rem;
+      }
+
+      .two,
+      .three {
+        grid-template-columns: 1fr;
+      }
+
+      h1 {
+        font-size: 3.5rem;
+      }
+
+      h2 {
+        font-size: 3rem;
+      }
+
+      p,
+      .lead,
+      ul,
+      ol {
+        font-size: 1.1rem;
+      }
+    }
+
+    @media print {
+      body,
+      main {
+        height: auto;
+        overflow: visible;
+        background: #fff;
+      }
+
+      .slide,
+      .slide.active {
+        display: grid;
+        width: 100%;
+        height: 100vh;
+        page-break-after: always;
+      }
+
+      .footer,
+      .progress {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <section class="slide active">
+      <header>
+        <p class="kicker">TSS architecture</p>
+        <h1>TSS and Sidecars</h1>
+      </header>
+      <div class="body two">
+        <p class="lead">A browser app served over HTTP, backed by mutable Iroh documents, content-addressed blobs, graph metadata, and sidecar processes that bridge local UX to peer-to-peer storage.</p>
+        <div class="panel diagram">
+          <div class="node accent">Browser: /tss/</div>
+          <div class="node">HTTP sidecar: 4919, 4929, nobody.news</div>
+          <div class="node">Iroh docs + blobs + gossip</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <header>
+        <p class="kicker">Mental model</p>
+        <h2>What the sidecar does</h2>
+      </header>
+      <div class="body three">
+        <div class="item">
+          <h3>Serve</h3>
+          <p>Expose browser routes like <code>/tss/</code>, <code>/tss-files/...</code>, and <code>/tss-docs/{namespace}/page.json</code>.</p>
+        </div>
+        <div class="item">
+          <h3>Resolve</h3>
+          <p>Map document entries to blob hashes, then read local blobs or download missing blobs from peers.</p>
+        </div>
+        <div class="item">
+          <h3>Converge</h3>
+          <p>Sync documents, maintain graph metadata, track provider hints, and gossip repair needs.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <header>
+        <p class="kicker">Objects</p>
+        <h2>The pieces</h2>
+      </header>
+      <div class="body two">
+        <ul>
+          <li><code>control document</code>: app shell, archive pointers, graph registry entries.</li>
+          <li><code>graph root</code>: root page namespace and root-derived gossip topic.</li>
+          <li><code>page document</code>: mutable page state, usually <code>page.json</code>.</li>
+          <li><code>blob</code>: immutable content addressed by hash.</li>
+          <li><code>read ticket</code>: capability plus routing information.</li>
+          <li><code>provider hint</code>: cached route from graph document to read ticket.</li>
+        </ul>
+        <div class="panel diagram">
+          <div class="node accent">control doc</div>
+          <div class="node">graphs/{root}/registry-snapshot.json</div>
+          <div class="node">graphs/{root}/documents/{namespace}.json</div>
+          <div class="node">page doc: {namespace}/page.json</div>
+          <div class="node">blob hash: content bytes</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <header>
+        <p class="kicker">Read path</p>
+        <h2>Loading a page</h2>
+      </header>
+      <div class="body two">
+        <div class="flow">
+          <div class="step"><span class="num">1</span><p>Browser requests <code>/tss-docs/{namespace}/page.json</code>.</p></div>
+          <div class="step"><span class="num">2</span><p>Sidecar opens the Iroh document and picks a trusted entry.</p></div>
+          <div class="step"><span class="num">3</span><p>Entry points at a blob hash.</p></div>
+          <div class="step"><span class="num">4</span><p>If local bytes are absent, sidecar downloads from provider hints or gossip-discovered providers.</p></div>
+        </div>
+        <div class="panel diagram">
+          <div class="node">GET /tss-docs/2d16.../page.json</div>
+          <div class="node">entry: page.json</div>
+          <div class="node accent">hash: 9e08...</div>
+          <div class="node">bytes: {"colName":"NewPageTest"}</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <header>
+        <p class="kicker">Write path</p>
+        <h2>Publishing changes</h2>
+      </header>
+      <div class="body two">
+        <div class="panel diagram">
+          <div class="node">Edit page document</div>
+          <div class="node">Write page.json entry</div>
+          <div class="node">Update graph registry</div>
+          <div class="node">Publish app/archive pointer when needed</div>
+        </div>
+        <div class="stack">
+          <p class="lead">Writes are capability-bearing operations. The browser works through the sidecar, and the sidecar author writes the Iroh document entries.</p>
+          <div class="callout">Read tickets should be shareable. Write tickets are bearer capabilities and must stay protected.</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <header>
+        <p class="kicker">Provider hints</p>
+        <h2>Routing cache, not truth</h2>
+      </header>
+      <div class="body two">
+        <div class="stack">
+          <p class="lead">Provider hints answer: for this graph document, which read ticket should I try first?</p>
+          <ul>
+            <li>Fast when fresh.</li>
+            <li>Persisted in <code>graph-provider-hints.json</code>.</li>
+            <li>Can be embedded in graph registry entries.</li>
+            <li>Can go stale when machines move, restart, or lose blobs.</li>
+          </ul>
+        </div>
+        <div class="panel diagram">
+          <div class="node">root: 8763...</div>
+          <div class="node">document: 2d16...</div>
+          <div class="node warn">stale provider: 5afe2f...</div>
+          <div class="node accent">fresh provider: 345944...</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <header>
+        <p class="kicker">Gossip</p>
+        <h2>Root-derived repair channel</h2>
+      </header>
+      <div class="body two">
+        <div class="stack">
+          <p class="lead">The current topic is derived from the graph root namespace, not from the app name.</p>
+          <div class="callout"><code>TopicId = bytes(hex(root_namespace))</code></div>
+          <ul>
+            <li>4919 asks on root topic <code>8763...</code>.</li>
+            <li>4929 listens on the same root topic.</li>
+            <li>Messages include blob needs and provider hint needs.</li>
+          </ul>
+        </div>
+        <div class="panel diagram">
+          <div class="node accent">topic: 8763c396...</div>
+          <div class="node">NeedBlob(hash: 9e08...)</div>
+          <div class="node">HaveBlob(provider: 345944...)</div>
+          <div class="node">NeedProviderHint(document: 2d16...)</div>
+          <div class="node">HaveProviderHint(ticket via 345944...)</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <header>
+        <p class="kicker">Case study</p>
+        <h2>NewPageTest failure</h2>
+      </header>
+      <div class="body two">
+        <div class="flow">
+          <div class="step"><span class="num">1</span><p>4919 knew NewPageTest existed as document <code>2d16...</code>.</p></div>
+          <div class="step"><span class="num">2</span><p>4919 selected trusted page entries whose blobs were not local.</p></div>
+          <div class="step"><span class="num">3</span><p>4919's provider hint pointed at stale peer <code>5afe2f...</code>.</p></div>
+          <div class="step"><span class="num">4</span><p>4929 could serve the fresh page blob <code>9e08...</code> locally.</p></div>
+        </div>
+        <div class="panel stack">
+          <span class="status warn">Observed</span>
+          <p><code>/tss-docs/2d16.../page.json</code> returned 500 on 4919 while 4929 returned 200.</p>
+          <p class="small">This is a stale routing and missing blob recovery problem, not a browser rendering problem.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <header>
+        <p class="kicker">Design issue</p>
+        <h2>Admin import is not convergence</h2>
+      </header>
+      <div class="body two">
+        <p class="lead">Provider hints describe data expected to change. Receiving fresher hints should be a normal sidecar protocol operation, not an admin operation.</p>
+        <div class="stack">
+          <div class="callout warn">Admin import can repair a node once, but it does not model mobile peers, changing addresses, or ordinary cache expiry.</div>
+          <ul>
+            <li>Hints need TTL or sequence semantics.</li>
+            <li>Sidecars should gossip when hints fail.</li>
+            <li>Fresh hints should be accepted after validation.</li>
+            <li>Several providers should be retained, ranked, and demoted on failure.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <header>
+        <p class="kicker">Target model</p>
+        <h2>First-class provider hints</h2>
+      </header>
+      <div class="body two">
+        <div class="panel diagram">
+          <div class="node">key: root + document + provider</div>
+          <div class="node">read_ticket: doc...</div>
+          <div class="node">provider_endpoint: 345944...</div>
+          <div class="node">issued_at_ms / expires_at_ms</div>
+          <div class="node">sequence or monotonic timestamp</div>
+        </div>
+        <div class="stack">
+          <p class="lead">Provider hints should be signed, versioned, refreshable objects.</p>
+          <ul>
+            <li>Accept fresher valid hints from gossip.</li>
+            <li>Reject stale, expired, or mismatched tickets.</li>
+            <li>Persist accepted hints for restart recovery.</li>
+            <li>Use successful downloads to update provider health.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <header>
+        <p class="kicker">Operational view</p>
+        <h2>Roles in the network</h2>
+      </header>
+      <div class="body three">
+        <div class="item">
+          <h3>Local sidecar</h3>
+          <p>Serves a user's browser and may be offline, restarted, or behind changing network paths.</p>
+        </div>
+        <div class="item">
+          <h3>Authoritative sidecar</h3>
+          <p>Maintains a high-quality source of current graph documents and provider hints for a root.</p>
+        </div>
+        <div class="item">
+          <h3>Production sidecar</h3>
+          <p>Serves public routes like <code>nobody.news/tss</code> and should converge using the same protocol.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <header>
+        <p class="kicker">Repair loop</p>
+        <h2>Expected self-healing path</h2>
+      </header>
+      <div class="body two">
+        <div class="flow">
+          <div class="step"><span class="num">1</span><p>Blob lookup misses locally.</p></div>
+          <div class="step"><span class="num">2</span><p>Hinted provider fails or times out.</p></div>
+          <div class="step"><span class="num">3</span><p>Sidecar gossips <code>NeedProviderHint</code> and <code>NeedBlob</code>.</p></div>
+          <div class="step"><span class="num">4</span><p>Peers answer with fresh hints or blob availability.</p></div>
+          <div class="step"><span class="num">5</span><p>Sidecar updates hint cache and retries the page read.</p></div>
+        </div>
+        <div class="panel stack">
+          <span class="status ok">Goal</span>
+          <p>No admin token is required for ordinary convergence.</p>
+          <p class="small">Admin remains for privileged operations: trust roots, bootstrapping, publishing, and write capabilities.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <header>
+        <p class="kicker">Next implementation steps</p>
+        <h2>Make it robust</h2>
+      </header>
+      <div class="body two">
+        <ul>
+          <li>Add first-class provider hint objects with expiry and provider identity.</li>
+          <li>Keep multiple provider hints per document.</li>
+          <li>Rank providers by freshness and recent success.</li>
+          <li>Deduplicate gossip needs and use bounded backoff.</li>
+          <li>Record visible events for need, have, accept, reject, retry, and success.</li>
+          <li>Make browser selector retries quiet and bounded.</li>
+        </ul>
+        <div class="panel diagram">
+          <div class="node accent">fresh hint received</div>
+          <div class="node">validate ticket</div>
+          <div class="node">persist route</div>
+          <div class="node">retry blob</div>
+          <div class="node">serve page</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <header>
+        <p class="kicker">Summary</p>
+        <h2>The invariant</h2>
+      </header>
+      <div class="body two">
+        <p class="lead">Documents identify state. Blobs hold bytes. Provider hints are routing cache. Gossip is how routing cache repairs itself when the network changes.</p>
+        <div class="stack">
+          <div class="callout">A stale provider hint should slow down a read. It should not permanently break a reachable page.</div>
+          <div class="panel diagram">
+            <div class="node">stale hint</div>
+            <div class="node">gossip refresh</div>
+            <div class="node accent">fresh route</div>
+            <div class="node">blob download</div>
+            <div class="node">HTTP 200</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="footer" aria-hidden="true">
+    <span id="counter">1 / 14</span>
+    <div class="controls">
+      <button id="prev" title="Previous slide" type="button">&lt;</button>
+      <button id="next" title="Next slide" type="button">&gt;</button>
+    </div>
+  </div>
+  <div class="progress" aria-hidden="true"><div class="bar" id="bar"></div></div>
+
+  <script>
+    const slides = Array.from(document.querySelectorAll(".slide"));
+    const counter = document.getElementById("counter");
+    const bar = document.getElementById("bar");
+    let index = Number.parseInt(location.hash.replace("#", ""), 10);
+
+    if (!Number.isFinite(index) || index < 1 || index > slides.length) {
+      index = 1;
+    }
+
+    function show(nextIndex) {
+      index = Math.max(1, Math.min(slides.length, nextIndex));
+      slides.forEach((slide, i) => {
+        slide.classList.toggle("active", i === index - 1);
+      });
+      counter.textContent = `${index} / ${slides.length}`;
+      bar.style.width = `${(index / slides.length) * 100}%`;
+      history.replaceState(null, "", `#${index}`);
+    }
+
+    document.getElementById("prev").addEventListener("click", () => show(index - 1));
+    document.getElementById("next").addEventListener("click", () => show(index + 1));
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowRight" || event.key === "PageDown" || event.key === " ") {
+        event.preventDefault();
+        show(index + 1);
+      }
+      if (event.key === "ArrowLeft" || event.key === "PageUp") {
+        event.preventDefault();
+        show(index - 1);
+      }
+      if (event.key === "Home") {
+        event.preventDefault();
+        show(1);
+      }
+      if (event.key === "End") {
+        event.preventDefault();
+        show(slides.length);
+      }
+    });
+
+    show(index);
+  </script>
+</body>
+</html>
