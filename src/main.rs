@@ -2316,7 +2316,7 @@ async fn run_provider_live_sync_once(
         .context("subscribing to provider doc")?;
     let mut resync = tokio::time::interval(Duration::from_secs(60));
     resync.tick().await;
-    println!("provider live sync subscribed to {namespace}");
+    println!("{} provider live sync subscribed to {namespace}", unix_now_ms());
     loop {
         tokio::select! {
             event = events.next() => {
@@ -2330,7 +2330,8 @@ async fn run_provider_live_sync_once(
                             continue;
                         };
                         println!(
-                            "provider live sync local {namespace} {key}: {} ({})",
+                            "{} provider live sync local {namespace} {key}: {} ({})",
+                            unix_now_ms(),
                             entry.content_hash(),
                             entry.timestamp()
                         );
@@ -2346,7 +2347,10 @@ async fn run_provider_live_sync_once(
                         )
                         .await
                         {
-                            eprintln!("provider live sync failed for local {key}: {error:?}");
+                            eprintln!(
+                                "{} provider live sync failed for local {key}: {error:?}",
+                                unix_now_ms()
+                            );
                         }
                     }
                     LiveEvent::InsertRemote { entry, from, .. } => {
@@ -2355,7 +2359,8 @@ async fn run_provider_live_sync_once(
                             continue;
                         };
                         println!(
-                            "provider live sync remote {namespace} {key} from {from}: {} ({})",
+                            "{} provider live sync remote {namespace} {key} from {from}: {} ({})",
+                            unix_now_ms(),
                             entry.content_hash(),
                             entry.timestamp()
                         );
@@ -2371,37 +2376,53 @@ async fn run_provider_live_sync_once(
                         )
                         .await
                         {
-                            eprintln!("provider live sync failed for remote {key}: {error:?}");
+                            eprintln!(
+                                "{} provider live sync failed for remote {key}: {error:?}",
+                                unix_now_ms()
+                            );
                         }
                     }
                     LiveEvent::ContentReady { hash } => {
                         record_doc_content_ready();
-                        println!("provider live sync content ready {hash}");
+                        println!("{} provider live sync content ready {hash}", unix_now_ms());
                     }
                     LiveEvent::PendingContentReady => {
                         record_doc_pending_content_ready();
-                        println!("provider live sync pending content ready for {namespace}");
+                        println!(
+                            "{} provider live sync pending content ready for {namespace}",
+                            unix_now_ms()
+                        );
                     }
                     LiveEvent::NeighborUp(peer) => {
                         record_doc_neighbor_up();
-                        println!("provider live sync neighbor up {namespace} {peer}");
+                        println!(
+                            "{} provider live sync neighbor up {namespace} {peer}",
+                            unix_now_ms()
+                        );
                     }
                     LiveEvent::NeighborDown(peer) => {
                         record_doc_neighbor_down();
-                        println!("provider live sync neighbor down {namespace} {peer}");
+                        println!(
+                            "{} provider live sync neighbor down {namespace} {peer}",
+                            unix_now_ms()
+                        );
                     }
                     LiveEvent::SyncFinished(_) => {}
                 }
             }
             _ = resync.tick() => {
                 record_doc_resync();
-                println!("provider live sync periodic resync for {namespace}");
+                println!(
+                    "{} provider live sync periodic resync for {namespace}",
+                    unix_now_ms()
+                );
                 if let Err(error) = doc
                     .start_sync(refreshed_sync_peers(&endpoint, &provider_addrs).await)
                     .await
                 {
                     eprintln!(
-                        "provider live sync periodic start_sync failed for {namespace}: {error:?}"
+                        "{} provider live sync periodic start_sync failed for {namespace}: {error:?}",
+                        unix_now_ms()
                     );
                     continue;
                 }
@@ -2415,7 +2436,10 @@ async fn run_provider_live_sync_once(
                 )
                 .await
                 {
-                    eprintln!("provider live sync periodic resync failed for {namespace}: {error:?}");
+                    eprintln!(
+                        "{} provider live sync periodic resync failed for {namespace}: {error:?}",
+                        unix_now_ms()
+                    );
                 }
             }
         }
