@@ -2382,7 +2382,15 @@ async fn run_provider_live_sync_once(
                         record_doc_pending_content_ready();
                         println!("provider live sync pending content ready for {namespace}");
                     }
-                    _ => {}
+                    LiveEvent::NeighborUp(peer) => {
+                        record_doc_neighbor_up();
+                        println!("provider live sync neighbor up {namespace} {peer}");
+                    }
+                    LiveEvent::NeighborDown(peer) => {
+                        record_doc_neighbor_down();
+                        println!("provider live sync neighbor down {namespace} {peer}");
+                    }
+                    LiveEvent::SyncFinished(_) => {}
                 }
             }
             _ = resync.tick() => {
@@ -5523,6 +5531,8 @@ struct DocumentSyncStatsSnapshot {
     insert_remote: u64,
     content_ready: u64,
     pending_content_ready: u64,
+    neighbor_up: u64,
+    neighbor_down: u64,
 }
 
 #[derive(Serialize)]
@@ -5574,6 +5584,8 @@ struct AppStats {
     doc_insert_remote: AtomicU64,
     doc_content_ready: AtomicU64,
     doc_pending_content_ready: AtomicU64,
+    doc_neighbor_up: AtomicU64,
+    doc_neighbor_down: AtomicU64,
     blob_downloaded_count: AtomicU64,
     blob_downloaded_bytes: AtomicU64,
     blob_download_duration_ms: AtomicU64,
@@ -5605,6 +5617,8 @@ impl AppStats {
             doc_insert_remote: AtomicU64::new(0),
             doc_content_ready: AtomicU64::new(0),
             doc_pending_content_ready: AtomicU64::new(0),
+            doc_neighbor_up: AtomicU64::new(0),
+            doc_neighbor_down: AtomicU64::new(0),
             blob_downloaded_count: AtomicU64::new(0),
             blob_downloaded_bytes: AtomicU64::new(0),
             blob_download_duration_ms: AtomicU64::new(0),
@@ -5646,6 +5660,8 @@ impl AppStats {
                 insert_remote: load_atomic(&self.doc_insert_remote),
                 content_ready: load_atomic(&self.doc_content_ready),
                 pending_content_ready: load_atomic(&self.doc_pending_content_ready),
+                neighbor_up: load_atomic(&self.doc_neighbor_up),
+                neighbor_down: load_atomic(&self.doc_neighbor_down),
             },
             content_hydration: ContentHydrationStatsSnapshot {
                 downloaded_blobs: load_atomic(&self.blob_downloaded_count),
@@ -5757,6 +5773,14 @@ fn record_doc_content_ready() {
 
 fn record_doc_pending_content_ready() {
     with_stats(|stats| increment(&stats.doc_pending_content_ready));
+}
+
+fn record_doc_neighbor_up() {
+    with_stats(|stats| increment(&stats.doc_neighbor_up));
+}
+
+fn record_doc_neighbor_down() {
+    with_stats(|stats| increment(&stats.doc_neighbor_down));
 }
 
 fn record_blob_already_local() {
