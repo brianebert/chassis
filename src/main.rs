@@ -1904,7 +1904,7 @@ async fn refreshed_sync_peers(
         record_docs_alpn_attempt();
         match timeout(
             Duration::from_secs(10),
-            endpoint.connect(EndpointAddr::new(peer.id), DOCS_ALPN),
+            endpoint.connect(peer.clone(), DOCS_ALPN),
         )
         .await
         {
