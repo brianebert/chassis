@@ -234,9 +234,16 @@ async fn main() -> Result<()> {
     if args.get(1).map(String::as_str) == Some("create-root-document") {
         return create_root_document(&repo_root, &store).await;
     }
+    if args.get(1).map(String::as_str) == Some("create-document") {
+        return create_document(&repo_root, &store).await;
+    }
+    if args.get(1).map(String::as_str) == Some("build-app-from-dir") {
+        let source_dir = args.get(2).context("usage: build-app-from-dir <dir>")?;
+        return build_app_collection_from_dir(&store, Path::new(source_dir)).await;
+    }
 
     anyhow::bail!(
-        "usage: bottom_up [doc-index-import <ticket> | relay-check <endpoint-id> [docs|blobs|gossip|raw-alpn] | doc-index-set-app <namespace> [hash] | doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash> | build-app [ckeditor-hash] | present [app root pages addr] | watch-namespace-directory <directory-doc-ticket> <key-prefix> | create-root-document]"
+        "usage: bottom_up [doc-index-import <ticket> | relay-check <endpoint-id> [docs|blobs|gossip|raw-alpn] | doc-index-set-app <namespace> [hash] | doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash> | build-app [ckeditor-hash] | present [app root pages addr] | watch-namespace-directory <directory-doc-ticket> <key-prefix> | create-root-document | create-document | build-app-from-dir <dir>]"
     )
 }
 
@@ -393,6 +400,45 @@ async fn build_app_collection(
     let index_hash = add_raw_blob(store, Bytes::from(index_bytes), "index.html").await?;
     let styles_hash = add_raw_blob(store, Bytes::from(styles_bytes), "styles.css").await?;
     let client_hash = add_raw_blob(store, Bytes::from(client_bytes), "client.js").await?;
+    collection.push("index.html".to_string(), index_hash);
+    collection.push("styles.css".to_string(), styles_hash);
+    collection.push("client.js".to_string(), client_hash);
+    collection.push("ckeditor.js".to_string(), ckeditor_hash);
+    let app_hash = store_collection_hash(store, collection, "app").await?;
+    store
+        .as_ref()
+        .sync_db()
+        .await
+        .context("syncing app collection build")?;
+    println!("app collection hash: {app_hash}");
+    verify_collection(store, app_hash, "app").await?;
+    Ok(())
+}
+
+/// Like `build_app_collection`, but reads all four files directly from an
+/// arbitrary directory instead of the hardcoded migration/tss-iroh paths
+/// and a pre-known ckeditor blob hash - for building an app.collection from
+/// a self-contained app repo (e.g. one that vendors its own ckeditor.js)
+/// rather than bottom_up's own built-in tss-shaped presenter.
+async fn build_app_collection_from_dir(store: &FsStore, source_dir: &Path) -> Result<()> {
+    let index_bytes = tokio::fs::read(source_dir.join("index.html"))
+        .await
+        .context("reading index.html")?;
+    let styles_bytes = tokio::fs::read(source_dir.join("styles.css"))
+        .await
+        .context("reading styles.css")?;
+    let client_bytes = tokio::fs::read(source_dir.join("client.js"))
+        .await
+        .context("reading client.js")?;
+    let ckeditor_bytes = tokio::fs::read(source_dir.join("ckeditor.js"))
+        .await
+        .context("reading ckeditor.js")?;
+
+    let mut collection = Collection::default();
+    let index_hash = add_raw_blob(store, Bytes::from(index_bytes), "index.html").await?;
+    let styles_hash = add_raw_blob(store, Bytes::from(styles_bytes), "styles.css").await?;
+    let client_hash = add_raw_blob(store, Bytes::from(client_bytes), "client.js").await?;
+    let ckeditor_hash = add_raw_blob(store, Bytes::from(ckeditor_bytes), "ckeditor.js").await?;
     collection.push("index.html".to_string(), index_hash);
     collection.push("styles.css".to_string(), styles_hash);
     collection.push("client.js".to_string(), client_hash);
@@ -659,6 +705,46 @@ async fn create_root_document(repo_root: &Path, store: &FsStore) -> Result<()> {
     println!(
         "\nNote: publishing proves possession of an app's own namespace, not exclusive ownership of a name - two publishers racing on the same apps/<name> key is an accepted, unresolved race (see HARDENING.md #8)."
     );
+    Ok(())
+}
+
+/// Creates a fresh, standalone document with no directory/registry wiring -
+/// unlike `create_root_document` (the fleet's shared root) and topic
+/// creation (which registers into chat's own topics/ directory), this is
+/// for a document that isn't meant to be auto-discovered by anything; the
+/// caller decides separately whether/how to import or publish it.
+async fn create_document(repo_root: &Path, store: &FsStore) -> Result<()> {
+    let bottom_up_dir = runtime_dir(repo_root);
+    let docs_dir = bottom_up_dir.join(DOCS_DIR);
+    tokio::fs::create_dir_all(&docs_dir)
+        .await
+        .with_context(|| format!("creating {}", docs_dir.display()))?;
+    let endpoint_secret = load_or_create_endpoint_secret(&bottom_up_dir).await?;
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(endpoint_secret)
+        .bind()
+        .await
+        .context("binding Iroh endpoint")?;
+    let gossip = Gossip::builder().spawn(endpoint.clone());
+    let docs = Docs::persistent(docs_dir)
+        .spawn(endpoint.clone(), store.as_ref().clone(), gossip)
+        .await
+        .context("spawning Iroh docs protocol")?;
+    let doc = docs.create().await.context("creating document")?;
+    doc.start_sync(Vec::new())
+        .await
+        .context("starting document sync")?;
+    let read_ticket = doc
+        .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .context("sharing read ticket")?;
+    let write_ticket = doc
+        .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .context("sharing write ticket")?;
+    println!("document namespace: {}", doc.id());
+    println!("\nread ticket:\n{read_ticket}");
+    println!("\nwrite ticket:\n{write_ticket}");
     Ok(())
 }
 
