@@ -152,6 +152,54 @@ fn update_provider<R>(provider: &SharedProviderInfo, f: impl FnOnce(&mut Provide
     f(&mut provider.write().expect("provider lock poisoned"))
 }
 
+/// Namespaces named in `BOTTOM_UP_WATCH_TOPICS` (`targets`) whose topics/
+/// directory watch should be spawned the moment the namespace becomes known
+/// - whichever happens first: it's already in `ProviderInfo` at startup (a
+/// sidecar with a persisted provider-info file), or the apps/ root-document
+/// watch discovers it later (a sidecar relying purely on root-document
+/// discovery, with nothing in `ProviderInfo` yet at the moment `main` used to
+/// check it once and give up). `spawned` guards against double-spawning if
+/// both paths reach the same namespace.
+struct TopicsWatchConfig {
+    targets: HashSet<String>,
+    spawned: StdMutex<HashSet<String>>,
+}
+
+type SharedTopicsWatchConfig = Arc<TopicsWatchConfig>;
+
+fn spawn_topics_watch_once(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    provider: &SharedProviderInfo,
+    topics_watch: &SharedTopicsWatchConfig,
+    namespace: &str,
+    read_ticket: String,
+) {
+    if !topics_watch.targets.contains(namespace) {
+        return;
+    }
+    {
+        let mut spawned = topics_watch
+            .spawned
+            .lock()
+            .expect("topics watch spawned-set lock poisoned");
+        if !spawned.insert(namespace.to_string()) {
+            return;
+        }
+    }
+    println!("watching {namespace}/{TOPICS_KEY_PREFIX} for topics");
+    tokio::spawn(supervise_namespace_directory(
+        store.clone(),
+        endpoint.clone(),
+        docs.clone(),
+        provider.clone(),
+        namespace.to_string(),
+        read_ticket,
+        TOPICS_KEY_PREFIX.to_string(),
+    ));
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Opt-in via RUST_LOG (e.g. RUST_LOG=iroh_docs=debug): with no filter set,
@@ -512,31 +560,47 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             info.doc_namespace.len()
         );
     }
-    // Opt-in: for each listed namespace (already known via ProviderInfo, e.g.
-    // a chat app's own document), also watch its "topics/" entries for child
-    // documents to discover and sync - in this same process, sharing this
-    // same store/endpoint/docs, so anything discovered is immediately usable
-    // by the HTTP handlers below. Empty by default; doesn't change behavior
-    // unless configured.
-    if let Ok(watch_list) = std::env::var(WATCH_TOPICS_ENV) {
-        for directory_namespace in watch_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            match info.doc_namespace.get(directory_namespace) {
-                Some(document) => {
-                    println!("watching {directory_namespace}/{TOPICS_KEY_PREFIX} for topics");
-                    tokio::spawn(supervise_namespace_directory(
-                        store.clone(),
-                        endpoint.clone(),
-                        docs.clone(),
-                        provider.clone(),
-                        directory_namespace.to_string(),
-                        document.read_ticket.clone(),
-                        TOPICS_KEY_PREFIX.to_string(),
-                    ));
-                }
-                None => eprintln!(
-                    "{WATCH_TOPICS_ENV} names {directory_namespace}, but it is not a known document"
-                ),
-            }
+    // Opt-in: for each listed namespace, watch its "topics/" entries for
+    // child documents to discover and sync - in this same process, sharing
+    // this same store/endpoint/docs, so anything discovered is immediately
+    // usable by the HTTP handlers below. Empty by default; doesn't change
+    // behavior unless configured.
+    //
+    // A named namespace might already be in `info` (a sidecar with a
+    // persisted provider-info file) or might not become known until the
+    // apps/ root-document watch discovers it later (a sidecar relying purely
+    // on root-document discovery, set up below) - `topics_watch` is a shared
+    // target list plus already-spawned guard, checked from both places via
+    // `spawn_topics_watch_once`, so whichever path learns the namespace
+    // first spawns its watch exactly once. Previously this only checked
+    // `info` here, synchronously, before the apps/ watch below had any
+    // chance to run - so a root-document-only sidecar (nothing in `info` at
+    // this point) always lost that race and never watched its topics at all.
+    let topics_watch: SharedTopicsWatchConfig = Arc::new(TopicsWatchConfig {
+        targets: std::env::var(WATCH_TOPICS_ENV)
+            .ok()
+            .map(|watch_list| {
+                watch_list
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        spawned: StdMutex::new(HashSet::new()),
+    });
+    for directory_namespace in &topics_watch.targets {
+        if let Some(document) = info.doc_namespace.get(directory_namespace) {
+            spawn_topics_watch_once(
+                &store,
+                &endpoint,
+                &docs,
+                &provider,
+                &topics_watch,
+                directory_namespace,
+                document.read_ticket.clone(),
+            );
         }
     }
     // Opt-in, mirrors BOTTOM_UP_WATCH_TOPICS above: joins a shared "root"
@@ -564,6 +628,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             endpoint.clone(),
             docs.clone(),
             provider.clone(),
+            topics_watch.clone(),
             namespace,
             root_ticket_text,
         ));
@@ -2554,6 +2619,7 @@ async fn supervise_apps_directory(
     endpoint: Endpoint,
     docs: Docs,
     provider: SharedProviderInfo,
+    topics_watch: SharedTopicsWatchConfig,
     root_namespace: iroh_docs::NamespaceId,
     root_ticket: String,
 ) {
@@ -2564,6 +2630,7 @@ async fn supervise_apps_directory(
             endpoint.clone(),
             docs.clone(),
             provider.clone(),
+            topics_watch.clone(),
             root_namespace,
             root_ticket.clone(),
         )
@@ -2589,6 +2656,7 @@ async fn run_apps_directory_watch_once(
     endpoint: Endpoint,
     docs: Docs,
     provider: SharedProviderInfo,
+    topics_watch: SharedTopicsWatchConfig,
     root_namespace: iroh_docs::NamespaceId,
     root_ticket: String,
 ) -> Result<()> {
@@ -2617,6 +2685,7 @@ async fn run_apps_directory_watch_once(
             &endpoint,
             &docs,
             &provider,
+            &topics_watch,
             &provider_ids,
             &entry,
             &mut seen,
@@ -2647,6 +2716,7 @@ async fn run_apps_directory_watch_once(
             &endpoint,
             &docs,
             &provider,
+            &topics_watch,
             &provider_ids,
             &entry,
             &mut seen,
@@ -2665,6 +2735,7 @@ async fn handle_apps_directory_entry(
     endpoint: &Endpoint,
     docs: &Docs,
     provider: &SharedProviderInfo,
+    topics_watch: &SharedTopicsWatchConfig,
     directory_provider_ids: &[iroh::EndpointId],
     entry: &iroh_docs::Entry,
     seen: &mut HashMap<Vec<u8>, String>,
@@ -2773,6 +2844,15 @@ async fn handle_apps_directory_entry(
         discovered.namespace.clone(),
         discovered.read_ticket.clone(),
         false,
+    );
+    spawn_topics_watch_once(
+        store,
+        endpoint,
+        docs,
+        provider,
+        topics_watch,
+        &discovered.namespace,
+        discovered.read_ticket,
     );
 }
 
