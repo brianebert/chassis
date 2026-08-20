@@ -3723,6 +3723,7 @@ async fn handle_empty_host_request(
     if (method == "GET" || method == "HEAD") && document_path == "/doc" {
         let prefix = query_value(&query, "prefix").unwrap_or_default();
         let inline = query_value(&query, "inline").is_some();
+        let after = query_value(&query, "after");
         let response = handle_generic_doc_list(
             &store,
             &endpoint,
@@ -3731,6 +3732,7 @@ async fn handle_empty_host_request(
             route_namespace,
             &prefix,
             inline,
+            after.as_deref(),
         )
         .await;
         return match response {
@@ -4354,6 +4356,7 @@ async fn handle_generic_doc_list(
     namespace_text: &str,
     prefix: &str,
     inline: bool,
+    after: Option<&str>,
 ) -> Result<Vec<u8>> {
     let namespace =
         iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
@@ -4361,12 +4364,20 @@ async fn handle_generic_doc_list(
         .open(namespace)
         .await?
         .with_context(|| format!("document namespace {namespace} is not local"))?;
+    // Query::single_latest_per_key() sorts ascending by key by default, which
+    // `after` relies on: keys like `msg/<Date.now()>-<rand>` sort in time
+    // order because the epoch-millis segment is a fixed width (until some
+    // time in the year 2286, when it gains a 14th digit).
     let query = Query::single_latest_per_key().key_prefix(prefix).build();
     let entries = doc.get_many(query).await.context("listing doc entries")?;
     tokio::pin!(entries);
     let mut results = Vec::new();
+    let after = after.map(str::as_bytes);
     while let Some(entry) = entries.next().await {
         let entry = entry.context("reading doc entry")?;
+        if after.is_some_and(|after| entry.key() <= after) {
+            continue;
+        }
         let hash = entry.content_hash();
         let content = if inline && entry.content_len() <= MAX_HOST_BODY_BYTES as u64 {
             match ensure_local(store, endpoint, provider_ids, hash).await {
