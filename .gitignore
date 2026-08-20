@@ -6,3 +6,8 @@
 /.iroh-receiver/
 /.iroh-receiver.backup.*/
 /target/
+
+# Per-sidecar DATA_DIRs (now required to be explicit, see RESTART_CHECKLIST.md)
+# and their logs, e.g. .data-4939/, .data-4950.log
+/.data-*/
+/.data-*.log
