@@ -4932,9 +4932,16 @@ fn landing_page(provider: &ProviderInfo) -> String {
         if !doc.listed {
             continue;
         }
+        // Named route, not the raw /documents/<ns>/ one: that route serves
+        // the same app-shell HTML (index.html, including this same
+        // app.collection's asset files), but this app's own relative asset
+        // references (e.g. index.html's `<script src="./chat.js">`) only
+        // resolve correctly from the URL depth the named route sits at -
+        // from /documents/<ns>/ instead, ./chat.js resolves to
+        // /documents/<ns>/chat.js, a route this app doesn't serve, 404ing.
         rows.push_str(&format!(
-            r#"<li><a href="{prefix}/documents/{}/">{}</a><br><code>{}</code></li>"#,
-            escape_html(namespace),
+            r#"<li><a href="{prefix}/{}/">{}</a><br><code>{}</code></li>"#,
+            escape_html(&doc.name),
             escape_html(&doc.name),
             escape_html(namespace)
         ));
