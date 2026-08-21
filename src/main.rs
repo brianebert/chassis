@@ -3226,14 +3226,23 @@ async fn ensure_local(
     if store.get_bytes(hash).await.is_ok() {
         return Ok(());
     }
-    if provider_ids.is_empty() {
-        anyhow::bail!("blob {hash} is not local and no providers are known for this document");
+    let remote_provider_ids: Vec<_> = provider_ids
+        .iter()
+        .copied()
+        .filter(|id| *id != endpoint.id())
+        .collect();
+    if remote_provider_ids.is_empty() {
+        anyhow::bail!(
+            "blob {hash} is not local and no remote providers are known for this document \
+             (only this sidecar's own id is a listed provider - its stored ticket is likely \
+             self-referential from a self-fetch+reimport during a restart)"
+        );
     }
     let downloader = store.downloader(endpoint);
     download_hash(
         store,
         &downloader,
-        provider_ids,
+        &remote_provider_ids,
         "on-demand",
         hash,
         BlobFormat::Raw,
