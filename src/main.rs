@@ -2036,6 +2036,20 @@ async fn run_provider_live_sync_once(
     let mut resync = tokio::time::interval(Duration::from_secs(60));
     resync.tick().await;
     println!("{} provider live sync subscribed to {namespace}", unix_now_ms());
+    // Wall-clock (not the tick interval's own monotonic clock) time of the
+    // last resync tick, to detect a system sleep/wake cycle: tokio's
+    // interval is driven by a monotonic clock that doesn't advance during
+    // sleep, so it fires on schedule the instant the process wakes rather
+    // than after a multi-hour gap - only comparing against real wall-clock
+    // time catches that the process was actually asleep. Confirmed cause of
+    // a real incident (2026-08-21): gossip neighbors for a topic died at
+    // sleep time and never recovered for 12+ hours despite this resync loop
+    // firing every 60s the whole time, because reconnecting through
+    // whatever iroh's own connection pool has cached for that peer isn't
+    // enough on its own - only a full restart (fresh `docs.import`, fresh
+    // `start_sync`) via returning `Err` here and letting
+    // `supervise_provider_live_sync` restart this task actually recovers.
+    let mut last_tick_wall_clock = SystemTime::now();
     loop {
         tokio::select! {
             event = events.next() => {
@@ -2130,6 +2144,17 @@ async fn run_provider_live_sync_once(
                 }
             }
             _ = resync.tick() => {
+                let now = SystemTime::now();
+                let elapsed = now
+                    .duration_since(last_tick_wall_clock)
+                    .unwrap_or(Duration::from_secs(60));
+                last_tick_wall_clock = now;
+                if elapsed > Duration::from_secs(180) {
+                    anyhow::bail!(
+                        "wall-clock gap of {}s since last resync tick for {namespace} (expected ~60s) - probably a system sleep/wake cycle, restarting live sync to force fresh connections",
+                        elapsed.as_secs()
+                    );
+                }
                 record_doc_resync();
                 println!(
                     "{} provider live sync periodic resync for {namespace}",
