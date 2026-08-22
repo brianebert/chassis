@@ -18,3 +18,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Local mitigation for a netwatch/netdev bug: on macOS, netwatch's network-
+# change monitor calls a synchronous, un-timed-out CoreWLAN/XPC call inline
+# from async code, which can permanently stall a tokio worker thread (and,
+# if unlucky, the whole process's I/O/timer driver) if the system's Wi-Fi
+# daemon is ever unresponsive - observed after a sleep/wake resume. See
+# vendor/README-patch.md. Drop this once fixed upstream.
+[patch.crates-io]
+netwatch = { path = "vendor/netwatch-0.19.1" }

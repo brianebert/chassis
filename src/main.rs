@@ -200,8 +200,27 @@ fn spawn_topics_watch_once(
     ));
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+// Not #[tokio::main]: that macro owns the Runtime and drops it implicitly
+// when this function returns, which calls BlockingPool::shutdown(None) - an
+// *unbounded* wait for every spawn_blocking thread to exit
+// (tokio-1.53.1/src/runtime/blocking/pool.rs:282-286). If a blocking call
+// ever times out and its thread is permanently orphaned (see
+// vendor/README-patch.md - this is exactly what the netwatch patch's
+// spawn_blocking calls can do if the underlying OS call never returns), a
+// clean ctrl_c-triggered shutdown - exactly RESTART_CHECKLIST.md's `kill
+// -INT` - would hang forever waiting for that thread instead of exiting.
+// Building the Runtime by hand and calling shutdown_timeout() bounds that
+// wait instead of leaving it unbounded.
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(real_main());
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    result
+}
+
+async fn real_main() -> Result<()> {
     // Opt-in via RUST_LOG (e.g. RUST_LOG=iroh_docs=debug): with no filter set,
     // this initializes to nothing and prints nothing, so it's a no-op by
     // default. Without this, iroh/iroh-docs/iroh-gossip's own internal
