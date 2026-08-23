@@ -33,7 +33,7 @@ use iroh_docs::{
     store::Query,
     Capability, DocTicket, ALPN as DOCS_ALPN,
 };
-use iroh_gossip::{net::Gossip, ALPN as GOSSIP_ALPN};
+use iroh_gossip::{net::Gossip, TopicId, ALPN as GOSSIP_ALPN};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::sync::{Mutex, Semaphore};
@@ -589,7 +589,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .context("setting endpoint-derived author as this sidecar's default")?;
     let iroh_router = IrohRouter::builder(endpoint.clone())
         .accept(BLOBS_ALPN, BlobsProtocol::new(&store, None))
-        .accept(GOSSIP_ALPN, gossip)
+        .accept(GOSSIP_ALPN, gossip.clone())
         .accept(DOCS_ALPN, docs.clone())
         .spawn();
     let provider: SharedProviderInfo = Arc::new(std::sync::RwLock::new(ProviderInfo::default()));
@@ -677,7 +677,8 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         ));
     }
     println!("presenting documents at http://{listen}/");
-    serve_empty_host_until_ctrl_c(store, provider, root_namespace, endpoint, docs, listen).await?;
+    serve_empty_host_until_ctrl_c(store, provider, root_namespace, endpoint, docs, gossip, listen)
+        .await?;
     iroh_router.shutdown().await?;
     Ok(())
 }
@@ -3400,6 +3401,7 @@ async fn serve_empty_host_until_ctrl_c(
     root_namespace: Option<iroh_docs::NamespaceId>,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     listen: &'static str,
 ) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(listen)
@@ -3419,6 +3421,7 @@ async fn serve_empty_host_until_ctrl_c(
                 let request_provider = provider.clone();
                 let request_endpoint = endpoint.clone();
                 let request_docs = docs.clone();
+                let request_gossip = gossip.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     match timeout(
@@ -3429,6 +3432,7 @@ async fn serve_empty_host_until_ctrl_c(
                             root_namespace,
                             request_endpoint,
                             request_docs,
+                            request_gossip,
                             stream,
                         ),
                     )
@@ -3455,6 +3459,7 @@ async fn handle_empty_host_request(
     root_namespace: Option<iroh_docs::NamespaceId>,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     stream: tokio::net::TcpStream,
 ) -> Result<()> {
     let mut reader = TokioBufReader::new(stream);
@@ -3778,6 +3783,24 @@ async fn handle_empty_host_request(
                 }
             };
         }
+    }
+    if (method == "GET" || method == "HEAD") && document_path == "/neighbors" {
+        let response = handle_generic_neighbors(&gossip, route_namespace).await;
+        return match response {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
     }
     if (method == "GET" || method == "HEAD") && document_path == "/ticket" {
         let response = handle_generic_ticket(&docs, route_namespace).await;
@@ -4261,6 +4284,56 @@ async fn handle_generic_doc_delete(
 /// namespace to a new peer once the original sharer may no longer be
 /// reachable. `write_ticket` is only present if this process itself holds
 /// write access.
+#[derive(Serialize)]
+struct NeighborsResponse {
+    namespace: String,
+    neighbors: Vec<String>,
+}
+
+// iroh-docs never exposes a live "who are my current neighbors" query for a
+// namespace it's syncing - it only forwards NeighborUp/NeighborDown as
+// one-shot LiveEvents, which main.rs just logs (see the `provider live sync
+// neighbor up/down` lines). But iroh-docs drives its own gossip membership
+// through the *same* `Gossip` actor chassis itself constructs and hands it a
+// clone of - subscribing to that namespace's topic a second time here is
+// pure fan-out (iroh-gossip's net.rs actor keys its per-topic swarm state by
+// TopicId and immediately replays every currently-active neighbor to any new
+// subscriber), so this neither disturbs nor duplicates the sync iroh-docs is
+// already doing.
+//
+// A fresh GossipReceiver's own `neighbors()` only reflects what's actually
+// been polled off its event stream so far (see api.rs's GossipReceiver -
+// `neighbors` is populated inside `poll_next`, not at subscribe time), so the
+// currently-active neighbors iroh-gossip just replayed into our queue sit
+// unread until we actually poll for them. Draining with a short idle timeout
+// (rather than `joined()`, which would hang forever if we're isolated - the
+// exact case this endpoint exists to reveal) lets that seed burst land
+// before we read the result back out.
+async fn handle_generic_neighbors(gossip: &Gossip, namespace_text: &str) -> Result<Vec<u8>> {
+    let namespace =
+        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+    let topic_id = TopicId::from(namespace.to_bytes());
+    let mut topic = gossip
+        .subscribe(topic_id, Vec::new())
+        .await
+        .context("subscribing to gossip topic for neighbor query")?;
+    while (timeout(Duration::from_millis(300), topic.next()).await).is_ok_and(|item| item.is_some())
+    {
+        // Keep draining: each of these is either the initial replay of
+        // already-active neighbors or a genuine live event that arrived
+        // while we were listening - both correctly update `topic.neighbors()`
+        // as a side effect of being polled. Stop once nothing new shows up
+        // within the timeout, which is as close to "caught up" as a purely
+        // local, no-network-I/O event replay gets.
+    }
+    let neighbors = topic.neighbors().map(|id| id.to_string()).collect();
+    serde_json::to_vec_pretty(&NeighborsResponse {
+        namespace: namespace.to_string(),
+        neighbors,
+    })
+    .context("encoding neighbors response")
+}
+
 async fn handle_generic_ticket(docs: &Docs, namespace_text: &str) -> Result<Vec<u8>> {
     let namespace =
         iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
