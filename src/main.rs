@@ -534,6 +534,11 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .with_context(|| format!("creating {}", docs_dir.display()))?;
 
     let endpoint_secret = load_or_create_endpoint_secret(&bottom_up_dir).await?;
+    // Cloned before the secret is moved into the endpoint builder below - used
+    // after `docs` is set up to bind this sidecar's docs author to the same
+    // key as its EndpointId (see the author_import/author_set_default call
+    // further down).
+    let endpoint_secret_bytes = endpoint_secret.to_bytes();
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(endpoint_secret)
         .bind()
@@ -563,6 +568,25 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .spawn(endpoint.clone(), store.as_ref().clone(), gossip.clone())
         .await
         .context("spawning Iroh docs protocol")?;
+    // Chassis is meant to hold one individual's data per sidecar, and
+    // EndpointId is already this project's notion of "which sidecar" for
+    // everything else (peer dialing, provider lists, self-skip checks) - so
+    // every write this sidecar makes is authored under an iroh-docs Author
+    // derived from the *same* secret key as its own EndpointId, rather than
+    // an unrelated randomly-generated one. `iroh_docs::Author` is just a
+    // wrapper around an `iroh::SecretKey` (same type `EndpointId` is a
+    // `PublicKey` of), and both types' `Display` impls hex-encode the same
+    // 32 raw bytes with no extra domain separation - so `entry.author` and
+    // `endpoint.id()` are byte-for-byte and string-for-string identical for
+    // anything this sidecar writes from here on. Idempotent: safe to import
+    // and set as default on every startup, not just the first.
+    let identity_author = iroh_docs::Author::from_bytes(&endpoint_secret_bytes);
+    docs.author_import(identity_author.clone())
+        .await
+        .context("importing endpoint-derived docs author")?;
+    docs.author_set_default(identity_author.id())
+        .await
+        .context("setting endpoint-derived author as this sidecar's default")?;
     let iroh_router = IrohRouter::builder(endpoint.clone())
         .accept(BLOBS_ALPN, BlobsProtocol::new(&store, None))
         .accept(GOSSIP_ALPN, gossip)
