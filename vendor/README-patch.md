@@ -47,6 +47,57 @@ at `netwatch` before this fix moved to the more precise location - update
 before filing). This is a local mitigation until that's fixed there.
 
 Applied via `[patch.crates-io]` in `../Cargo.toml`. To drop this patch once
-upstream ships an equivalent fix: remove the `[patch.crates-io]` block,
-delete this `vendor/` directory, bump the `netdev`/`iroh` versions, and
-confirm `cargo build` still resolves cleanly.
+upstream ships an equivalent fix: remove its line from the
+`[patch.crates-io]` block, delete `vendor/netdev-0.45.0/`, bump the
+`netdev`/`iroh` versions, and confirm `cargo build` still resolves cleanly.
+
+# Local patch: iroh-gossip 0.101.0
+
+`iroh-gossip-0.101.0/src/proto/hyparview.rs`'s `handle_connection_closed` is
+patched to emit `OutEvent::DisconnectPeer(peer)` even when the peer that
+just disconnected was never in our active view, not only in the
+already-active case.
+
+Reason: when a peer's very first join/dial attempt fails - before it's ever
+been promoted into the active view - the unpatched code only updates
+HyParView's own passive-view/peer-data bookkeeping; it never tells `net.rs`
+that the connection attempt is over. `net.rs`'s own per-peer state
+(`PeerState::Pending { queue }`) is keyed separately from HyParView's
+active/passive views, and its redial gate is `if queue.is_empty() {
+queue_dial(...) }` - once that peer's `Pending` queue has a single message
+in it from the failed attempt, it can never be empty again, so `queue_dial`
+is never called for that peer for the rest of the process's life. Every
+later `join_peers`/rejoin attempt for that peer (including main.rs's own
+wall-clock-gap-triggered restarts) just silently appends to the stuck
+queue and does nothing.
+
+The already-active branch (`remove_active` -> `remove_active_by_index`'s
+`RemovalReason::ConnectionClosed` arm) already did this correctly - it was
+only the not-yet-active branch that was missing it.
+
+Confirmed as the root cause of a real incident (2026-08-22/23): after the
+host machine slept overnight, 4939 lost its gossip neighbors with
+4949/4950/nobody.news; 4949 and 4950 recovered a neighbor relationship with
+each other within hours, but neither ever recovered one with 4939, despite
+dozens of app-level rejoin attempts over 7+ hours (the existing
+wall-clock-gap sleep-detection fix, see main.rs, kept firing and kept being
+silently ineffective). Restarting each affected sidecar reset the actor's
+peer map and always cleared it - the strongest available evidence, since
+nothing short of a fresh `Gossip` actor ever did.
+
+Validated with a deterministic, non-networked unit test added directly in
+`hyparview.rs` (`proto::hyparview::chassis_patch_tests`) that drives
+`State::handle` directly: request a join, then feed back a
+`PeerDisconnected` for that same peer before it ever becomes active, and
+assert `OutEvent::DisconnectPeer` was emitted. Confirmed failing without
+this patch and passing with it (`cargo test --lib chassis_patch_tests` in
+this vendor directory).
+
+Root cause is upstream, in `iroh-gossip`. Not yet filed as an issue - draft
+it from this file's contents if/when asked to.
+
+Applied via `[patch.crates-io]` in `../Cargo.toml`. To drop this patch once
+upstream ships an equivalent fix: remove its line from the
+`[patch.crates-io]` block, delete `vendor/iroh-gossip-0.101.0/`, bump the
+`iroh-gossip`/`iroh-docs`/`iroh` versions, and confirm `cargo build` still
+resolves cleanly.

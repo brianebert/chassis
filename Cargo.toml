@@ -26,5 +26,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # spawn_blocking. Fixed at the source instead of patching every caller: the
 # function isolates itself on its own thread with a bounded wait. See
 # vendor/README-patch.md. Drop this once fixed upstream.
+#
+# Local mitigation for an iroh-gossip bug: hyparview.rs's
+# handle_connection_closed never told net.rs's own per-peer connection
+# bookkeeping that a peer's connection died, if that peer hadn't yet reached
+# the active view (e.g. its very first join/dial attempt failed) - leaving a
+# permanently-stuck redial gate for that peer for the rest of the process's
+# life, no matter how many times the application layer asks to rejoin it.
+# Confirmed root cause of a real incident (2026-08-22/23): sidecars isolated
+# after a sleep/wake cycle never recovered a gossip neighbor with one
+# specific peer, despite dozens of app-level rejoin attempts. See
+# vendor/README-patch.md. Drop this once fixed upstream.
 [patch.crates-io]
 netdev = { path = "vendor/netdev-0.45.0" }
+iroh-gossip = { path = "vendor/iroh-gossip-0.101.0" }
