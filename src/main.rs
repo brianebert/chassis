@@ -171,6 +171,7 @@ fn spawn_topics_watch_once(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
+    gossip: &Gossip,
     provider: &SharedProviderInfo,
     topics_watch: &SharedTopicsWatchConfig,
     namespace: &str,
@@ -193,6 +194,7 @@ fn spawn_topics_watch_once(
         store.clone(),
         endpoint.clone(),
         docs.clone(),
+        gossip.clone(),
         provider.clone(),
         namespace.to_string(),
         read_ticket,
@@ -594,7 +596,13 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .spawn();
     let provider: SharedProviderInfo = Arc::new(std::sync::RwLock::new(ProviderInfo::default()));
     let info = provider_snapshot(&provider);
-    spawn_provider_live_syncs(store.clone(), endpoint.clone(), docs.clone(), info.clone());
+    spawn_provider_live_syncs(
+        store.clone(),
+        endpoint.clone(),
+        docs.clone(),
+        gossip.clone(),
+        info.clone(),
+    );
     if info.doc_namespace.is_empty() {
         println!("document host ready with no known documents");
     } else {
@@ -639,6 +647,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
                 &store,
                 &endpoint,
                 &docs,
+                &gossip,
                 &provider,
                 &topics_watch,
                 directory_namespace,
@@ -670,6 +679,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
+            gossip.clone(),
             provider.clone(),
             topics_watch.clone(),
             namespace,
@@ -888,6 +898,7 @@ async fn watch_namespace_directory_command(
             receiver.store.clone(),
             receiver.endpoint.clone(),
             receiver.docs.clone(),
+            receiver.gossip.clone(),
             provider.clone(),
             directory_namespace,
             directory_ticket,
@@ -947,7 +958,7 @@ async fn start_receiver_node(repo_root: &Path) -> Result<ReceiverNode> {
         .context("spawning receiver Iroh docs protocol")?;
     let iroh_router = IrohRouter::builder(endpoint.clone())
         .accept(BLOBS_ALPN, BlobsProtocol::new(&store, None))
-        .accept(GOSSIP_ALPN, gossip)
+        .accept(GOSSIP_ALPN, gossip.clone())
         .accept(DOCS_ALPN, docs.clone())
         .spawn();
     Ok(ReceiverNode {
@@ -955,6 +966,7 @@ async fn start_receiver_node(repo_root: &Path) -> Result<ReceiverNode> {
         store,
         endpoint,
         docs,
+        gossip,
         iroh_router,
         _services_client: services_client,
     })
@@ -1927,6 +1939,7 @@ fn spawn_provider_live_syncs(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     provider: ProviderInfo,
 ) {
     for (namespace, document) in provider.doc_namespace {
@@ -1938,6 +1951,7 @@ fn spawn_provider_live_syncs(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
+            gossip.clone(),
             namespace,
             document.read_ticket,
             false,
@@ -1949,14 +1963,23 @@ fn spawn_provider_live_sync(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     namespace: String,
     ticket: String,
     skip_tss_hydration: bool,
 ) {
     let registry_namespace = namespace.clone();
     let handle = tokio::spawn(async move {
-        supervise_provider_live_sync(store, endpoint, docs, namespace, ticket, skip_tss_hydration)
-            .await;
+        supervise_provider_live_sync(
+            store,
+            endpoint,
+            docs,
+            gossip,
+            namespace,
+            ticket,
+            skip_tss_hydration,
+        )
+        .await;
     });
     sync_registry().register_task(registry_namespace, handle);
 }
@@ -1965,6 +1988,7 @@ async fn supervise_provider_live_sync(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     namespace: String,
     ticket_text: String,
     skip_tss_hydration: bool,
@@ -1975,6 +1999,7 @@ async fn supervise_provider_live_sync(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
+            gossip.clone(),
             namespace.clone(),
             ticket_text.clone(),
             skip_tss_hydration,
@@ -2045,16 +2070,23 @@ async fn run_provider_live_sync_once(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     namespace: String,
     ticket_text: String,
     skip_tss_hydration: bool,
 ) -> Result<()> {
     let ticket = DocTicket::from_str(&ticket_text).context("parsing provider sync doc ticket")?;
+    let namespace_id = ticket.capability.id();
     let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
     let provider_addrs = ticket.nodes.clone();
     if provider_ids.is_empty() {
         anyhow::bail!("provider sync doc ticket has no provider nodes");
     }
+    // Whether any *other* endpoint is even expected to be reachable for this
+    // namespace - a namespace this sidecar is the sole provider of should
+    // never trip the zero-neighbor check below, since zero is its normal
+    // steady state.
+    let expects_peers = provider_ids.iter().any(|&id| id != endpoint.id());
     let is_write_ticket = matches!(ticket.capability, Capability::Write(_));
     let doc = docs
         .import(ticket)
@@ -2094,6 +2126,15 @@ async fn run_provider_live_sync_once(
     // `start_sync`) via returning `Err` here and letting
     // `supervise_provider_live_sync` restart this task actually recovers.
     let mut last_tick_wall_clock = SystemTime::now();
+    // Consecutive periodic ticks (each ~60s apart) this namespace's gossip
+    // topic has reported zero neighbors while peers are expected. Wall-clock
+    // gap detection above only fires when a sleep/wake cycle is the known
+    // cause; this catches isolation with no such cause (e.g. the namespace's
+    // active-view membership got wedged some other way) that would otherwise
+    // sit silently until a human notices. Requires two consecutive misses
+    // (~120s) before acting, to avoid restarting on a single transient
+    // mesh-reshuffle sample.
+    let mut empty_neighbor_ticks: u32 = 0;
     loop {
         tokio::select! {
             event = events.next() => {
@@ -2198,6 +2239,32 @@ async fn run_provider_live_sync_once(
                         "wall-clock gap of {}s since last resync tick for {namespace} (expected ~60s) - probably a system sleep/wake cycle, restarting live sync to force fresh connections",
                         elapsed.as_secs()
                     );
+                }
+                if expects_peers {
+                    match current_gossip_neighbors(&gossip, namespace_id).await {
+                        Ok(neighbors) if neighbors.is_empty() => {
+                            empty_neighbor_ticks += 1;
+                            eprintln!(
+                                "{} provider live sync found zero gossip neighbors for {namespace} ({empty_neighbor_ticks} consecutive tick(s))",
+                                unix_now_ms()
+                            );
+                            if empty_neighbor_ticks >= 2 {
+                                anyhow::bail!(
+                                    "{namespace} has had zero gossip neighbors for {empty_neighbor_ticks} consecutive resync ticks - forcing live sync restart"
+                                );
+                            }
+                        }
+                        Ok(_) => empty_neighbor_ticks = 0,
+                        Err(error) => {
+                            // Don't let a failed *check* masquerade as either
+                            // signal - leave the counter as-is and try again
+                            // next tick.
+                            eprintln!(
+                                "{} provider live sync neighbor check failed for {namespace}: {error:?}",
+                                unix_now_ms()
+                            );
+                        }
+                    }
                 }
                 record_doc_resync();
                 println!(
@@ -2387,6 +2454,7 @@ async fn supervise_namespace_directory(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     provider: SharedProviderInfo,
     directory_namespace: String,
     directory_ticket: String,
@@ -2398,6 +2466,7 @@ async fn supervise_namespace_directory(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
+            gossip.clone(),
             provider.clone(),
             directory_namespace.clone(),
             directory_ticket.clone(),
@@ -2431,6 +2500,7 @@ async fn run_namespace_directory_watch_once(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     provider: SharedProviderInfo,
     directory_namespace: String,
     directory_ticket: String,
@@ -2465,6 +2535,7 @@ async fn run_namespace_directory_watch_once(
             &store,
             &endpoint,
             &docs,
+            &gossip,
             &provider,
             &provider_ids,
             &key_prefix,
@@ -2496,6 +2567,7 @@ async fn run_namespace_directory_watch_once(
             &store,
             &endpoint,
             &docs,
+            &gossip,
             &provider,
             &provider_ids,
             &key_prefix,
@@ -2519,6 +2591,7 @@ async fn handle_directory_entry(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
+    gossip: &Gossip,
     provider: &SharedProviderInfo,
     directory_provider_ids: &[iroh::EndpointId],
     key_prefix: &str,
@@ -2619,6 +2692,7 @@ async fn handle_directory_entry(
         store.clone(),
         endpoint.clone(),
         docs.clone(),
+        gossip.clone(),
         discovered.namespace,
         sync_ticket,
         true,
@@ -2687,6 +2761,7 @@ async fn supervise_apps_directory(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     provider: SharedProviderInfo,
     topics_watch: SharedTopicsWatchConfig,
     root_namespace: iroh_docs::NamespaceId,
@@ -2698,6 +2773,7 @@ async fn supervise_apps_directory(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
+            gossip.clone(),
             provider.clone(),
             topics_watch.clone(),
             root_namespace,
@@ -2724,6 +2800,7 @@ async fn run_apps_directory_watch_once(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     provider: SharedProviderInfo,
     topics_watch: SharedTopicsWatchConfig,
     root_namespace: iroh_docs::NamespaceId,
@@ -2753,6 +2830,7 @@ async fn run_apps_directory_watch_once(
             &store,
             &endpoint,
             &docs,
+            &gossip,
             &provider,
             &topics_watch,
             &provider_ids,
@@ -2784,6 +2862,7 @@ async fn run_apps_directory_watch_once(
             &store,
             &endpoint,
             &docs,
+            &gossip,
             &provider,
             &topics_watch,
             &provider_ids,
@@ -2803,6 +2882,7 @@ async fn handle_apps_directory_entry(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
+    gossip: &Gossip,
     provider: &SharedProviderInfo,
     topics_watch: &SharedTopicsWatchConfig,
     directory_provider_ids: &[iroh::EndpointId],
@@ -2910,6 +2990,7 @@ async fn handle_apps_directory_entry(
         store.clone(),
         endpoint.clone(),
         docs.clone(),
+        gossip.clone(),
         discovered.namespace.clone(),
         discovered.read_ticket.clone(),
         false,
@@ -2918,6 +2999,7 @@ async fn handle_apps_directory_entry(
         store,
         endpoint,
         docs,
+        gossip,
         provider,
         topics_watch,
         &discovered.namespace,
@@ -3534,7 +3616,8 @@ async fn handle_empty_host_request(
 
     if method == "POST" && path == "/import" {
         let response =
-            import_provider_document_ticket(&store, &endpoint, &docs, &provider, &body).await;
+            import_provider_document_ticket(&store, &endpoint, &docs, &gossip, &provider, &body)
+                .await;
         return match response {
             Ok(location) => write_async_redirect(&mut stream, &location).await,
             Err(error) => {
@@ -4309,9 +4392,10 @@ struct NeighborsResponse {
 // (rather than `joined()`, which would hang forever if we're isolated - the
 // exact case this endpoint exists to reveal) lets that seed burst land
 // before we read the result back out.
-async fn handle_generic_neighbors(gossip: &Gossip, namespace_text: &str) -> Result<Vec<u8>> {
-    let namespace =
-        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+async fn current_gossip_neighbors(
+    gossip: &Gossip,
+    namespace: iroh_docs::NamespaceId,
+) -> Result<Vec<EndpointId>> {
     let topic_id = TopicId::from(namespace.to_bytes());
     let mut topic = gossip
         .subscribe(topic_id, Vec::new())
@@ -4326,7 +4410,17 @@ async fn handle_generic_neighbors(gossip: &Gossip, namespace_text: &str) -> Resu
         // within the timeout, which is as close to "caught up" as a purely
         // local, no-network-I/O event replay gets.
     }
-    let neighbors = topic.neighbors().map(|id| id.to_string()).collect();
+    Ok(topic.neighbors().collect())
+}
+
+async fn handle_generic_neighbors(gossip: &Gossip, namespace_text: &str) -> Result<Vec<u8>> {
+    let namespace =
+        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+    let neighbors = current_gossip_neighbors(gossip, namespace)
+        .await?
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect();
     serde_json::to_vec_pretty(&NeighborsResponse {
         namespace: namespace.to_string(),
         neighbors,
@@ -4813,6 +4907,7 @@ async fn import_provider_document_ticket(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
+    gossip: &Gossip,
     provider: &SharedProviderInfo,
     body: &[u8],
 ) -> Result<String> {
@@ -4892,6 +4987,7 @@ async fn import_provider_document_ticket(
         store.clone(),
         endpoint.clone(),
         docs.clone(),
+        gossip.clone(),
         namespace.clone(),
         read_ticket,
         skip_shape_detection,
@@ -5830,6 +5926,7 @@ struct ReceiverNode {
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     iroh_router: iroh::protocol::Router,
     _services_client: Option<iroh_services::Client>,
 }
