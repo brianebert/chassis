@@ -42,9 +42,9 @@ never waits on it, unlike the earlier `spawn_blocking`-based version of
 this patch, which could make a graceful `kill -INT` restart itself hang
 for a chosen duration once a hang had occurred.
 
-Root cause is upstream, in `netdev` (draft issue on file, originally aimed
-at `netwatch` before this fix moved to the more precise location - update
-before filing). This is a local mitigation until that's fixed there.
+Root cause is upstream, in `netdev`. Draft issue at
+`vendor/upstream-issues/netdev-wifi-transmit-rate-hang.md`, not yet filed.
+This is a local mitigation until that's fixed there.
 
 Applied via `[patch.crates-io]` in `../Cargo.toml`. To drop this patch once
 upstream ships an equivalent fix: remove its line from the
@@ -93,8 +93,8 @@ assert `OutEvent::DisconnectPeer` was emitted. Confirmed failing without
 this patch and passing with it (`cargo test --lib chassis_patch_tests` in
 this vendor directory).
 
-Root cause is upstream, in `iroh-gossip`. Not yet filed as an issue - draft
-it from this file's contents if/when asked to.
+Root cause is upstream, in `iroh-gossip`. Draft issue at
+`vendor/upstream-issues/iroh-gossip-hyparview-disconnect.md`, not yet filed.
 
 Applied via `[patch.crates-io]` in `../Cargo.toml`. To drop this patch once
 upstream ships an equivalent fix: remove its line from the
