@@ -52,6 +52,8 @@ const WATCH_TOPICS_ENV: &str = "BOTTOM_UP_WATCH_TOPICS";
 const ROOT_TICKET_ENV: &str = "BOTTOM_UP_ROOT_TICKET";
 const APPS_KEY_PREFIX: &str = "apps/";
 const TOPICS_KEY_PREFIX: &str = "topics/";
+const PRESENCE_KEY_PREFIX: &str = "presence/";
+const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_HOST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const HOST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -152,6 +154,59 @@ fn update_provider<R>(provider: &SharedProviderInfo, f: impl FnOnce(&mut Provide
     f(&mut provider.write().expect("provider lock poisoned"))
 }
 
+/// EndpointIds of other sidecars seen in the root document's `presence/`
+/// prefix (see `supervise_presence`). Used as a fallback bootstrap source for
+/// every namespace's own live-sync task, alongside whatever a namespace's own
+/// DocTicket embeds - critical for a namespace's own origin sidecar, whose
+/// stored ticket can end up listing no one but itself (self-fetched via
+/// `/import`, see vendor/README-patch.md's iroh-gossip incident writeup),
+/// leaving it with no other way to learn a real peer address to dial after a
+/// restart. Empty and never populated when `BOTTOM_UP_ROOT_TICKET` isn't set
+/// - purely additive, doesn't change behavior for a sidecar not opted into
+/// the root document.
+///
+/// Deliberately no time-based staleness cutoff: an EndpointId doesn't expire
+/// just because its heartbeat is old, and a node's own liveness is exactly as
+/// verifiable as an actual dial attempt makes it, not as guessable as "how
+/// long ago was the last write replicated to me" - the latter conflates "this
+/// peer is gone" with "the channel this data travels over is itself stalled"
+/// (confirmed as the actual situation in a real incident: the root
+/// document's own gossip mesh went quiet for over an hour while every
+/// still-alive peer's entry sat frozen, un-refreshed, well past any
+/// reasonable fixed cutoff). Instead: `candidates` holds every id currently
+/// believed reachable (with the `last_seen_ms` last read for it, used only to
+/// detect a genuinely newer heartbeat); `failed_at` holds ids a real dial
+/// attempt has already failed against, keyed by the `last_seen_ms` value that
+/// attempt was made against - suppressing re-offering that *exact* stale
+/// belief as a candidate again, without permanently blacklisting the id, so
+/// a later, strictly newer heartbeat (real evidence the peer is back) lifts
+/// the suppression on its own.
+#[derive(Default)]
+struct PresenceState {
+    candidates: HashMap<EndpointId, u64>,
+    failed_at: HashMap<EndpointId, u64>,
+}
+
+type SharedPresencePeers = Arc<std::sync::RwLock<PresenceState>>;
+
+/// Removes `id` from the presence candidate list after a real dial attempt
+/// against it has failed, recording the exact `last_seen_ms` value that
+/// attempt was made against so a later, strictly newer heartbeat for the same
+/// id can lift the suppression (see `PresenceState`, `run_presence_once`).
+/// A no-op if `id` isn't currently a presence candidate at all (e.g. it came
+/// from the namespace's own ticket instead).
+fn mark_presence_dial_failed(presence_peers: &SharedPresencePeers, id: EndpointId) {
+    let mut state = presence_peers.write().expect("presence peers lock poisoned");
+    if let Some(last_seen_ms) = state.candidates.remove(&id) {
+        state.failed_at.insert(id, last_seen_ms);
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PresenceEntry {
+    last_seen_ms: u64,
+}
+
 /// Namespaces named in `BOTTOM_UP_WATCH_TOPICS` (`targets`) whose topics/
 /// directory watch should be spawned the moment the namespace becomes known
 /// - whichever happens first: it's already in `ProviderInfo` at startup (a
@@ -172,6 +227,7 @@ fn spawn_topics_watch_once(
     endpoint: &Endpoint,
     docs: &Docs,
     gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
     topics_watch: &SharedTopicsWatchConfig,
     namespace: &str,
@@ -195,6 +251,7 @@ fn spawn_topics_watch_once(
         endpoint.clone(),
         docs.clone(),
         gossip.clone(),
+        presence_peers.clone(),
         provider.clone(),
         namespace.to_string(),
         read_ticket,
@@ -596,11 +653,16 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .spawn();
     let provider: SharedProviderInfo = Arc::new(std::sync::RwLock::new(ProviderInfo::default()));
     let info = provider_snapshot(&provider);
+    // Empty until (and unless) BOTTOM_UP_ROOT_TICKET is set and
+    // spawn_presence below starts populating it - purely additive, doesn't
+    // change behavior for a sidecar not opted into the root document.
+    let presence_peers: SharedPresencePeers = Arc::new(std::sync::RwLock::new(PresenceState::default()));
     spawn_provider_live_syncs(
         store.clone(),
         endpoint.clone(),
         docs.clone(),
         gossip.clone(),
+        presence_peers.clone(),
         info.clone(),
     );
     if info.doc_namespace.is_empty() {
@@ -648,6 +710,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
                 &endpoint,
                 &docs,
                 &gossip,
+                &presence_peers,
                 &provider,
                 &topics_watch,
                 directory_namespace,
@@ -668,9 +731,10 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             DocTicket::from_str(&root_ticket_text).context("parsing BOTTOM_UP_ROOT_TICKET")?;
         let root_can_write = matches!(root_ticket.capability, Capability::Write(_));
         let namespace = root_ticket.capability.id();
+        let root_provider_ids = root_ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
         let root_doc = docs.import(root_ticket).await.context("joining root document")?;
         root_doc
-            .start_sync(refreshed_sync_peers(&endpoint, &[]).await)
+            .start_sync(refreshed_sync_peers(&endpoint, &[], None).await)
             .await
             .context("starting root document sync")?;
         root_namespace = Some(namespace);
@@ -680,15 +744,39 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             endpoint.clone(),
             docs.clone(),
             gossip.clone(),
+            presence_peers.clone(),
             provider.clone(),
             topics_watch.clone(),
             namespace,
             root_ticket_text,
         ));
+        // Opt-in bootstrap-peer registry: publishes this sidecar's own
+        // liveness into the root document and keeps presence_peers refreshed
+        // with every other id seen there. See merged_peer_addrs and
+        // vendor/README-patch.md's iroh-gossip incident writeup for why a
+        // namespace's own ticket alone isn't always enough for that
+        // namespace's origin sidecar to bootstrap a reconnect from.
+        spawn_presence(
+            store.clone(),
+            endpoint.clone(),
+            docs.clone(),
+            namespace,
+            root_provider_ids,
+            presence_peers.clone(),
+        );
     }
     println!("presenting documents at http://{listen}/");
-    serve_empty_host_until_ctrl_c(store, provider, root_namespace, endpoint, docs, gossip, listen)
-        .await?;
+    serve_empty_host_until_ctrl_c(
+        store,
+        provider,
+        root_namespace,
+        endpoint,
+        docs,
+        gossip,
+        presence_peers,
+        listen,
+    )
+    .await?;
     iroh_router.shutdown().await?;
     Ok(())
 }
@@ -899,6 +987,9 @@ async fn watch_namespace_directory_command(
             receiver.endpoint.clone(),
             receiver.docs.clone(),
             receiver.gossip.clone(),
+            // This standalone CLI watcher has no root document/presence
+            // registry of its own - always empty, purely a no-op fallback.
+            Arc::new(std::sync::RwLock::new(PresenceState::default())),
             provider.clone(),
             directory_namespace,
             directory_ticket,
@@ -1940,6 +2031,7 @@ fn spawn_provider_live_syncs(
     endpoint: Endpoint,
     docs: Docs,
     gossip: Gossip,
+    presence_peers: SharedPresencePeers,
     provider: ProviderInfo,
 ) {
     for (namespace, document) in provider.doc_namespace {
@@ -1952,6 +2044,7 @@ fn spawn_provider_live_syncs(
             endpoint.clone(),
             docs.clone(),
             gossip.clone(),
+            presence_peers.clone(),
             namespace,
             document.read_ticket,
             false,
@@ -1964,6 +2057,7 @@ fn spawn_provider_live_sync(
     endpoint: Endpoint,
     docs: Docs,
     gossip: Gossip,
+    presence_peers: SharedPresencePeers,
     namespace: String,
     ticket: String,
     skip_tss_hydration: bool,
@@ -1975,6 +2069,7 @@ fn spawn_provider_live_sync(
             endpoint,
             docs,
             gossip,
+            presence_peers,
             namespace,
             ticket,
             skip_tss_hydration,
@@ -1989,6 +2084,7 @@ async fn supervise_provider_live_sync(
     endpoint: Endpoint,
     docs: Docs,
     gossip: Gossip,
+    presence_peers: SharedPresencePeers,
     namespace: String,
     ticket_text: String,
     skip_tss_hydration: bool,
@@ -2000,6 +2096,7 @@ async fn supervise_provider_live_sync(
             endpoint.clone(),
             docs.clone(),
             gossip.clone(),
+            presence_peers.clone(),
             namespace.clone(),
             ticket_text.clone(),
             skip_tss_hydration,
@@ -2022,6 +2119,7 @@ async fn supervise_provider_live_sync(
 async fn refreshed_sync_peers(
     endpoint: &Endpoint,
     ticket_peers: &[EndpointAddr],
+    presence_peers: Option<&SharedPresencePeers>,
 ) -> Vec<EndpointAddr> {
     let mut by_id = BTreeMap::new();
     for peer in ticket_peers {
@@ -2050,10 +2148,16 @@ async fn refreshed_sync_peers(
             Ok(Err(error)) => {
                 record_docs_alpn_failure();
                 eprintln!("sync peer {} docs ALPN dial failed: {error:?}", peer.id);
+                if let Some(presence_peers) = presence_peers {
+                    mark_presence_dial_failed(presence_peers, peer.id);
+                }
             }
             Err(_) => {
                 record_docs_alpn_timeout();
                 eprintln!("sync peer {} docs ALPN dial timed out", peer.id);
+                if let Some(presence_peers) = presence_peers {
+                    mark_presence_dial_failed(presence_peers, peer.id);
+                }
             }
         }
         if let Some(info) = endpoint.remote_info(peer.id).await {
@@ -2066,11 +2170,179 @@ async fn refreshed_sync_peers(
     by_id.into_values().collect()
 }
 
+/// Combines a namespace's own ticket-embedded providers with whatever this
+/// process currently knows via the root document's `presence/` prefix,
+/// deduplicated by id. Presence-derived peers carry no address hints (just
+/// like `refreshed_sync_peers`'s own fallback for an unknown peer) - `Docs`
+/// discovery/relay resolves them by id, the same path already proven for
+/// `refreshed_sync_peers`'s existing address-less `EndpointAddr::new` case.
+fn merged_peer_addrs(
+    ticket_addrs: &[EndpointAddr],
+    presence_peers: &SharedPresencePeers,
+    self_id: EndpointId,
+) -> Vec<EndpointAddr> {
+    let mut addrs = ticket_addrs.to_vec();
+    let known_ids: HashSet<EndpointId> = addrs.iter().map(|addr| addr.id).collect();
+    let candidates: Vec<EndpointId> = presence_peers
+        .read()
+        .expect("presence peers lock poisoned")
+        .candidates
+        .keys()
+        .copied()
+        .collect();
+    for id in candidates {
+        if id != self_id && !known_ids.contains(&id) {
+            addrs.push(EndpointAddr::new(id));
+        }
+    }
+    addrs
+}
+
+fn spawn_presence(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    root_namespace: iroh_docs::NamespaceId,
+    root_provider_ids: Vec<EndpointId>,
+    presence_peers: SharedPresencePeers,
+) {
+    tokio::spawn(supervise_presence(
+        store,
+        endpoint,
+        docs,
+        root_namespace,
+        root_provider_ids,
+        presence_peers,
+    ));
+}
+
+async fn supervise_presence(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    root_namespace: iroh_docs::NamespaceId,
+    root_provider_ids: Vec<EndpointId>,
+    presence_peers: SharedPresencePeers,
+) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match run_presence_once(
+            &store,
+            &endpoint,
+            &docs,
+            root_namespace,
+            &root_provider_ids,
+            &presence_peers,
+        )
+        .await
+        {
+            Ok(()) => eprintln!("presence heartbeat ended unexpectedly"),
+            Err(error) => eprintln!("presence heartbeat stopped: {error:?}"),
+        }
+        eprintln!("presence heartbeat restarting in {}s", delay.as_secs());
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+/// Publishes this sidecar's own liveness into the root document's
+/// `presence/<endpoint-id>` on a timer, and merges every other id seen there
+/// into `presence_peers` (see `PresenceState` for why this is a merge, never
+/// a wholesale replace, and carries no time-based staleness cutoff). The root
+/// document is deliberately the source for this instead of any individual
+/// namespace's own ticket: every sidecar rejoins it reliably on restart
+/// (its ticket comes from `BOTTOM_UP_ROOT_TICKET`, minted once and never
+/// self-reimported), unlike a namespace's own ticket, which for that
+/// namespace's origin sidecar can end up self-referential and useless for
+/// bootstrapping (see `merged_peer_addrs`, `vendor/README-patch.md`).
+async fn run_presence_once(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    root_namespace: iroh_docs::NamespaceId,
+    root_provider_ids: &[EndpointId],
+    presence_peers: &SharedPresencePeers,
+) -> Result<()> {
+    let root_doc = docs
+        .open(root_namespace)
+        .await
+        .context("opening root document for presence")?
+        .context("root document is not local")?;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author for presence heartbeat")?;
+    let self_id = endpoint.id();
+    let mut ticker = tokio::time::interval(PRESENCE_HEARTBEAT_INTERVAL);
+    loop {
+        ticker.tick().await;
+        let entry = PresenceEntry {
+            last_seen_ms: unix_now_ms(),
+        };
+        root_doc
+            .set_bytes(
+                author,
+                format!("{PRESENCE_KEY_PREFIX}{self_id}"),
+                serde_json::to_vec(&entry).context("encoding presence entry")?,
+            )
+            .await
+            .context("writing presence heartbeat")?;
+        let entries = root_doc
+            .get_many(Query::single_latest_per_key().key_prefix(PRESENCE_KEY_PREFIX))
+            .await
+            .context("listing presence entries")?;
+        tokio::pin!(entries);
+        while let Some(entry) = entries.next().await {
+            let Ok(entry) = entry else { continue };
+            let Some(id_text) = entry
+                .key()
+                .strip_prefix(PRESENCE_KEY_PREFIX.as_bytes())
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            else {
+                continue;
+            };
+            let Ok(id) = EndpointId::from_str(id_text) else {
+                continue;
+            };
+            if id == self_id {
+                continue;
+            }
+            // Content isn't fetched from a real peer for every other entry
+            // on every tick - ensure_local is a no-op once this process has
+            // seen a given id's entry once (root-doc sync already replicates
+            // it reactively), and a not-yet-fetched entry just isn't merged
+            // in yet rather than treated as fatal.
+            if ensure_local(store, endpoint, root_provider_ids, entry.content_hash())
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let Ok(bytes) = store.get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_slice::<PresenceEntry>(&bytes) else {
+                continue;
+            };
+            let mut state = presence_peers.write().expect("presence peers lock poisoned");
+            // A dial against this exact heartbeat already failed and nothing
+            // newer has shown up since - stay suppressed rather than
+            // immediately re-offering the same stale belief again next tick.
+            if state.failed_at.get(&id).is_some_and(|&failed_at| parsed.last_seen_ms <= failed_at)
+            {
+                continue;
+            }
+            state.candidates.insert(id, parsed.last_seen_ms);
+        }
+    }
+}
+
 async fn run_provider_live_sync_once(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
     gossip: Gossip,
+    presence_peers: SharedPresencePeers,
     namespace: String,
     ticket_text: String,
     skip_tss_hydration: bool,
@@ -2082,19 +2354,21 @@ async fn run_provider_live_sync_once(
     if provider_ids.is_empty() {
         anyhow::bail!("provider sync doc ticket has no provider nodes");
     }
-    // Whether any *other* endpoint is even expected to be reachable for this
-    // namespace - a namespace this sidecar is the sole provider of should
-    // never trip the zero-neighbor check below, since zero is its normal
-    // steady state.
-    let expects_peers = provider_ids.iter().any(|&id| id != endpoint.id());
     let is_write_ticket = matches!(ticket.capability, Capability::Write(_));
     let doc = docs
         .import(ticket)
         .await
         .context("joining provider live sync doc ticket")?;
-    doc.start_sync(refreshed_sync_peers(&endpoint, &provider_addrs).await)
-        .await
-        .context("starting provider live sync with ticket providers")?;
+    doc.start_sync(
+        refreshed_sync_peers(
+            &endpoint,
+            &merged_peer_addrs(&provider_addrs, &presence_peers, endpoint.id()),
+            Some(&presence_peers),
+        )
+        .await,
+    )
+    .await
+    .context("starting provider live sync with ticket providers")?;
     sync_provider_doc_current_entries(
         &store,
         &endpoint,
@@ -2240,6 +2514,15 @@ async fn run_provider_live_sync_once(
                         elapsed.as_secs()
                     );
                 }
+                let tick_peer_addrs =
+                    merged_peer_addrs(&provider_addrs, &presence_peers, endpoint.id());
+                // Recomputed every tick, not just once at start: presence_peers
+                // fills in gradually (the heartbeat task needs its own first
+                // tick to populate it), so a namespace whose own ticket lists
+                // no one but itself can still gain a real peer to check
+                // against once presence catches up, without waiting for a
+                // full task restart.
+                let expects_peers = tick_peer_addrs.iter().any(|addr| addr.id != endpoint.id());
                 if expects_peers {
                     match current_gossip_neighbors(&gossip, namespace_id).await {
                         Ok(neighbors) if neighbors.is_empty() => {
@@ -2272,7 +2555,10 @@ async fn run_provider_live_sync_once(
                     unix_now_ms()
                 );
                 if let Err(error) = doc
-                    .start_sync(refreshed_sync_peers(&endpoint, &provider_addrs).await)
+                    .start_sync(
+                        refreshed_sync_peers(&endpoint, &tick_peer_addrs, Some(&presence_peers))
+                            .await,
+                    )
                     .await
                 {
                     eprintln!(
@@ -2455,6 +2741,7 @@ async fn supervise_namespace_directory(
     endpoint: Endpoint,
     docs: Docs,
     gossip: Gossip,
+    presence_peers: SharedPresencePeers,
     provider: SharedProviderInfo,
     directory_namespace: String,
     directory_ticket: String,
@@ -2467,6 +2754,7 @@ async fn supervise_namespace_directory(
             endpoint.clone(),
             docs.clone(),
             gossip.clone(),
+            presence_peers.clone(),
             provider.clone(),
             directory_namespace.clone(),
             directory_ticket.clone(),
@@ -2501,6 +2789,7 @@ async fn run_namespace_directory_watch_once(
     endpoint: Endpoint,
     docs: Docs,
     gossip: Gossip,
+    presence_peers: SharedPresencePeers,
     provider: SharedProviderInfo,
     directory_namespace: String,
     directory_ticket: String,
@@ -2514,7 +2803,7 @@ async fn run_namespace_directory_watch_once(
         .import(ticket)
         .await
         .context("joining namespace directory doc ticket")?;
-    doc.start_sync(refreshed_sync_peers(&endpoint, &provider_addrs).await)
+    doc.start_sync(refreshed_sync_peers(&endpoint, &provider_addrs, Some(&presence_peers)).await)
         .await
         .context("starting namespace directory doc sync")?;
     println!("namespace directory watch subscribed to {directory_namespace}/{key_prefix}");
@@ -2536,6 +2825,7 @@ async fn run_namespace_directory_watch_once(
             &endpoint,
             &docs,
             &gossip,
+            &presence_peers,
             &provider,
             &provider_ids,
             &key_prefix,
@@ -2568,6 +2858,7 @@ async fn run_namespace_directory_watch_once(
             &endpoint,
             &docs,
             &gossip,
+            &presence_peers,
             &provider,
             &provider_ids,
             &key_prefix,
@@ -2592,6 +2883,7 @@ async fn handle_directory_entry(
     endpoint: &Endpoint,
     docs: &Docs,
     gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
     directory_provider_ids: &[iroh::EndpointId],
     key_prefix: &str,
@@ -2693,6 +2985,7 @@ async fn handle_directory_entry(
         endpoint.clone(),
         docs.clone(),
         gossip.clone(),
+        presence_peers.clone(),
         discovered.namespace,
         sync_ticket,
         true,
@@ -2762,6 +3055,7 @@ async fn supervise_apps_directory(
     endpoint: Endpoint,
     docs: Docs,
     gossip: Gossip,
+    presence_peers: SharedPresencePeers,
     provider: SharedProviderInfo,
     topics_watch: SharedTopicsWatchConfig,
     root_namespace: iroh_docs::NamespaceId,
@@ -2774,6 +3068,7 @@ async fn supervise_apps_directory(
             endpoint.clone(),
             docs.clone(),
             gossip.clone(),
+            presence_peers.clone(),
             provider.clone(),
             topics_watch.clone(),
             root_namespace,
@@ -2801,6 +3096,7 @@ async fn run_apps_directory_watch_once(
     endpoint: Endpoint,
     docs: Docs,
     gossip: Gossip,
+    presence_peers: SharedPresencePeers,
     provider: SharedProviderInfo,
     topics_watch: SharedTopicsWatchConfig,
     root_namespace: iroh_docs::NamespaceId,
@@ -2813,7 +3109,7 @@ async fn run_apps_directory_watch_once(
         .import(ticket)
         .await
         .context("joining root document")?;
-    doc.start_sync(refreshed_sync_peers(&endpoint, &provider_addrs).await)
+    doc.start_sync(refreshed_sync_peers(&endpoint, &provider_addrs, Some(&presence_peers)).await)
         .await
         .context("starting root document sync")?;
     println!("apps directory watch subscribed to {root_namespace}/{APPS_KEY_PREFIX}");
@@ -2831,6 +3127,7 @@ async fn run_apps_directory_watch_once(
             &endpoint,
             &docs,
             &gossip,
+            &presence_peers,
             &provider,
             &topics_watch,
             &provider_ids,
@@ -2863,6 +3160,7 @@ async fn run_apps_directory_watch_once(
             &endpoint,
             &docs,
             &gossip,
+            &presence_peers,
             &provider,
             &topics_watch,
             &provider_ids,
@@ -2883,6 +3181,7 @@ async fn handle_apps_directory_entry(
     endpoint: &Endpoint,
     docs: &Docs,
     gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
     topics_watch: &SharedTopicsWatchConfig,
     directory_provider_ids: &[iroh::EndpointId],
@@ -2991,6 +3290,7 @@ async fn handle_apps_directory_entry(
         endpoint.clone(),
         docs.clone(),
         gossip.clone(),
+        presence_peers.clone(),
         discovered.namespace.clone(),
         discovered.read_ticket.clone(),
         false,
@@ -3000,6 +3300,7 @@ async fn handle_apps_directory_entry(
         endpoint,
         docs,
         gossip,
+        presence_peers,
         provider,
         topics_watch,
         &discovered.namespace,
@@ -3484,6 +3785,7 @@ async fn serve_empty_host_until_ctrl_c(
     endpoint: Endpoint,
     docs: Docs,
     gossip: Gossip,
+    presence_peers: SharedPresencePeers,
     listen: &'static str,
 ) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(listen)
@@ -3504,6 +3806,7 @@ async fn serve_empty_host_until_ctrl_c(
                 let request_endpoint = endpoint.clone();
                 let request_docs = docs.clone();
                 let request_gossip = gossip.clone();
+                let request_presence_peers = presence_peers.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     match timeout(
@@ -3515,6 +3818,7 @@ async fn serve_empty_host_until_ctrl_c(
                             request_endpoint,
                             request_docs,
                             request_gossip,
+                            request_presence_peers,
                             stream,
                         ),
                     )
@@ -3542,6 +3846,7 @@ async fn handle_empty_host_request(
     endpoint: Endpoint,
     docs: Docs,
     gossip: Gossip,
+    presence_peers: SharedPresencePeers,
     stream: tokio::net::TcpStream,
 ) -> Result<()> {
     let mut reader = TokioBufReader::new(stream);
@@ -3615,9 +3920,16 @@ async fn handle_empty_host_request(
     }
 
     if method == "POST" && path == "/import" {
-        let response =
-            import_provider_document_ticket(&store, &endpoint, &docs, &gossip, &provider, &body)
-                .await;
+        let response = import_provider_document_ticket(
+            &store,
+            &endpoint,
+            &docs,
+            &gossip,
+            &presence_peers,
+            &provider,
+            &body,
+        )
+        .await;
         return match response {
             Ok(location) => write_async_redirect(&mut stream, &location).await,
             Err(error) => {
@@ -4908,6 +5220,7 @@ async fn import_provider_document_ticket(
     endpoint: &Endpoint,
     docs: &Docs,
     gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
     body: &[u8],
 ) -> Result<String> {
@@ -4988,6 +5301,7 @@ async fn import_provider_document_ticket(
         endpoint.clone(),
         docs.clone(),
         gossip.clone(),
+        presence_peers.clone(),
         namespace.clone(),
         read_ticket,
         skip_shape_detection,
