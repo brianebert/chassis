@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::ErrorKind,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
@@ -4219,6 +4219,7 @@ async fn handle_empty_host_request(
         let prefix = query_value(&query, "prefix").unwrap_or_default();
         let inline = query_value(&query, "inline").is_some();
         let after = query_value(&query, "after");
+        let last = query_value(&query, "last").and_then(|v| v.parse::<usize>().ok());
         let response = handle_generic_doc_list(
             &store,
             &endpoint,
@@ -4228,6 +4229,7 @@ async fn handle_empty_host_request(
             &prefix,
             inline,
             after.as_deref(),
+            last,
         )
         .await;
         return match response {
@@ -4913,6 +4915,7 @@ async fn handle_generic_doc_list(
     prefix: &str,
     inline: bool,
     after: Option<&str>,
+    last: Option<usize>,
 ) -> Result<Vec<u8>> {
     let namespace =
         iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
@@ -4927,13 +4930,30 @@ async fn handle_generic_doc_list(
     let query = Query::single_latest_per_key().key_prefix(prefix).build();
     let entries = doc.get_many(query).await.context("listing doc entries")?;
     tokio::pin!(entries);
-    let mut results = Vec::new();
     let after = after.map(str::as_bytes);
+    // `last` keeps only the newest N matching entries. Walking the whole
+    // ascending stream to find them is cheap - it's local index metadata,
+    // not per-message content - but the `inline` hydration below (an
+    // on-demand blob fetch for anything not already local) is not, so a
+    // ring buffer here is what actually matters: entries that fall out the
+    // front are dropped before that expensive step ever runs on them.
+    // Without this, opening a large topic like chat's `general` pulls and
+    // hydrates its entire history on every fresh page load.
+    let mut kept: VecDeque<_> = VecDeque::new();
     while let Some(entry) = entries.next().await {
         let entry = entry.context("reading doc entry")?;
         if after.is_some_and(|after| entry.key() <= after) {
             continue;
         }
+        kept.push_back(entry);
+        if let Some(last) = last {
+            if kept.len() > last {
+                kept.pop_front();
+            }
+        }
+    }
+    let mut results = Vec::with_capacity(kept.len());
+    for entry in kept {
         let hash = entry.content_hash();
         let content = if inline && entry.content_len() <= MAX_HOST_BODY_BYTES as u64 {
             match ensure_local(store, endpoint, provider_ids, hash).await {
@@ -5074,19 +5094,27 @@ async fn write_async_http_response(
     body: &[u8],
 ) -> Result<()> {
     record_http_response(status, body.len() as u64);
+    // JSON responses are always a live read of mutable doc/topic/neighbor
+    // state - never content-addressed like a blob/collection response is -
+    // so a browser must never reuse a cached copy across a reload.
+    let cache_control = if content_type == "application/json" {
+        "cache-control: no-store\r\n"
+    } else {
+        ""
+    };
     let headers = if status == "302 Found" {
         format!(
-            "HTTP/1.1 302 Found\r\nlocation: /tss/\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nlocation: /tss/\r\ncontent-type: {content_type}\r\n{cache_control}content-length: {}\r\nconnection: close\r\n\r\n",
             body.len()
         )
     } else if status == "303 See Other" {
         format!(
-            "HTTP/1.1 303 See Other\r\nlocation: /progress\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 303 See Other\r\nlocation: /progress\r\ncontent-type: {content_type}\r\n{cache_control}content-length: {}\r\nconnection: close\r\n\r\n",
             body.len()
         )
     } else {
         format!(
-            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n{cache_control}content-length: {}\r\nconnection: close\r\n\r\n",
             body.len()
         )
     };
@@ -5736,17 +5764,24 @@ fn write_http_response(
     content_type: &str,
     body: &[u8],
 ) -> Result<()> {
+    // See write_async_http_response's comment: JSON is always a live read
+    // of mutable state, never content-addressed, so it must never be cached.
+    let cache_control = if content_type == "application/json" {
+        "cache-control: no-store\r\n"
+    } else {
+        ""
+    };
     if status == "302 Found" {
         write!(
             stream,
-            "HTTP/1.1 302 Found\r\nlocation: /tss/\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nlocation: /tss/\r\ncontent-type: {content_type}\r\n{cache_control}content-length: {}\r\nconnection: close\r\n\r\n",
             body.len()
         )
         .context("writing redirect response headers")?;
     } else {
         write!(
             stream,
-            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n{cache_control}content-length: {}\r\nconnection: close\r\n\r\n",
             body.len()
         )
         .context("writing response headers")?;
