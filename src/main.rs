@@ -4207,7 +4207,7 @@ async fn handle_empty_host_request(
         .get(route_namespace)
         .and_then(|doc| doc.write_ticket.as_ref())
         .is_some();
-    let provider_ids = provider_ids_for_namespace(&info, route_namespace);
+    let provider_ids = provider_ids_for_namespace(&info, &presence_peers, route_namespace);
     if method == "POST" && is_document_edit_path(document_path) && can_write {
         let response =
             apply_host_document_edit(&store, &docs, route_namespace, document_path, &body).await;
@@ -5404,15 +5404,53 @@ async fn get_doc_entry_hash(doc: &iroh_docs::api::Doc, key: &'static str) -> Res
     Ok(entry.content_hash())
 }
 
-/// Provider node addresses known for a namespace, derived from its stored
-/// ticket. Used to fetch-on-demand blobs that aren't local yet.
-fn provider_ids_for_namespace(provider: &ProviderInfo, namespace: &str) -> Vec<iroh::EndpointId> {
-    provider
+/// Candidate provider ids for fetching content that isn't local yet, for a
+/// given namespace: the namespace's currently-stored ticket's nodes, merged
+/// with every peer this sidecar currently believes reachable via presence
+/// (see `PresenceState`).
+///
+/// The ticket alone is a snapshot frozen at whatever moment it was last
+/// imported - relying on it exclusively is what let a message sit
+/// permanently unfetchable on three sidecars while a fourth held it fine
+/// (`crosstest`/`general`, found and fixed live 2026-08-29): the stored
+/// ticket named only the namespace's original publisher, and a peer who
+/// authored content later was never added to it, so every on-demand fetch
+/// retried the wrong peer forever. Presence is fleet-wide, live, and free to
+/// read (an in-memory `RwLock`), so merging it in here costs nothing on the
+/// common path where the ticket alone is already sufficient, and closes the
+/// gap on the path where it isn't - without needing to know in advance
+/// which peer actually holds the missing content.
+///
+/// Still not exhaustive: a peer that's reachable but was never a presence
+/// heartbeat participant (e.g. it only ever joined this one namespace's
+/// gossip topic, never the root document) won't show up here either. See
+/// PROPOSAL-navigate-triggered-sync.md's follow-up notes on this function
+/// for what a more complete fix would add.
+fn provider_ids_for_namespace(
+    provider: &ProviderInfo,
+    presence_peers: &SharedPresencePeers,
+    namespace: &str,
+) -> Vec<iroh::EndpointId> {
+    let mut ids: Vec<iroh::EndpointId> = provider
         .doc_namespace
         .get(namespace)
         .and_then(|doc| DocTicket::from_str(&doc.read_ticket).ok())
         .map(|ticket| ticket.nodes.iter().map(|node| node.id).collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let known: HashSet<iroh::EndpointId> = ids.iter().copied().collect();
+    let presence_ids: Vec<iroh::EndpointId> = presence_peers
+        .read()
+        .expect("presence peers lock poisoned")
+        .candidates
+        .keys()
+        .copied()
+        .collect();
+    for id in presence_ids {
+        if !known.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 fn resolve_document_name(provider: &ProviderInfo, name: &str) -> Result<String> {
