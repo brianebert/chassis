@@ -101,3 +101,62 @@ upstream ships an equivalent fix: remove its line from the
 `[patch.crates-io]` block, delete `vendor/iroh-gossip-0.101.0/`, bump the
 `iroh-gossip`/`iroh-docs`/`iroh` versions, and confirm `cargo build` still
 resolves cleanly.
+
+# Local patch: iroh-docs 0.101.0
+
+`iroh-docs-0.101.0/src/engine/live.rs`'s `LiveActor::accept_sync_request` is
+patched to lazily call `start_sync(namespace, vec![])` before delegating to
+`self.state.accept_request`, whenever the namespace isn't already syncing.
+
+Reason: once `Doc::leave()` has been called for a namespace, this crate
+permanently rejects any peer trying to sync that namespace through this
+node with `AbortReason::NotFound` - the accept check
+(`engine/state.rs::accept_request`) is keyed purely on whether the
+namespace is present in an internal map that only `start_sync` inserts into
+and only `leave()` removes from. There is no public, cheaper way to stay
+accept-eligible without also paying for `start_sync`'s full ongoing cost
+(periodic reconciliation + a permanent gossip subscription with its own
+perpetual shuffle timer) - confirmed by tracing `start_sync` ->
+`join_peers` -> `gossip.join` (unconditional, even with zero peers) and
+`iroh-gossip`'s `hyparview::State::handle` (schedules a perpetual
+`shuffle_interval` timer on the first event any topic ever processes,
+independent of peer-list size); `leave()`'s `gossip.quit` is the only way
+to stop that timer, and it does so in the same branch that also revokes
+accept-eligibility. No achievable middle state exists in the public API.
+
+This is needed for `chassis`'s navigate-triggered-sync design (see
+`../PROPOSAL-navigate-triggered-sync.md`): syncing only namespaces
+currently being viewed, torn down after an idle window, and reactivated on
+demand. Reactivation triggered by a *local* HTTP request is easy (just call
+`start_sync` again from `main.rs`); reactivation triggered by an *incoming
+peer connection* has no hook without this patch, and rejecting those
+connections as the steady state for any idle-but-known namespace would
+reintroduce, as routine behavior rather than a rare post-restart accident,
+the exact `RemoteAbort(NotFound)`-to-peers failure class already documented
+in `RESTART_CHECKLIST.md` and responsible for at least two real incidents
+here (2026-08-14, 2026-08-21).
+
+`start_sync` is already idempotent when the namespace is syncing, and fails
+cleanly (propagated as a rejection, same as today) if the namespace was
+never persisted to this node's local store at all - so this only changes
+behavior for the "known locally, currently idle" case, not for namespaces
+this node has genuinely never heard of.
+
+Confirmed with a real two-node integration test added directly in
+`tests/sync.rs` (`chassis_patch_leave_then_reaccept`): node0 creates a doc,
+node1 imports and syncs it, node0 calls `leave()`, node1 writes a new entry
+and re-dials node0. Confirmed failing (60s timeout, node0 never receives
+the entry) with the patch temporarily reverted, and passing with it
+restored. Full existing `iroh-docs` test suite (`cargo test --lib` and
+`cargo test --test sync`, excluding the pre-existing `--ignored` flaky
+tests and the relay-server test) still passes unmodified.
+
+Root cause is upstream, in `iroh-docs`. Draft issue at
+`vendor/upstream-issues/iroh-docs-accept-request-rejects-left-namespace.md`,
+not yet filed.
+
+Applied via `[patch.crates-io]` in `../Cargo.toml`. To drop this patch once
+upstream ships an equivalent fix: remove its line from the
+`[patch.crates-io]` block, delete `vendor/iroh-docs-0.101.0/`, bump the
+`iroh-docs`/`iroh-gossip`/`iroh` versions, and confirm `cargo build` still
+resolves cleanly.

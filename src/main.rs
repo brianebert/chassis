@@ -97,8 +97,21 @@ fn path_prefix() -> &'static str {
 /// was read) even without it. What a hint map would still add - retrying a
 /// specific peer after their reported-Complete auto-download attempt fails
 /// transiently - was judged too narrow to justify the complexity.
+/// A supervised live-sync task plus the graceful-stop channel that lets the
+/// idle sweep (see `spawn_namespace_idle_sweep`) ask it to call `doc.leave()`
+/// and exit cleanly, instead of the abrupt `JoinHandle::abort()` used for
+/// outright namespace removal (a topic deleted from its directory) - abort()
+/// interrupts the task at whatever await point it's at, with no chance to run
+/// its own `doc.leave()` cleanup, which would leave `iroh-docs`' engine-level
+/// state (gossip subscription, perpetual shuffle timer) running forever
+/// regardless of whether this process's own supervising task is alive.
+struct SyncTaskHandle {
+    join: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
 struct SyncRegistry {
-    tasks: StdMutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    tasks: StdMutex<HashMap<String, SyncTaskHandle>>,
 }
 
 impl SyncRegistry {
@@ -108,22 +121,53 @@ impl SyncRegistry {
         }
     }
 
-    fn register_task(&self, namespace: String, handle: tokio::task::JoinHandle<()>) {
+    fn register_task(
+        &self,
+        namespace: String,
+        join: tokio::task::JoinHandle<()>,
+        stop: tokio::sync::oneshot::Sender<()>,
+    ) {
         let mut tasks = self.tasks.lock().expect("sync registry task lock poisoned");
-        if let Some(previous) = tasks.insert(namespace, handle) {
-            previous.abort();
+        if let Some(previous) = tasks.insert(namespace, SyncTaskHandle { join, stop }) {
+            previous.join.abort();
         }
     }
 
     fn abort_task(&self, namespace: &str) {
-        if let Some(handle) = self
+        if let Some(entry) = self
             .tasks
             .lock()
             .expect("sync registry task lock poisoned")
             .remove(namespace)
         {
-            handle.abort();
+            entry.join.abort();
         }
+    }
+
+    /// True if a live-sync task is currently registered and hasn't already
+    /// finished on its own (in which case it's pruned here rather than left
+    /// as a stale entry).
+    fn is_running(&self, namespace: &str) -> bool {
+        let mut tasks = self.tasks.lock().expect("sync registry task lock poisoned");
+        match tasks.get(namespace) {
+            Some(entry) if !entry.join.is_finished() => true,
+            Some(_) => {
+                tasks.remove(namespace);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Removes a task from the registry for a graceful stop, handing
+    /// ownership of both halves to the caller - unlike `abort_task`, this
+    /// doesn't kill the task itself, it just stops tracking it so the caller
+    /// can signal it and await its own clean exit.
+    fn take_for_graceful_stop(&self, namespace: &str) -> Option<SyncTaskHandle> {
+        self.tasks
+            .lock()
+            .expect("sync registry task lock poisoned")
+            .remove(namespace)
     }
 }
 
@@ -226,7 +270,6 @@ fn spawn_topics_watch_once(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
-    gossip: &Gossip,
     presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
     topics_watch: &SharedTopicsWatchConfig,
@@ -250,7 +293,6 @@ fn spawn_topics_watch_once(
         store.clone(),
         endpoint.clone(),
         docs.clone(),
-        gossip.clone(),
         presence_peers.clone(),
         provider.clone(),
         namespace.to_string(),
@@ -657,14 +699,14 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
     // spawn_presence below starts populating it - purely additive, doesn't
     // change behavior for a sidecar not opted into the root document.
     let presence_peers: SharedPresencePeers = Arc::new(std::sync::RwLock::new(PresenceState::default()));
-    spawn_provider_live_syncs(
-        store.clone(),
-        endpoint.clone(),
-        docs.clone(),
-        gossip.clone(),
-        presence_peers.clone(),
-        info.clone(),
-    );
+    // Navigate-triggered sync (see PROPOSAL-navigate-triggered-sync.md):
+    // apps/topics are no longer put into permanent live sync here at
+    // startup - `provider` is always empty at this point anyway (it's
+    // populated reactively from here on, not loaded from disk), so this was
+    // already a no-op in practice. Individual namespaces are synced on
+    // demand via `ensure_namespace_syncing`, called from the HTTP routing
+    // path below, and torn down after an idle window by this sweep.
+    spawn_namespace_idle_sweep();
     if info.doc_namespace.is_empty() {
         println!("document host ready with no known documents");
     } else {
@@ -709,7 +751,6 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
                 &store,
                 &endpoint,
                 &docs,
-                &gossip,
                 &presence_peers,
                 &provider,
                 &topics_watch,
@@ -743,7 +784,6 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
-            gossip.clone(),
             presence_peers.clone(),
             provider.clone(),
             topics_watch.clone(),
@@ -986,7 +1026,6 @@ async fn watch_namespace_directory_command(
             receiver.store.clone(),
             receiver.endpoint.clone(),
             receiver.docs.clone(),
-            receiver.gossip.clone(),
             // This standalone CLI watcher has no root document/presence
             // registry of its own - always empty, purely a no-op fallback.
             Arc::new(std::sync::RwLock::new(PresenceState::default())),
@@ -1057,7 +1096,6 @@ async fn start_receiver_node(repo_root: &Path) -> Result<ReceiverNode> {
         store,
         endpoint,
         docs,
-        gossip,
         iroh_router,
         _services_client: services_client,
     })
@@ -2026,32 +2064,6 @@ async fn set_doc_hash(
     Ok(())
 }
 
-fn spawn_provider_live_syncs(
-    store: FsStore,
-    endpoint: Endpoint,
-    docs: Docs,
-    gossip: Gossip,
-    presence_peers: SharedPresencePeers,
-    provider: ProviderInfo,
-) {
-    for (namespace, document) in provider.doc_namespace {
-        // false: shape isn't known in advance for whatever's already in
-        // ProviderInfo at startup - key_exists_soon-bounded detection inside
-        // sync_provider_doc_current_entries still keeps this fast for the
-        // non-tss case, just not free.
-        spawn_provider_live_sync(
-            store.clone(),
-            endpoint.clone(),
-            docs.clone(),
-            gossip.clone(),
-            presence_peers.clone(),
-            namespace,
-            document.read_ticket,
-            false,
-        );
-    }
-}
-
 fn spawn_provider_live_sync(
     store: FsStore,
     endpoint: Endpoint,
@@ -2062,7 +2074,9 @@ fn spawn_provider_live_sync(
     ticket: String,
     skip_tss_hydration: bool,
 ) {
+    record_namespace_request(&namespace);
     let registry_namespace = namespace.clone();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
         supervise_provider_live_sync(
             store,
@@ -2073,10 +2087,11 @@ fn spawn_provider_live_sync(
             namespace,
             ticket,
             skip_tss_hydration,
+            stop_rx,
         )
         .await;
     });
-    sync_registry().register_task(registry_namespace, handle);
+    sync_registry().register_task(registry_namespace, handle, stop_tx);
 }
 
 async fn supervise_provider_live_sync(
@@ -2088,10 +2103,11 @@ async fn supervise_provider_live_sync(
     namespace: String,
     ticket_text: String,
     skip_tss_hydration: bool,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     let mut delay = Duration::from_secs(1);
     loop {
-        match run_provider_live_sync_once(
+        let result = run_provider_live_sync_once(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
@@ -2100,9 +2116,22 @@ async fn supervise_provider_live_sync(
             namespace.clone(),
             ticket_text.clone(),
             skip_tss_hydration,
+            &mut stop_rx,
         )
-        .await
-        {
+        .await;
+        // Checked after every attempt regardless of how it returned: a
+        // graceful-stop request (the idle sweep tearing this namespace down)
+        // should never trigger the backoff-and-restart loop below, no matter
+        // which of run_provider_live_sync_once's several exit paths happened
+        // to race with it.
+        if !matches!(
+            stop_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ) {
+            println!("provider live sync stopped for {namespace} (idle teardown)");
+            return;
+        }
+        match result {
             Ok(()) => eprintln!("provider live sync ended unexpectedly for {namespace}"),
             Err(error) => eprintln!("provider live sync stopped for {namespace}: {error:?}"),
         }
@@ -2111,9 +2140,162 @@ async fn supervise_provider_live_sync(
             "provider live sync restarting {namespace} in {}s",
             delay.as_secs()
         );
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            _ = &mut stop_rx => {
+                println!("provider live sync stopped for {namespace} (idle teardown, during backoff)");
+                return;
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
         delay = (delay * 2).min(Duration::from_secs(60));
     }
+}
+
+/// How long a namespace can go without a local request before the idle
+/// sweep tears down its live-sync task. Not a considered final answer - see
+/// PROPOSAL-navigate-triggered-sync.md's "Out of scope" section.
+const NAMESPACE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const NAMESPACE_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Process-wide "last locally requested at" per namespace, driving the idle
+/// sweep below. Deliberately a separate map from `SyncRegistry` rather than
+/// folded into it: this tracks *why* a namespace should keep syncing (local
+/// request activity), while `SyncRegistry` tracks *whether* it currently is
+/// - a namespace kept alive only by a peer syncing through it (the
+/// vendor-patched `iroh-docs` lazy-reactivate path, which never touches this
+/// map at all) has no local request activity to record.
+static NAMESPACE_ACTIVITY: OnceLock<StdMutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn namespace_activity() -> &'static StdMutex<HashMap<String, Instant>> {
+    NAMESPACE_ACTIVITY.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn record_namespace_request(namespace: &str) {
+    namespace_activity()
+        .lock()
+        .expect("namespace activity lock poisoned")
+        .insert(namespace.to_string(), Instant::now());
+}
+
+/// Ensures `namespace` has a live-sync task running, spawning one from its
+/// known ticket if it doesn't, and always records this as fresh activity
+/// (resetting the idle clock) whether or not a spawn was needed. A no-op for
+/// any namespace not present in `provider` - notably the root registry
+/// document, which isn't tracked there and is synced unconditionally for
+/// the process's whole lifetime regardless of local request activity (see
+/// PROPOSAL-navigate-triggered-sync.md's Tier 1).
+///
+/// Fires the spawn and returns immediately rather than waiting for the
+/// task's initial reconciliation to finish - the same fire-and-forget
+/// posture every other spawn_provider_live_sync call site in this file
+/// already takes. A request that reactivates an idle namespace may briefly
+/// serve slightly-stale local state rather than blocking on a fresh dial;
+/// this is the explicit tradeoff the proposal calls out under "Cold-start
+/// latency on first request after idle."
+fn ensure_namespace_syncing(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
+    provider: &SharedProviderInfo,
+    namespace: &str,
+) {
+    record_namespace_request(namespace);
+    if sync_registry().is_running(namespace) {
+        return;
+    }
+    let snapshot = provider_snapshot(provider);
+    let Some(document) = snapshot.doc_namespace.get(namespace) else {
+        return;
+    };
+    println!("namespace {namespace} requested while idle, reactivating live sync");
+    spawn_provider_live_sync(
+        store.clone(),
+        endpoint.clone(),
+        docs.clone(),
+        gossip.clone(),
+        presence_peers.clone(),
+        namespace.to_string(),
+        document.read_ticket.clone(),
+        false,
+    );
+}
+
+/// Periodically tears down any namespace's live-sync task once it's gone
+/// `NAMESPACE_IDLE_TIMEOUT` without a local request - the idle half of
+/// navigate-triggered sync. Signals the task via its graceful-stop channel
+/// (see `SyncTaskHandle`); the task itself calls `doc.leave()` (in
+/// `run_provider_live_sync_once`'s stop-signal arm) before exiting, so the
+/// engine-level sync/gossip state is only ever released by the same task
+/// that owns the `doc` handle for it, never by a second handle opened here.
+/// A task that doesn't exit within a short wait is forced with
+/// `AbortHandle::abort()` as a fallback, at the cost of skipping that
+/// cycle's `doc.leave()` call (the namespace stays engine-level "syncing"
+/// until next torn down successfully - a stuck task is already a symptom
+/// worth investigating on its own, not a case worth building more machinery
+/// around here).
+///
+/// Confirmed live (disposable sidecar, temporarily shortened timers) that
+/// this forced-abort fallback path does fire if a namespace goes idle while
+/// its live-sync task is still in `run_provider_live_sync_once`'s initial
+/// setup (import/start_sync/subscribe) rather than already parked in its
+/// steady-state select loop - that setup has no cancellation point of its
+/// own, so the graceful stop signal has nothing to be received by until
+/// setup finishes. Under `NAMESPACE_IDLE_TIMEOUT`'s real 5-minute default
+/// this window is negligible (setup's own dial is bounded to ~10s), but a
+/// far shorter idle timeout used for testing can hit it reliably - which is
+/// how this was found, not by reasoning about it in the abstract.
+fn spawn_namespace_idle_sweep() {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(NAMESPACE_IDLE_SWEEP_INTERVAL);
+        loop {
+            tick.tick().await;
+            let now = Instant::now();
+            let idle_namespaces: Vec<String> = {
+                let activity = namespace_activity()
+                    .lock()
+                    .expect("namespace activity lock poisoned");
+                activity
+                    .iter()
+                    .filter(|(_, last)| now.duration_since(**last) >= NAMESPACE_IDLE_TIMEOUT)
+                    .map(|(namespace, _)| namespace.clone())
+                    .collect()
+            };
+            for namespace in idle_namespaces {
+                let Some(SyncTaskHandle { join, stop }) =
+                    sync_registry().take_for_graceful_stop(&namespace)
+                else {
+                    // Already gone (e.g. removed by a directory tombstone) -
+                    // nothing to stop, just stop tracking its activity.
+                    namespace_activity()
+                        .lock()
+                        .expect("namespace activity lock poisoned")
+                        .remove(&namespace);
+                    continue;
+                };
+                let abort_handle = join.abort_handle();
+                let _ = stop.send(());
+                if tokio::time::timeout(Duration::from_secs(5), join)
+                    .await
+                    .is_err()
+                {
+                    eprintln!(
+                        "namespace idle sweep: {namespace} did not stop within 5s, forcing abort"
+                    );
+                    abort_handle.abort();
+                }
+                namespace_activity()
+                    .lock()
+                    .expect("namespace activity lock poisoned")
+                    .remove(&namespace);
+                println!(
+                    "namespace idle sweep: torn down {namespace} after {}s idle",
+                    NAMESPACE_IDLE_TIMEOUT.as_secs()
+                );
+            }
+        }
+    });
 }
 
 async fn refreshed_sync_peers(
@@ -2346,6 +2528,7 @@ async fn run_provider_live_sync_once(
     namespace: String,
     ticket_text: String,
     skip_tss_hydration: bool,
+    stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     let ticket = DocTicket::from_str(&ticket_text).context("parsing provider sync doc ticket")?;
     let namespace_id = ticket.capability.id();
@@ -2411,6 +2594,19 @@ async fn run_provider_live_sync_once(
     let mut empty_neighbor_ticks: u32 = 0;
     loop {
         tokio::select! {
+            _ = &mut *stop_rx => {
+                println!(
+                    "{} provider live sync idle-torn-down {namespace}",
+                    unix_now_ms()
+                );
+                if let Err(error) = doc.leave().await {
+                    eprintln!(
+                        "{} provider live sync leave failed for {namespace}: {error:?}",
+                        unix_now_ms()
+                    );
+                }
+                return Ok(());
+            }
             event = events.next() => {
                 let Some(event) = event else {
                     anyhow::bail!("provider doc live event stream ended for {namespace}");
@@ -2740,7 +2936,6 @@ async fn supervise_namespace_directory(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
-    gossip: Gossip,
     presence_peers: SharedPresencePeers,
     provider: SharedProviderInfo,
     directory_namespace: String,
@@ -2753,7 +2948,6 @@ async fn supervise_namespace_directory(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
-            gossip.clone(),
             presence_peers.clone(),
             provider.clone(),
             directory_namespace.clone(),
@@ -2788,7 +2982,6 @@ async fn run_namespace_directory_watch_once(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
-    gossip: Gossip,
     presence_peers: SharedPresencePeers,
     provider: SharedProviderInfo,
     directory_namespace: String,
@@ -2823,9 +3016,6 @@ async fn run_namespace_directory_watch_once(
         handle_directory_entry(
             &store,
             &endpoint,
-            &docs,
-            &gossip,
-            &presence_peers,
             &provider,
             &provider_ids,
             &key_prefix,
@@ -2856,9 +3046,6 @@ async fn run_namespace_directory_watch_once(
         handle_directory_entry(
             &store,
             &endpoint,
-            &docs,
-            &gossip,
-            &presence_peers,
             &provider,
             &provider_ids,
             &key_prefix,
@@ -2881,9 +3068,6 @@ async fn run_namespace_directory_watch_once(
 async fn handle_directory_entry(
     store: &FsStore,
     endpoint: &Endpoint,
-    docs: &Docs,
-    gossip: &Gossip,
-    presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
     directory_provider_ids: &[iroh::EndpointId],
     key_prefix: &str,
@@ -2942,25 +3126,17 @@ async fn handle_directory_entry(
         .as_ref()
         .map(|ticket| matches!(ticket.capability, Capability::Write(_)))
         .unwrap_or(false);
-    update_provider(provider, |p| {
-        p.doc_namespace.insert(
-            discovered.namespace.clone(),
-            ProviderDocumentInfo {
-                name,
-                read_ticket: discovered.ticket.clone(),
-                write_ticket: is_write_ticket.then(|| discovered.ticket.clone()),
-                listed: false,
-            },
-        );
-    });
-    // Seed the new sync task with the directory's own known-reachable peers,
+    // Seed the stored ticket with the directory's own known-reachable peers,
     // in addition to whatever nodes the topic's own ticket embeds. A ticket
     // is only as fresh as whoever originally shared it - if that peer has
     // since gone offline, its addresses are dead weight, but any peer we
     // already know serves the directory itself is a reasonable bet to also
     // have this specific topic (exactly the case where one process watches
     // topics/ and mirrors everything it finds), so it's worth trying
-    // alongside the ticket's own nodes rather than only those.
+    // alongside the ticket's own nodes rather than only those. Stored here
+    // (not just used for an immediate spawn) since navigate-triggered sync
+    // means this ticket may not actually be dialed until a later local
+    // request reactivates it - see `ensure_namespace_syncing`.
     let sync_ticket = match parsed_ticket {
         Some(mut ticket) => {
             let known_ids = ticket
@@ -2975,21 +3151,25 @@ async fn handle_directory_entry(
             }
             ticket.to_string()
         }
-        None => discovered.ticket,
+        None => discovered.ticket.clone(),
     };
-    // true: this watcher only ever discovers topics/<name> entries, which
-    // are always plain topic docs (handle_create_topic always starts one
-    // empty) - never tss- or app-shaped.
-    spawn_provider_live_sync(
-        store.clone(),
-        endpoint.clone(),
-        docs.clone(),
-        gossip.clone(),
-        presence_peers.clone(),
-        discovered.namespace,
-        sync_ticket,
-        true,
-    );
+    update_provider(provider, |p| {
+        p.doc_namespace.insert(
+            discovered.namespace.clone(),
+            ProviderDocumentInfo {
+                name,
+                read_ticket: sync_ticket,
+                write_ticket: is_write_ticket.then(|| discovered.ticket.clone()),
+                listed: false,
+            },
+        );
+    });
+    // No eager spawn here - navigate-triggered sync (see
+    // PROPOSAL-navigate-triggered-sync.md) only starts this namespace's
+    // live-sync task once a local request scoped to it arrives, via
+    // `ensure_namespace_syncing`. A peer syncing *through* this sidecar
+    // before that happens is handled by the vendor-patched `iroh-docs`
+    // lazy-reactivate accept path instead (see vendor/README-patch.md).
 }
 
 /// A pointer entry under a root document's "apps/" prefix. Unlike
@@ -3054,7 +3234,6 @@ async fn supervise_apps_directory(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
-    gossip: Gossip,
     presence_peers: SharedPresencePeers,
     provider: SharedProviderInfo,
     topics_watch: SharedTopicsWatchConfig,
@@ -3067,7 +3246,6 @@ async fn supervise_apps_directory(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
-            gossip.clone(),
             presence_peers.clone(),
             provider.clone(),
             topics_watch.clone(),
@@ -3095,7 +3273,6 @@ async fn run_apps_directory_watch_once(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
-    gossip: Gossip,
     presence_peers: SharedPresencePeers,
     provider: SharedProviderInfo,
     topics_watch: SharedTopicsWatchConfig,
@@ -3126,7 +3303,6 @@ async fn run_apps_directory_watch_once(
             &store,
             &endpoint,
             &docs,
-            &gossip,
             &presence_peers,
             &provider,
             &topics_watch,
@@ -3159,7 +3335,6 @@ async fn run_apps_directory_watch_once(
             &store,
             &endpoint,
             &docs,
-            &gossip,
             &presence_peers,
             &provider,
             &topics_watch,
@@ -3180,7 +3355,6 @@ async fn handle_apps_directory_entry(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
-    gossip: &Gossip,
     presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
     topics_watch: &SharedTopicsWatchConfig,
@@ -3280,26 +3454,21 @@ async fn handle_apps_directory_entry(
             },
         );
     });
-    // false: apps/ holds a genuine mix of shapes (tss is tss-shaped, chat is
-    // app-shaped but never tss-shaped, future apps could be either) - not
-    // knowable here. key_exists_soon-bounded detection inside
-    // sync_provider_doc_current_entries still keeps this well under the
-    // previous up-to-360s worst case.
-    spawn_provider_live_sync(
-        store.clone(),
-        endpoint.clone(),
-        docs.clone(),
-        gossip.clone(),
-        presence_peers.clone(),
-        discovered.namespace.clone(),
-        discovered.read_ticket.clone(),
-        false,
-    );
+    // No eager spawn_provider_live_sync here - same navigate-triggered-sync
+    // reasoning as `handle_directory_entry`'s discovery path: this app's own
+    // content sync starts on demand via `ensure_namespace_syncing` when a
+    // local request first hits it. Note this doesn't fully apply if the app
+    // is also a `BOTTOM_UP_WATCH_TOPICS` target - `spawn_topics_watch_once`
+    // below independently imports and `start_sync`s this same namespace
+    // (to read its topics/ prefix) regardless of local request activity, so
+    // such an app's own doc stays permanently synced either way. That's an
+    // existing, separate mechanism this proposal doesn't touch - it's why
+    // the proposal calls topics, not apps, "where nearly all the benefit
+    // is."
     spawn_topics_watch_once(
         store,
         endpoint,
         docs,
-        gossip,
         presence_peers,
         provider,
         topics_watch,
@@ -4017,6 +4186,22 @@ async fn handle_empty_host_request(
         .await;
     };
     let route_namespace = route_namespace.as_str();
+    // Navigate-triggered sync: every namespace-scoped route passes through
+    // here, so this is the one place that needs to both mark the namespace
+    // as recently requested and reactivate its live-sync task if the idle
+    // sweep had torn it down. A no-op for the root registry document
+    // (always synced, never in `provider`) and for a namespace not yet
+    // known at all (handled the same as before - can_write is simply false
+    // and downstream routes 404/403 as they already did).
+    ensure_namespace_syncing(
+        &store,
+        &endpoint,
+        &docs,
+        &gossip,
+        &presence_peers,
+        &provider,
+        route_namespace,
+    );
     let can_write = info
         .doc_namespace
         .get(route_namespace)
@@ -6275,7 +6460,6 @@ struct ReceiverNode {
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
-    gossip: Gossip,
     iroh_router: iroh::protocol::Router,
     _services_client: Option<iroh_services::Client>,
 }

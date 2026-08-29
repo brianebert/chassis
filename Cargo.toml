@@ -40,3 +40,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [patch.crates-io]
 netdev = { path = "vendor/netdev-0.45.0" }
 iroh-gossip = { path = "vendor/iroh-gossip-0.101.0" }
+iroh-docs = { path = "vendor/iroh-docs-0.101.0" }
