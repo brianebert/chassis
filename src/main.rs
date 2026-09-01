@@ -37,6 +37,7 @@ use iroh_gossip::{net::Gossip, TopicId, ALPN as GOSSIP_ALPN};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::{timeout, Duration};
 
 const STORE_DIR: &str = ".iroh-blobs";
@@ -772,10 +773,17 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             DocTicket::from_str(&root_ticket_text).context("parsing BOTTOM_UP_ROOT_TICKET")?;
         let root_can_write = matches!(root_ticket.capability, Capability::Write(_));
         let namespace = root_ticket.capability.id();
-        let root_provider_ids = root_ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+        let root_ticket_nodes = root_ticket.nodes.clone();
         let root_doc = docs.import(root_ticket).await.context("joining root document")?;
         root_doc
-            .start_sync(refreshed_sync_peers(&endpoint, &[], None).await)
+            .start_sync(
+                refreshed_sync_peers(
+                    &endpoint,
+                    &merged_peer_addrs(&root_ticket_nodes, &presence_peers, endpoint.id()),
+                    Some(&presence_peers),
+                )
+                .await,
+            )
             .await
             .context("starting root document sync")?;
         root_namespace = Some(namespace);
@@ -788,7 +796,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             provider.clone(),
             topics_watch.clone(),
             namespace,
-            root_ticket_text,
+            root_ticket_text.clone(),
         ));
         // Opt-in bootstrap-peer registry: publishes this sidecar's own
         // liveness into the root document and keeps presence_peers refreshed
@@ -800,8 +808,10 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
+            gossip.clone(),
             namespace,
-            root_provider_ids,
+            root_ticket_text,
+            root_ticket_nodes,
             presence_peers.clone(),
         );
     }
@@ -2298,6 +2308,23 @@ fn spawn_namespace_idle_sweep() {
     });
 }
 
+/// Dials every distinct peer id concurrently (one task per id in a
+/// `JoinSet`, mirroring the shape `net.rs`'s own gossip `Dialer` already
+/// uses for its bounded dials), rather than the one-at-a-time loop this
+/// used to be. Sequential dialing meant a handful of long-dead candidates
+/// each cost their own full 10s timeout, serialized - the exact "up to
+/// N*10s" cost that made a naive per-tick reactivation probe too expensive
+/// to run often. Concurrent dialing bounds the whole batch to one timeout
+/// window instead.
+///
+/// `by_id` is seeded with every candidate's ticket-known address *before*
+/// any dial starts, and only overwritten per-id if that id's own
+/// `remote_info` call comes back with something - a dial (or the whole
+/// task) failing leaves the original ticket address in place rather than
+/// erasing it. Seeding from deduplicated ids (not the raw, possibly
+/// duplicate-containing `ticket_peers` slice) means at most one task ever
+/// dials a given id, so there's no race over which of two concurrent
+/// dials for the same id "wins" the merge.
 async fn refreshed_sync_peers(
     endpoint: &Endpoint,
     ticket_peers: &[EndpointAddr],
@@ -2307,48 +2334,59 @@ async fn refreshed_sync_peers(
     for peer in ticket_peers {
         by_id.entry(peer.id).or_insert_with(|| peer.clone());
     }
-    for peer in ticket_peers {
-        by_id
-            .entry(peer.id)
-            .or_insert_with(|| EndpointAddr::new(peer.id));
-        if peer.id == endpoint.id() {
+
+    let self_id = endpoint.id();
+    let mut dials = JoinSet::new();
+    for (&id, addr) in by_id.iter() {
+        if id == self_id {
             record_docs_alpn_self_skip();
             continue;
         }
-        record_docs_alpn_attempt();
-        match timeout(
-            Duration::from_secs(10),
-            endpoint.connect(peer.clone(), DOCS_ALPN),
-        )
-        .await
-        {
-            Ok(Ok(connection)) => {
-                record_docs_alpn_success();
-                println!("refreshed sync peer {} via docs ALPN dial", peer.id);
-                drop(connection);
-            }
-            Ok(Err(error)) => {
-                record_docs_alpn_failure();
-                eprintln!("sync peer {} docs ALPN dial failed: {error:?}", peer.id);
-                if let Some(presence_peers) = presence_peers {
-                    mark_presence_dial_failed(presence_peers, peer.id);
+        let endpoint = endpoint.clone();
+        let addr = addr.clone();
+        let presence_peers = presence_peers.cloned();
+        dials.spawn(async move {
+            record_docs_alpn_attempt();
+            match timeout(Duration::from_secs(10), endpoint.connect(addr, DOCS_ALPN)).await {
+                Ok(Ok(connection)) => {
+                    record_docs_alpn_success();
+                    println!("refreshed sync peer {id} via docs ALPN dial");
+                    drop(connection);
+                }
+                Ok(Err(error)) => {
+                    record_docs_alpn_failure();
+                    eprintln!("sync peer {id} docs ALPN dial failed: {error:?}");
+                    if let Some(presence_peers) = &presence_peers {
+                        mark_presence_dial_failed(presence_peers, id);
+                    }
+                }
+                Err(_) => {
+                    record_docs_alpn_timeout();
+                    eprintln!("sync peer {id} docs ALPN dial timed out");
+                    if let Some(presence_peers) = &presence_peers {
+                        mark_presence_dial_failed(presence_peers, id);
+                    }
                 }
             }
-            Err(_) => {
-                record_docs_alpn_timeout();
-                eprintln!("sync peer {} docs ALPN dial timed out", peer.id);
-                if let Some(presence_peers) = presence_peers {
-                    mark_presence_dial_failed(presence_peers, peer.id);
-                }
+            let refreshed = endpoint.remote_info(id).await.map(|info| {
+                EndpointAddr::from_parts(info.id(), info.into_addrs().map(|addr| addr.into_addr()))
+            });
+            (id, refreshed)
+        });
+    }
+
+    while let Some(result) = dials.join_next().await {
+        match result {
+            Ok((id, Some(addr))) => {
+                by_id.insert(id, addr);
             }
-        }
-        if let Some(info) = endpoint.remote_info(peer.id).await {
-            by_id.insert(
-                peer.id,
-                EndpointAddr::from_parts(info.id(), info.into_addrs().map(|addr| addr.into_addr())),
-            );
+            Ok((_, None)) => {}
+            Err(join_error) => {
+                eprintln!("refreshed sync peer dial task panicked: {join_error:?}");
+            }
         }
     }
+
     by_id.into_values().collect()
 }
 
@@ -2384,16 +2422,20 @@ fn spawn_presence(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     root_namespace: iroh_docs::NamespaceId,
-    root_provider_ids: Vec<EndpointId>,
+    root_ticket_text: String,
+    root_ticket_nodes: Vec<EndpointAddr>,
     presence_peers: SharedPresencePeers,
 ) {
     tokio::spawn(supervise_presence(
         store,
         endpoint,
         docs,
+        gossip,
         root_namespace,
-        root_provider_ids,
+        root_ticket_text,
+        root_ticket_nodes,
         presence_peers,
     ));
 }
@@ -2402,8 +2444,10 @@ async fn supervise_presence(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     root_namespace: iroh_docs::NamespaceId,
-    root_provider_ids: Vec<EndpointId>,
+    root_ticket_text: String,
+    root_ticket_nodes: Vec<EndpointAddr>,
     presence_peers: SharedPresencePeers,
 ) {
     let mut delay = Duration::from_secs(1);
@@ -2412,8 +2456,10 @@ async fn supervise_presence(
             &store,
             &endpoint,
             &docs,
+            &gossip,
             root_namespace,
-            &root_provider_ids,
+            &root_ticket_text,
+            &root_ticket_nodes,
             &presence_peers,
         )
         .await
@@ -2437,12 +2483,32 @@ async fn supervise_presence(
 /// self-reimported), unlike a namespace's own ticket, which for that
 /// namespace's origin sidecar can end up self-referential and useless for
 /// bootstrapping (see `merged_peer_addrs`, `vendor/README-patch.md`).
+///
+/// Also the *only* reactivation path the root document's own gossip topic
+/// has. Every namespace tracked in `provider` gets request-triggered
+/// reactivation for free (`ensure_namespace_syncing`, driven by whatever
+/// HTTP route a browser or peer happens to hit), but nothing ever browses
+/// `/documents/<root-namespace>/...` directly, so that path never fires
+/// here. Confirmed live (2026-09-01): the root topic dropped to zero gossip
+/// neighbors fleet-wide and sat there for ~16h with nothing to notice or
+/// react, while `chat`/`crosstest` on the same sidecars recovered fine
+/// because *something* kept hitting their routes. This tick is that
+/// something for presence: every tick nudges sync with a merged peer list
+/// (ticket nodes plus whatever `presence_peers` has independently learned);
+/// after two consecutive ticks with zero gossip neighbors (same threshold
+/// and rationale as `run_provider_live_sync_once`'s own watchdog - don't
+/// react to a single mesh-reshuffle sample), force a full leave-and-reimport
+/// rather than trust a bare `start_sync` retry on the same handle to be
+/// enough - the same "only a fresh `docs.import` actually clears it" lesson
+/// the 2026-08-21 sleep/wake incident already established for provider docs.
 async fn run_presence_once(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
+    gossip: &Gossip,
     root_namespace: iroh_docs::NamespaceId,
-    root_provider_ids: &[EndpointId],
+    root_ticket_text: &str,
+    root_ticket_nodes: &[EndpointAddr],
     presence_peers: &SharedPresencePeers,
 ) -> Result<()> {
     let root_doc = docs
@@ -2455,7 +2521,10 @@ async fn run_presence_once(
         .await
         .context("getting default author for presence heartbeat")?;
     let self_id = endpoint.id();
+    let root_provider_ids: Vec<EndpointId> =
+        root_ticket_nodes.iter().map(|node| node.id).collect();
     let mut ticker = tokio::time::interval(PRESENCE_HEARTBEAT_INTERVAL);
+    let mut empty_neighbor_ticks: u32 = 0;
     loop {
         ticker.tick().await;
         let entry = PresenceEntry {
@@ -2494,7 +2563,7 @@ async fn run_presence_once(
             // seen a given id's entry once (root-doc sync already replicates
             // it reactively), and a not-yet-fetched entry just isn't merged
             // in yet rather than treated as fatal.
-            if ensure_local(store, endpoint, root_provider_ids, entry.content_hash())
+            if ensure_local(store, endpoint, &root_provider_ids, entry.content_hash())
                 .await
                 .is_err()
             {
@@ -2515,6 +2584,51 @@ async fn run_presence_once(
                 continue;
             }
             state.candidates.insert(id, parsed.last_seen_ms);
+        }
+
+        let tick_peer_addrs = merged_peer_addrs(root_ticket_nodes, presence_peers, self_id);
+        let expects_peers = tick_peer_addrs.iter().any(|addr| addr.id != self_id);
+        if !expects_peers {
+            continue;
+        }
+        root_doc
+            .start_sync(tick_peer_addrs.clone())
+            .await
+            .context("nudging root document sync")?;
+        match current_gossip_neighbors(gossip, root_namespace).await {
+            Ok(neighbors) if neighbors.is_empty() => {
+                empty_neighbor_ticks += 1;
+                eprintln!(
+                    "presence found zero gossip neighbors for root document {root_namespace} ({empty_neighbor_ticks} consecutive tick(s))"
+                );
+                if empty_neighbor_ticks >= 2 {
+                    eprintln!(
+                        "root document {root_namespace} has had zero gossip neighbors for {empty_neighbor_ticks} consecutive ticks - forcing leave and reimport"
+                    );
+                    if let Err(error) = root_doc.leave().await {
+                        eprintln!(
+                            "root document leave failed during forced reactivation: {error:?}"
+                        );
+                    }
+                    let fresh_ticket = DocTicket::from_str(root_ticket_text)
+                        .context("reparsing root ticket for forced reactivation")?;
+                    let fresh_doc = docs
+                        .import(fresh_ticket)
+                        .await
+                        .context("reimporting root document for forced reactivation")?;
+                    fresh_doc
+                        .start_sync(tick_peer_addrs)
+                        .await
+                        .context("restarting root document sync after forced reactivation")?;
+                    anyhow::bail!(
+                        "root document {root_namespace} forced reactivation after {empty_neighbor_ticks} consecutive empty-neighbor ticks"
+                    );
+                }
+            }
+            Ok(_) => empty_neighbor_ticks = 0,
+            Err(error) => {
+                eprintln!("presence neighbor check failed for root document: {error:?}");
+            }
         }
     }
 }
