@@ -2750,13 +2750,15 @@ async fn run_provider_live_sync_once(
                     "{} provider live sync periodic resync for {namespace}",
                     unix_now_ms()
                 );
-                if let Err(error) = doc
-                    .start_sync(
-                        refreshed_sync_peers(&endpoint, &tick_peer_addrs, Some(&presence_peers))
-                            .await,
-                    )
-                    .await
-                {
+                // Previously ran every known peer through refreshed_sync_peers()
+                // first - a full connect-and-drop DOCS_ALPN dial purely to
+                // refresh addressing, on every single peer, every tick,
+                // regardless of whether we already have a working connection
+                // to them. That's redundant: the real reconciliation dial
+                // start_sync() triggers immediately below resolves each
+                // peer's current address through the same endpoint machinery
+                // on its own. Pass tick_peer_addrs straight through instead.
+                if let Err(error) = doc.start_sync(tick_peer_addrs).await {
                     eprintln!(
                         "{} provider live sync periodic start_sync failed for {namespace}: {error:?}",
                         unix_now_ms()

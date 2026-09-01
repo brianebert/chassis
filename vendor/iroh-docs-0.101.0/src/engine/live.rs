@@ -566,6 +566,18 @@ impl LiveActor {
                     debug!(%e, "failed to register peer for document")
                 }
 
+                // chassis patch: promote this peer into gossip's active view now,
+                // since we just proved it's alive and speaks the protocol correctly -
+                // for both dial-initiated and accept-initiated syncs. Without this,
+                // gossip only learns about peers from the coarse, periodic
+                // start_sync()/join_peers() bootstrap list, so a fully synced peer can
+                // sit outside the active view indefinitely (join_peers already
+                // subscribes to the namespace, so this only issues a targeted
+                // JoinPeers command, not a fresh subscribe).
+                if let Err(err) = self.gossip.join(namespace, vec![peer]).await {
+                    debug!(%err, "failed to join gossip with freshly-synced peer");
+                }
+
                 // broadcast a sync report to our neighbors, but only if we received new entries.
                 if details.outcome.num_recv > 0 {
                     info!("broadcast sync report to neighbors");

@@ -310,6 +310,24 @@ fn handle_out_event<PI: PeerIdentity>(
     trace!("out: {event:?}");
     match event {
         topic::OutEvent::SendMessage(to, message) => {
+            // chassis patch: register this topic as caring about `to` the
+            // moment we send them anything, not only once they reply.
+            // `conns` previously updated only on RecvMessage (see the
+            // InEventMapped::TopicEvent branch above), which left every
+            // peer we'd only ever dialed - never heard back from -
+            // unregistered here. The very next DisconnectPeer for that
+            // peer on this topic (e.g. the dial failing) would then find
+            // no entry for it, assume some other topic must still want
+            // it, and silently drop the disconnect instead of forwarding
+            // it to net.rs. net.rs's own per-peer queue is only cleared
+            // on a forwarded DisconnectPeer, so that peer's redial gate
+            // (`if queue.is_empty() { queue_dial(...) }`) then stays
+            // permanently blocked - confirmed in production logs as a
+            // peer's queue going silently dead after its second
+            // consecutive disconnect (its first one succeeded only
+            // because an earlier RecvMessage had, coincidentally,
+            // already registered it).
+            conns.entry(to).or_default().insert(topic);
             outbox.push(OutEvent::SendMessage(to, Message { topic, message }))
         }
         topic::OutEvent::EmitEvent(event) => outbox.push(OutEvent::EmitEvent(topic, event)),
@@ -317,9 +335,19 @@ fn handle_out_event<PI: PeerIdentity>(
             outbox.push(OutEvent::ScheduleTimer(delay, Timer { topic, timer }))
         }
         topic::OutEvent::DisconnectPeer(peer) => {
+            // chassis patch: `list.remove(&topic) || list.is_empty()` used
+            // `remove`'s return value (whether *this* topic was present)
+            // as part of the "no topics left" check - `||` short-circuits
+            // to true whenever this topic was found, even if other topics
+            // remain in the set afterward. That tears down a connection
+            // still wanted by a sibling topic. The only thing that should
+            // matter is the set's state *after* removing this topic.
             let empty = conns
                 .get_mut(&peer)
-                .map(|list| list.remove(&topic) || list.is_empty())
+                .map(|list| {
+                    list.remove(&topic);
+                    list.is_empty()
+                })
                 .unwrap_or(false);
             if empty {
                 conns.remove(&peer);
@@ -377,5 +405,114 @@ fn track_in_event<PI: Serialize>(event: &InEvent<PI>, metrics: &Metrics) {
                     .inc_by(message.size().unwrap_or(0) as u64);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod chassis_patch_tests {
+    use rand::SeedableRng;
+
+    use super::*;
+
+    // Regression test for a real incident (2026-08-30/31, chassis project):
+    // a peer we only ever dialed - never received a single message from -
+    // had its DisconnectPeer silently dropped at this multi-topic
+    // forwarding layer, because `conns` (`peer_topics`) was populated only
+    // by RecvMessage. `handle_connection_closed` (see the chassis patch in
+    // hyparview.rs) correctly emits a per-topic DisconnectPeer even for a
+    // peer that never reached the active view - but that signal died right
+    // here, before ever reaching net.rs, because `conns.get_mut(&peer)`
+    // found no entry for a peer this topic had only sent to. net.rs's own
+    // per-peer PeerState::Pending queue is only cleared by a *forwarded*
+    // DisconnectPeer, so the redial gate stayed permanently blocked.
+    // Confirmed in production logs across three real sidecars: each peer's
+    // first post-incident disconnect worked (an earlier RecvMessage had,
+    // coincidentally, already registered it), and every disconnect after
+    // that was silently swallowed for the rest of the process's life. See
+    // vendor/README-patch.md in the chassis repo for the full trace.
+    #[test]
+    fn send_only_peer_disconnect_reaches_transport_layer() {
+        let rng = rand::rngs::StdRng::seed_from_u64(1);
+        let mut state: State<u64, _> = State::new(0u64, PeerData::default(), Config::default(), rng);
+        let topic = TopicId::from_bytes([1u8; 32]);
+        let now = Instant::now();
+
+        // Ask to join peer 1 on this topic - mirrors net.rs's join_peers
+        // issuing a fresh dial in response to an application-level
+        // join_peers/rejoin request. This sends peer 1 a Join message, but
+        // peer 1 never replies with anything - the dial fails before any
+        // RecvMessage ever arrives from it.
+        let out: Vec<_> = state
+            .handle(
+                InEvent::Command(topic, Command::Join(vec![1u64])),
+                now,
+                None,
+            )
+            .collect();
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, OutEvent::SendMessage(peer, _) if *peer == 1u64)),
+            "expected a Join message sent to peer 1"
+        );
+
+        // The dial fails - mirrors net.rs's dialer-failure branch feeding
+        // PeerDisconnected back into the state machine. Peer 1 never sent
+        // us anything, so `conns` has never been told this topic uses it.
+        let out: Vec<_> = state
+            .handle(InEvent::PeerDisconnected(1u64), now, None)
+            .collect();
+
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, OutEvent::DisconnectPeer(peer) if *peer == 1u64)),
+            "a peer we only ever sent messages to (never received a reply \
+             from) must still have its DisconnectPeer forwarded to the \
+             transport layer - without this, net.rs's PeerState::Pending \
+             queue for that peer is never cleared and no future join/redial \
+             attempt can ever succeed again."
+        );
+    }
+
+    // Regression test for the second bug found alongside the one above:
+    // the "is this peer still needed by another topic" check used
+    // `list.remove(&topic) || list.is_empty()`, which short-circuits to
+    // true whenever *this* topic was present in the set, even if other
+    // topics remain in it afterward - tearing down a connection a sibling
+    // topic still wants. The check must depend only on the set's state
+    // after removing this topic.
+    #[test]
+    fn shared_peer_disconnect_on_one_topic_keeps_connection_for_sibling_topic() {
+        let topic_a = TopicId::from_bytes([1u8; 32]);
+        let topic_b = TopicId::from_bytes([2u8; 32]);
+
+        // Peer 1 is registered as used by both topics, exactly as the
+        // SendMessage fix above would have left `conns` after each topic
+        // sent it something.
+        let mut conns: ConnsMap<u64> = HashMap::new();
+        conns.insert(1u64, [topic_a, topic_b].into_iter().collect());
+        let mut outbox: Outbox<u64> = Vec::new();
+
+        // Topic A alone decides to disconnect peer 1 - topic B still uses it.
+        handle_out_event(
+            topic_a,
+            topic::OutEvent::DisconnectPeer(1u64),
+            &mut conns,
+            &mut outbox,
+        );
+
+        assert!(
+            !outbox
+                .iter()
+                .any(|e| matches!(e, OutEvent::DisconnectPeer(peer) if *peer == 1u64)),
+            "topic A disconnecting peer 1 must not tear down the shared \
+             connection while topic B still uses it"
+        );
+        assert!(
+            conns
+                .get(&1u64)
+                .map(|topics| topics.contains(&topic_b))
+                .unwrap_or(false),
+            "topic B's registration for peer 1 must survive topic A's own disconnect"
+        );
     }
 }

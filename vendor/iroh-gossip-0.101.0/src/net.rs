@@ -19,7 +19,7 @@ use irpc::WithChannels;
 use n0_error::{e, stack_error};
 use n0_future::{
     task::{self, AbortOnDropHandle, JoinSet},
-    time::Instant,
+    time::{timeout, Duration, Instant},
     Stream, StreamExt as _,
 };
 use rand::{rngs::StdRng, SeedableRng};
@@ -990,13 +990,58 @@ impl Stream for TopicCommandStream {
     }
 }
 
+// chassis patch: `Endpoint::connect` can hang indefinitely with no
+// built-in bound - `resolve_remote` (iroh's own socket.rs) awaits a
+// oneshot reply from its internal RemoteStateActor with no timeout of its
+// own, so if that actor's address-lookup task ever stalls (e.g. a relay
+// request hanging on a half-open connection), the whole connect future
+// never resolves. Unlike this project's own docs-ALPN dials (main.rs),
+// which already wrap every connect in an explicit 10s timeout, this
+// crate's own Dialer had no such bound - and `queue_dial`'s dedup
+// (`is_pending`) means a single hung dial permanently blocks every future
+// redial attempt to that peer, since nothing ever completes to clear it.
+// Confirmed in production: five simultaneous dials from one sidecar never
+// resolved (no success, no failure) for over an hour, while sibling
+// sidecars - whose dials to the same unreachable peers completed and
+// retried normally - kept working. `DialOutcome` distinguishes a genuine
+// `ConnectError` from this timeout so both are handled identically by the
+// caller (PeerDisconnected fires either way, unless already active).
+const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+enum DialOutcome {
+    Connect(iroh::endpoint::ConnectError),
+    TimedOut,
+}
+
+impl std::fmt::Display for DialOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DialOutcome::Connect(err) => write!(f, "{err}"),
+            DialOutcome::TimedOut => write!(f, "timed out after {DIAL_TIMEOUT:?} (chassis dial timeout)"),
+        }
+    }
+}
+
+/// Bounds an in-flight connect attempt to `duration`, mapping a real
+/// completion straight through and an elapsed timeout to
+/// [`DialOutcome::TimedOut`] - the one seam that makes the timeout itself
+/// unit-testable without waiting out the real, 30-second [`DIAL_TIMEOUT`].
+async fn bounded_connect(
+    connect: impl std::future::Future<Output = Result<Connection, iroh::endpoint::ConnectError>>,
+    duration: Duration,
+) -> Result<Connection, DialOutcome> {
+    match timeout(duration, connect).await {
+        Ok(Ok(conn)) => Ok(conn),
+        Ok(Err(err)) => Err(DialOutcome::Connect(err)),
+        Err(_elapsed) => Err(DialOutcome::TimedOut),
+    }
+}
+
 #[derive(Debug)]
 struct Dialer {
     endpoint: Endpoint,
-    pending: JoinSet<(
-        EndpointId,
-        Option<Result<Connection, iroh::endpoint::ConnectError>>,
-    )>,
+    pending: JoinSet<(EndpointId, Option<Result<Connection, DialOutcome>>)>,
     pending_dials: HashMap<EndpointId, CancellationToken>,
 }
 
@@ -1023,7 +1068,10 @@ impl Dialer {
                 let res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => None,
-                    res = endpoint.connect(endpoint_id, &alpn) => Some(res),
+                    res = bounded_connect(
+                        endpoint.connect(endpoint_id, &alpn),
+                        DIAL_TIMEOUT,
+                    ) => Some(res),
                 };
                 (endpoint_id, res)
             }
@@ -1038,12 +1086,7 @@ impl Dialer {
 
     /// Waits for the next dial operation to complete.
     /// `None` means disconnected
-    async fn next_conn(
-        &mut self,
-    ) -> (
-        EndpointId,
-        Option<Result<Connection, iroh::endpoint::ConnectError>>,
-    ) {
+    async fn next_conn(&mut self) -> (EndpointId, Option<Result<Connection, DialOutcome>>) {
         match self.pending_dials.is_empty() {
             false => {
                 let (endpoint_id, res) = loop {
@@ -1091,6 +1134,37 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::api::{ApiError, GossipReceiver, GossipSender};
+
+    // Regression test for a real incident (2026-08-31, chassis project): a
+    // dial that never resolves - success or failure - blocked every future
+    // redial to that peer forever, because `Dialer::queue_dial` wrapped
+    // `Endpoint::connect` in no timeout of its own, and `is_pending`'s
+    // dedup means nothing else can ever start a fresh dial to that peer
+    // until the stuck one completes. Confirmed in production: five
+    // simultaneous dials from one sidecar never resolved for over an
+    // hour, while sibling sidecars - whose dials to the same unreachable
+    // peers failed and retried normally - kept working. This can't be
+    // reproduced with the real 30s `DIAL_TIMEOUT` in a fast unit test, so
+    // it drives `bounded_connect` - the exact seam `queue_dial` calls -
+    // directly, with a connect future that never resolves and a short
+    // test-only duration standing in for `DIAL_TIMEOUT`.
+    #[tokio::test]
+    async fn bounded_connect_does_not_hang_forever() {
+        let never_resolves = std::future::pending();
+        let result = timeout(
+            Duration::from_millis(500),
+            bounded_connect(never_resolves, Duration::from_millis(50)),
+        )
+        .await
+        .expect("bounded_connect must itself return well within the outer test timeout");
+
+        assert!(
+            matches!(result, Err(DialOutcome::TimedOut)),
+            "a connect future that never resolves must produce DialOutcome::TimedOut, \
+             not hang - net.rs's dial-failure branch (which triggers PeerDisconnected \
+             and clears the redial gate) only ever runs once this future completes"
+        );
+    }
 
     struct ManualActorLoop {
         actor: Actor,
