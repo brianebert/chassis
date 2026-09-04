@@ -2837,6 +2837,21 @@ async fn run_presence_once(
     let self_id = endpoint.id();
     let root_provider_ids: Vec<EndpointId> =
         root_ticket_nodes.iter().map(|node| node.id).collect();
+    // One-time dial-out from the ticket's/presence's known peer list, at
+    // task start (which for presence means process startup or a
+    // sleep-aware resume) - not repeated on every tick below. HyParView's
+    // own repair (`refill_active_from_passive`) handles reconnection among
+    // whichever peers are still alive after that; this seed is only what
+    // gets HyParView something to work with in the first place, since it
+    // has no bootstrap/discovery mechanism of its own (see the removed
+    // per-tick nudge below and vendor/README-patch.md for the full
+    // reasoning - a clean pause's `Disconnect{alive:false}` purges a peer
+    // from the *passive* view too, not just active, so nothing organic is
+    // left to rediscover it without this).
+    root_doc
+        .start_sync(merged_peer_addrs(root_ticket_nodes, presence_peers, self_id))
+        .await
+        .context("bootstrapping root document sync")?;
     let mut ticker = tokio::time::interval(PRESENCE_HEARTBEAT_INTERVAL);
     let mut empty_neighbor_ticks: u32 = 0;
     loop {
@@ -2915,10 +2930,22 @@ async fn run_presence_once(
         if !expects_peers {
             continue;
         }
-        root_doc
-            .start_sync(tick_peer_addrs.clone())
-            .await
-            .context("nudging root document sync")?;
+        // No per-tick `start_sync` nudge here on purpose (removed
+        // 2026-09-04, having previously only fired on zero-neighbor ticks -
+        // see git history for that intermediate version). `handle_join` in
+        // proto/hyparview.rs sends `Message::Join` unconditionally, with no
+        // backoff, every time it's called - even gated to "only when
+        // empty," that was still a redial once a minute, forever, toward a
+        // peer that's actually asleep or offline (confirmed via nobody.
+        // news's logs during a 2026-09-02 lid-closed window). HyParView's
+        // own repair (`refill_active_from_passive`) already reconnects
+        // through whichever *other* peers are still alive whenever one
+        // drops, with no help needed here. The only redial this namespace
+        // gets between task starts is the escalation branch below - forcing
+        // a full leave-and-reimport (which is itself a task restart in all
+        // but name) after sustained isolation, preserving the safety net
+        // the 2026-09-01 zero-neighbors incident needed without generating
+        // traffic on every single empty tick along the way.
         match current_gossip_neighbors(gossip, root_namespace).await {
             Ok(neighbors) if neighbors.is_empty() => {
                 empty_neighbor_ticks += 1;
@@ -3161,6 +3188,23 @@ async fn run_provider_live_sync_once(
                 // against once presence catches up, without waiting for a
                 // full task restart.
                 let expects_peers = tick_peer_addrs.iter().any(|addr| addr.id != endpoint.id());
+                // No per-tick `start_sync` nudge here on purpose (removed
+                // 2026-09-04 - see git history for the intermediate version
+                // that only nudged on zero-neighbor ticks, and the matching
+                // comment in `run_presence_once` for the full reasoning).
+                // `handle_join` in proto/hyparview.rs sends `Message::Join`
+                // unconditionally, with no backoff, every time it's called -
+                // even gated to "only when empty," that was still a redial
+                // once a minute, forever, toward a peer that's actually
+                // asleep or offline. HyParView's own repair
+                // (`refill_active_from_passive`) already reconnects through
+                // whichever other peers are still alive whenever one drops.
+                // The only redial this namespace gets between task starts is
+                // the escalation branch below - `bail!`ing to force a full
+                // task restart (which re-runs this function's own bootstrap
+                // `start_sync` above) after sustained isolation, preserving
+                // the safety net the 2026-09-01 zero-neighbors incident
+                // needed without generating traffic on every empty tick.
                 if expects_peers {
                     match current_gossip_neighbors(&gossip, namespace_id).await {
                         Ok(neighbors) if neighbors.is_empty() => {
@@ -3197,21 +3241,6 @@ async fn run_provider_live_sync_once(
                     "{} provider live sync periodic resync for {namespace}",
                     unix_now_ms()
                 );
-                // Previously ran every known peer through refreshed_sync_peers()
-                // first - a full connect-and-drop DOCS_ALPN dial purely to
-                // refresh addressing, on every single peer, every tick,
-                // regardless of whether we already have a working connection
-                // to them. That's redundant: the real reconciliation dial
-                // start_sync() triggers immediately below resolves each
-                // peer's current address through the same endpoint machinery
-                // on its own. Pass tick_peer_addrs straight through instead.
-                if let Err(error) = doc.start_sync(tick_peer_addrs).await {
-                    eprintln!(
-                        "{} provider live sync periodic start_sync failed for {namespace}: {error:?}",
-                        unix_now_ms()
-                    );
-                    continue;
-                }
                 if let Err(error) = sync_provider_doc_current_entries_once(
                     &store,
                     &endpoint,
