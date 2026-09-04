@@ -2820,7 +2820,11 @@ async fn run_presence_once(
     docs: &Docs,
     gossip: &Gossip,
     root_namespace: iroh_docs::NamespaceId,
-    root_ticket_text: &str,
+    // Unused while escalation is disabled for experimentation - see the
+    // comment above the neighbor-check match below. Kept (not deleted) so
+    // reverting that disable doesn't also require re-threading this
+    // parameter back through every call site.
+    _root_ticket_text: &str,
     root_ticket_nodes: &[EndpointAddr],
     presence_peers: &SharedPresencePeers,
     stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
@@ -2946,39 +2950,23 @@ async fn run_presence_once(
         // but name) after sustained isolation, preserving the safety net
         // the 2026-09-01 zero-neighbors incident needed without generating
         // traffic on every single empty tick along the way.
+        // Escalation (forced leave+reimport+restart after sustained
+        // isolation) deliberately disabled 2026-09-04 for experimentation -
+        // see git history for the full leave/reimport/bail sequence that
+        // used to run here once `empty_neighbor_ticks >= 2`. The counter and
+        // log line stay so the experiment's own behavior is still
+        // observable; the recovery action they used to trigger doesn't run.
+        // This trades away the 2026-09-01 zero-neighbors safety net - a
+        // topic that never gets *anything* else to reactivate it (nothing
+        // ever browses the root document's own route) could now sit at zero
+        // neighbors indefinitely with nothing forcing it to try a fresh
+        // `docs.import`/`start_sync`. Revert this commit to restore it.
         match current_gossip_neighbors(gossip, root_namespace).await {
             Ok(neighbors) if neighbors.is_empty() => {
                 empty_neighbor_ticks += 1;
                 eprintln!(
                     "presence found zero gossip neighbors for root document {root_namespace} ({empty_neighbor_ticks} consecutive tick(s))"
                 );
-                if empty_neighbor_ticks >= 2 {
-                    eprintln!(
-                        "root document {root_namespace} gossip actor diagnostics: {:?}",
-                        gossip.diagnostic_counters()
-                    );
-                    eprintln!(
-                        "root document {root_namespace} has had zero gossip neighbors for {empty_neighbor_ticks} consecutive ticks - forcing leave and reimport"
-                    );
-                    if let Err(error) = root_doc.leave().await {
-                        eprintln!(
-                            "root document leave failed during forced reactivation: {error:?}"
-                        );
-                    }
-                    let fresh_ticket = DocTicket::from_str(root_ticket_text)
-                        .context("reparsing root ticket for forced reactivation")?;
-                    let fresh_doc = docs
-                        .import(fresh_ticket)
-                        .await
-                        .context("reimporting root document for forced reactivation")?;
-                    fresh_doc
-                        .start_sync(tick_peer_addrs)
-                        .await
-                        .context("restarting root document sync after forced reactivation")?;
-                    anyhow::bail!(
-                        "root document {root_namespace} forced reactivation after {empty_neighbor_ticks} consecutive empty-neighbor ticks"
-                    );
-                }
             }
             Ok(_) => empty_neighbor_ticks = 0,
             Err(error) => {
@@ -3199,12 +3187,16 @@ async fn run_provider_live_sync_once(
                 // asleep or offline. HyParView's own repair
                 // (`refill_active_from_passive`) already reconnects through
                 // whichever other peers are still alive whenever one drops.
-                // The only redial this namespace gets between task starts is
-                // the escalation branch below - `bail!`ing to force a full
-                // task restart (which re-runs this function's own bootstrap
-                // `start_sync` above) after sustained isolation, preserving
-                // the safety net the 2026-09-01 zero-neighbors incident
-                // needed without generating traffic on every empty tick.
+                // Between task starts, this namespace used to also get an
+                // escalation branch here - `bail!`ing to force a full task
+                // restart (re-running this function's own bootstrap
+                // `start_sync` above) after `empty_neighbor_ticks >= 2`.
+                // Disabled 2026-09-04 for experimentation (see the matching
+                // disable in `run_presence_once` for the full tradeoff);
+                // the counter and log line stay for observability, the
+                // restart they used to trigger doesn't run. Revert this
+                // commit to restore the 2026-09-01 zero-neighbors safety net
+                // this traded away.
                 if expects_peers {
                     match current_gossip_neighbors(&gossip, namespace_id).await {
                         Ok(neighbors) if neighbors.is_empty() => {
@@ -3213,16 +3205,6 @@ async fn run_provider_live_sync_once(
                                 "{} provider live sync found zero gossip neighbors for {namespace} ({empty_neighbor_ticks} consecutive tick(s))",
                                 unix_now_ms()
                             );
-                            if empty_neighbor_ticks >= 2 {
-                                eprintln!(
-                                    "{} provider live sync gossip actor diagnostics for {namespace}: {:?}",
-                                    unix_now_ms(),
-                                    gossip.diagnostic_counters()
-                                );
-                                anyhow::bail!(
-                                    "{namespace} has had zero gossip neighbors for {empty_neighbor_ticks} consecutive resync ticks - forcing live sync restart"
-                                );
-                            }
                         }
                         Ok(_) => empty_neighbor_ticks = 0,
                         Err(error) => {
