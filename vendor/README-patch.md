@@ -226,6 +226,59 @@ issue.
 Applied via the same `[patch.crates-io]` entry as the other `iroh-gossip`
 patches above - all three live in this one vendored copy.
 
+# Local patch: iroh-gossip 0.101.0 (fourth patch, same crate)
+
+Adds `Gossip::diagnostic_counters() -> DiagnosticCounters`, backed by a new
+`AtomicDiagnosticCounters` struct shared between `Inner` (written from
+`Gossip::handle_connection`, the `ProtocolHandler::accept` entry point) and
+`Actor` (written once per `tokio::select!` arm resolution inside
+`event_loop`). Plain `AtomicU64`s, not the existing `iroh_metrics::Counter`-
+based `Metrics` struct already in this file - this project doesn't enable
+`iroh-gossip`'s `"metrics"` feature (see `Cargo.toml`), so every existing
+`self.metrics.actor_tick_*.inc()` call already here is presently a no-op.
+
+Reason: investigating a 2026-09-03 incident (one local sidecar, `4949`,
+isolated from its whole fleet for hours) turned up a case none of the three
+patches above explain. A caller's `endpoint.connect(target, GOSSIP_ALPN)`
+against the stuck sidecar reported success - proving `iroh`'s own
+`Router`/`Endpoint::accept` path was healthy - yet the stuck sidecar's own
+log never showed the `"connection established"` line `connection_loop`
+logs immediately once `event_loop`'s `local_rx` arm dequeues a
+`LocalActorMessage::HandleConnection`. That arm is the *only* place a
+`Router`-accepted connection enters this actor
+(`Gossip::handle_connection` sends into `local_tx`, capacity 16); nothing
+in this file's log output distinguishes "the send into that channel is
+stuck" from "the send succeeded but the actor never drained it" from "the
+actor drained it but `handle_connection`'s own dispatch failed silently" -
+all three look identical (nothing) from outside. A live thread-stack sample
+(macOS `sample`) confirmed the actor's `event_loop` task was genuinely
+still scheduled and doing real work elsewhere during the incident, ruling
+out a full deadlock but not resolving which of the three explanations
+applied.
+
+`local_accept_sent` (incremented in `Gossip::handle_connection`, before the
+channel send) versus `local_accept_processed` (incremented in the actor's
+`HandleConnection` match arm, after dequeue) is the piece that actually
+answers the open question: if `sent` keeps advancing while `processed`
+stays flat, the fault is the channel handoff itself; if both advance
+together but no matching `NeighborUp` ever follows, the fault is further
+downstream. The remaining `tick_*` counters cover every other `select!`
+arm (`rpc_rx`, `command_rx`, endpoint address updates, the dialer,
+`in_event_rx`, timers, `connection_tasks`, `topic_event_forwarders`) for
+the same reason - so a future incident can show whether *only* `local_rx`
+is starved or whether the whole loop is unhealthy, without needing a fresh
+live-sampling session each time.
+
+Deliberately not a new periodic ticker: `bottom_up`'s own `main.rs` prints
+a snapshot (`gossip.diagnostic_counters()`) only at the two points that
+already log "zero gossip neighbors, forcing a leave-and-reimport/restart"
+(`run_presence_once`, `run_provider_live_sync_once`) - a real anomaly the
+existing watchdog logic already detected. Zero added log volume during
+healthy operation; the counters exist for the one time they're needed.
+
+Applied via the same `[patch.crates-io]` entry as the other `iroh-gossip`
+patches above.
+
 # Local patch: iroh-docs 0.101.0
 
 `iroh-docs-0.101.0/src/engine/live.rs`'s `LiveActor::accept_sync_request` is

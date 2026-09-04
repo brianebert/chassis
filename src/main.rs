@@ -51,6 +51,9 @@ const LISTEN_ENV: &str = "BOTTOM_UP_LISTEN";
 const PATH_PREFIX_ENV: &str = "BOTTOM_UP_PATH_PREFIX";
 const WATCH_TOPICS_ENV: &str = "BOTTOM_UP_WATCH_TOPICS";
 const ROOT_TICKET_ENV: &str = "BOTTOM_UP_ROOT_TICKET";
+const SLEEP_AWARE_SYNC_ENV: &str = "BOTTOM_UP_SLEEP_AWARE_SYNC";
+const IDLE_SYNC_TIMEOUT_ENV: &str = "BOTTOM_UP_IDLE_SYNC_TIMEOUT";
+const CLAMSHELL_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const APPS_KEY_PREFIX: &str = "apps/";
 const TOPICS_KEY_PREFIX: &str = "topics/";
 const PRESENCE_KEY_PREFIX: &str = "presence/";
@@ -169,6 +172,18 @@ impl SyncRegistry {
             .lock()
             .expect("sync registry task lock poisoned")
             .remove(namespace)
+    }
+
+    /// Snapshot of every namespace with a currently-registered live-sync
+    /// task, for the sleep-aware pause action to stop all of them at once
+    /// (as opposed to `is_running`'s single-namespace check).
+    fn running_namespaces(&self) -> Vec<String> {
+        self.tasks
+            .lock()
+            .expect("sync registry task lock poisoned")
+            .keys()
+            .cloned()
+            .collect()
     }
 }
 
@@ -768,6 +783,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
     // (potentially broadly-readable) root document itself. Absent by
     // default; doesn't change behavior unless configured.
     let mut root_namespace: Option<iroh_docs::NamespaceId> = None;
+    let mut root_presence_args: Option<(iroh_docs::NamespaceId, String, Vec<EndpointAddr>)> = None;
     if let Ok(root_ticket_text) = std::env::var(ROOT_TICKET_ENV) {
         let root_ticket =
             DocTicket::from_str(&root_ticket_text).context("parsing BOTTOM_UP_ROOT_TICKET")?;
@@ -810,9 +826,21 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             docs.clone(),
             gossip.clone(),
             namespace,
-            root_ticket_text,
-            root_ticket_nodes,
+            root_ticket_text.clone(),
+            root_ticket_nodes.clone(),
             presence_peers.clone(),
+        );
+        root_presence_args = Some((namespace, root_ticket_text, root_ticket_nodes));
+    }
+    if std::env::var(SLEEP_AWARE_SYNC_ENV).is_ok() {
+        spawn_sleep_aware_sync_guard(
+            store.clone(),
+            endpoint.clone(),
+            docs.clone(),
+            gossip.clone(),
+            presence_peers.clone(),
+            provider.clone(),
+            root_presence_args,
         );
     }
     println!("presenting documents at http://{listen}/");
@@ -2187,6 +2215,24 @@ fn record_namespace_request(namespace: &str) {
         .insert(namespace.to_string(), Instant::now());
 }
 
+/// Process-wide "last locally requested at" across every namespace, driving
+/// the optional idle half of sleep-aware sync (see
+/// `spawn_sleep_aware_sync_guard`) - deliberately a single timestamp rather
+/// than derived from `NAMESPACE_ACTIVITY`'s per-namespace map, since the
+/// question here is simply "has anything local happened recently," not
+/// "which specific namespace."
+static LAST_LOCAL_ACTIVITY: OnceLock<StdMutex<Instant>> = OnceLock::new();
+
+fn last_local_activity() -> &'static StdMutex<Instant> {
+    LAST_LOCAL_ACTIVITY.get_or_init(|| StdMutex::new(Instant::now()))
+}
+
+fn record_global_activity() {
+    *last_local_activity()
+        .lock()
+        .expect("last local activity lock poisoned") = Instant::now();
+}
+
 /// Ensures `namespace` has a live-sync task running, spawning one from its
 /// known ticket if it doesn't, and always records this as fresh activity
 /// (resetting the idle clock) whether or not a spawn was needed. A no-op for
@@ -2212,6 +2258,7 @@ fn ensure_namespace_syncing(
     namespace: &str,
 ) {
     record_namespace_request(namespace);
+    record_global_activity();
     if sync_registry().is_running(namespace) {
         return;
     }
@@ -2256,6 +2303,37 @@ fn ensure_namespace_syncing(
 /// this window is negligible (setup's own dial is bounded to ~10s), but a
 /// far shorter idle timeout used for testing can hit it reliably - which is
 /// how this was found, not by reasoning about it in the abstract.
+/// Gracefully stops a namespace's live-sync task if one is registered:
+/// signals it, waits up to 5s for its own `doc.leave()`-then-exit (see
+/// `SyncTaskHandle`'s own doc comment for why this matters over a bare
+/// `abort()`), and force-aborts as a last resort. Always clears this
+/// namespace's `NAMESPACE_ACTIVITY` entry regardless of whether a task was
+/// actually found, so callers don't need their own not-found branch just to
+/// keep that map from accumulating stale entries.
+///
+/// Shared between `spawn_namespace_idle_sweep` (one namespace, on its own
+/// idle timeout) and the sleep-aware pause action (every namespace, all at
+/// once, on a lid-close or global-idle trigger) - same teardown, different
+/// callers deciding when it applies.
+async fn graceful_stop_namespace(namespace: &str, log_prefix: &str) {
+    if let Some(SyncTaskHandle { join, stop }) = sync_registry().take_for_graceful_stop(namespace)
+    {
+        let abort_handle = join.abort_handle();
+        let _ = stop.send(());
+        if tokio::time::timeout(Duration::from_secs(5), join)
+            .await
+            .is_err()
+        {
+            eprintln!("{log_prefix}: {namespace} did not stop within 5s, forcing abort");
+            abort_handle.abort();
+        }
+    }
+    namespace_activity()
+        .lock()
+        .expect("namespace activity lock poisoned")
+        .remove(namespace);
+}
+
 fn spawn_namespace_idle_sweep() {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(NAMESPACE_IDLE_SWEEP_INTERVAL);
@@ -2273,36 +2351,221 @@ fn spawn_namespace_idle_sweep() {
                     .collect()
             };
             for namespace in idle_namespaces {
-                let Some(SyncTaskHandle { join, stop }) =
-                    sync_registry().take_for_graceful_stop(&namespace)
-                else {
-                    // Already gone (e.g. removed by a directory tombstone) -
-                    // nothing to stop, just stop tracking its activity.
-                    namespace_activity()
-                        .lock()
-                        .expect("namespace activity lock poisoned")
-                        .remove(&namespace);
-                    continue;
-                };
-                let abort_handle = join.abort_handle();
-                let _ = stop.send(());
-                if tokio::time::timeout(Duration::from_secs(5), join)
-                    .await
-                    .is_err()
-                {
-                    eprintln!(
-                        "namespace idle sweep: {namespace} did not stop within 5s, forcing abort"
-                    );
-                    abort_handle.abort();
-                }
-                namespace_activity()
-                    .lock()
-                    .expect("namespace activity lock poisoned")
-                    .remove(&namespace);
+                graceful_stop_namespace(&namespace, "namespace idle sweep").await;
                 println!(
                     "namespace idle sweep: torn down {namespace} after {}s idle",
                     NAMESPACE_IDLE_TIMEOUT.as_secs()
                 );
+            }
+        }
+    });
+}
+
+/// Reads the current lid state via `ioreg`, the same live property backing
+/// `pmset -g log`'s own Clamshell Sleep entries. Returns `None` (rather than
+/// a default) on any failure to read or parse it - a Mac with no clamshell,
+/// or a transient shell-out failure, should leave the caller's last-known
+/// state alone rather than be silently treated as "open".
+async fn read_clamshell_closed() -> Option<bool> {
+    // `std::process::Command` inside `spawn_blocking` rather than
+    // `tokio::process` - this crate keeps tokio's feature set to just what's
+    // used (macros/rt-multi-thread/signal/time), and a single ~4s-interval
+    // shell-out doesn't justify adding the "process" feature for it.
+    tokio::task::spawn_blocking(|| {
+        let output = std::process::Command::new("ioreg")
+            .args([
+                "-r",
+                "-k",
+                "AppleClamshellState",
+                "-d",
+                "4",
+                "-c",
+                "IOPMrootDomain",
+            ])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            if line.contains("AppleClamshellState") {
+                return Some(line.contains("Yes"));
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Gracefully stops every currently-registered namespace's live-sync task
+/// (see `graceful_stop_namespace`) and returns their names, so the caller
+/// can reactivate exactly the same set later - `ensure_namespace_syncing`
+/// looks up each one's current ticket itself, so nothing but the name needs
+/// to survive the pause.
+async fn pause_all_namespaces() -> Vec<String> {
+    let names = sync_registry().running_namespaces();
+    for namespace in &names {
+        graceful_stop_namespace(namespace, "sleep-aware sync").await;
+    }
+    names
+}
+
+/// Reactivates every namespace named in `names` via `ensure_namespace_syncing`
+/// - the same request-triggered reactivation path a browser hitting an idle
+/// namespace's route already uses, just called directly for the whole
+/// previously-active set at once instead of one at a time on request.
+fn resume_all_namespaces(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
+    provider: &SharedProviderInfo,
+    names: &[String],
+) {
+    for namespace in names {
+        ensure_namespace_syncing(store, endpoint, docs, gossip, presence_peers, provider, namespace);
+    }
+}
+
+/// Gracefully stops the presence task, if one is running (see
+/// `PresenceTaskHandle`) - same stop-signal-then-wait-then-force-abort shape
+/// as `graceful_stop_namespace`, just against the single presence slot
+/// instead of the per-namespace registry.
+///
+/// Confirmed live that the force-abort path fires more often for presence
+/// than for a namespace's own live-sync task: `run_presence_once`'s per-tick
+/// body loops over every other presence entry calling `ensure_local`, with
+/// no timeout of its own, so a tick that lands on a slow or stuck on-demand
+/// blob fetch (the same class of stall this project's on-demand fetch code
+/// can hit generally) leaves nothing polling the stop signal until that
+/// fetch resolves. Same accepted tradeoff `spawn_namespace_idle_sweep`'s own
+/// doc comment already calls out for the equivalent case there: a stuck tick
+/// costs one skipped `root_doc.leave()` and a hard abort instead of a clean
+/// exit, which is fine - it isn't a case worth adding a timeout deep inside
+/// presence's merge loop just to serve this one caller.
+async fn pause_presence() {
+    let handle = presence_task()
+        .lock()
+        .expect("presence task lock poisoned")
+        .take();
+    let Some(PresenceTaskHandle { join, stop }) = handle else {
+        return;
+    };
+    let abort_handle = join.abort_handle();
+    let _ = stop.send(());
+    if tokio::time::timeout(Duration::from_secs(5), join)
+        .await
+        .is_err()
+    {
+        eprintln!("sleep-aware sync: presence did not stop within 5s, forcing abort");
+        abort_handle.abort();
+    }
+}
+
+/// Opt-in (`BOTTOM_UP_SLEEP_AWARE_SYNC`) background guard that pauses every
+/// namespace's live sync and the presence heartbeat whenever this Mac's lid
+/// closes, and resumes them the moment it reopens - reusing `presence_peers`
+/// (untouched by the pause, since it's just in-process state) to seed the
+/// very first reconnect attempt on resume with real, recent addresses
+/// instead of starting cold. See the design discussion this was built from:
+/// repeated dark-wake cycles while the lid is closed were found to leave
+/// iroh's own per-peer connection state wedged in a way nothing but a fresh
+/// `docs.import`/`start_sync` clears (`vendor/README-patch.md` and this
+/// file's own reactivation-path comments elsewhere already document why) -
+/// rather than fight that wedged state after the fact, this stops generating
+/// the traffic that provokes the dark-wake cycles in the first place while
+/// nothing productive can happen anyway (lid closed = no one watching).
+///
+/// `BOTTOM_UP_IDLE_SYNC_TIMEOUT`, if also set, adds a second, independent
+/// trigger: pause after this many seconds of no local request activity
+/// (`LAST_LOCAL_ACTIVITY`), even with the lid open. Left unset (the
+/// default), sync stays fully active for as long as the lid is open,
+/// regardless of local idle time - lid state is the only gate. A lid-open
+/// transition always resumes immediately, overriding whatever the idle
+/// clock would otherwise say, by resetting `LAST_LOCAL_ACTIVITY` right at
+/// the moment the lid opens: the physical act of opening it counts as
+/// activity in its own right.
+fn spawn_sleep_aware_sync_guard(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    gossip: Gossip,
+    presence_peers: SharedPresencePeers,
+    provider: SharedProviderInfo,
+    root_presence_args: Option<(iroh_docs::NamespaceId, String, Vec<EndpointAddr>)>,
+) {
+    let idle_timeout = std::env::var(IDLE_SYNC_TIMEOUT_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs);
+    tokio::spawn(async move {
+        let mut lid_closed = false;
+        let mut paused = false;
+        let mut paused_namespaces: Vec<String> = Vec::new();
+        let mut tick = tokio::time::interval(CLAMSHELL_POLL_INTERVAL);
+        loop {
+            tick.tick().await;
+            let now_closed = read_clamshell_closed().await.unwrap_or(lid_closed);
+
+            if now_closed && !lid_closed {
+                println!("sleep-aware sync: lid closed");
+            }
+            if !now_closed && lid_closed {
+                println!("sleep-aware sync: lid opened");
+                // Opening the lid always counts as activity in its own
+                // right, so the idle clock (if configured) doesn't
+                // immediately veto the resume this same tick is about to
+                // trigger.
+                record_global_activity();
+            }
+            lid_closed = now_closed;
+
+            let idle_elapsed = idle_timeout.is_some_and(|timeout| {
+                last_local_activity()
+                    .lock()
+                    .expect("last local activity lock poisoned")
+                    .elapsed()
+                    >= timeout
+            });
+            let should_pause = lid_closed || idle_elapsed;
+
+            if should_pause && !paused {
+                paused = true;
+                paused_namespaces = pause_all_namespaces().await;
+                pause_presence().await;
+                println!(
+                    "sleep-aware sync: paused ({} namespace(s) stopped, presence stopped)",
+                    paused_namespaces.len()
+                );
+            } else if !should_pause && paused {
+                paused = false;
+                resume_all_namespaces(
+                    &store,
+                    &endpoint,
+                    &docs,
+                    &gossip,
+                    &presence_peers,
+                    &provider,
+                    &paused_namespaces,
+                );
+                let resumed_count = paused_namespaces.len();
+                paused_namespaces.clear();
+                if let Some((root_namespace, root_ticket_text, root_ticket_nodes)) =
+                    root_presence_args.clone()
+                {
+                    spawn_presence(
+                        store.clone(),
+                        endpoint.clone(),
+                        docs.clone(),
+                        gossip.clone(),
+                        root_namespace,
+                        root_ticket_text,
+                        root_ticket_nodes,
+                        presence_peers.clone(),
+                    );
+                }
+                println!("sleep-aware sync: resumed ({resumed_count} namespace(s))");
             }
         }
     });
@@ -2418,6 +2681,23 @@ fn merged_peer_addrs(
     addrs
 }
 
+/// Handle for the single, process-wide presence task, mirroring
+/// `SyncTaskHandle`'s shape but held as one slot rather than a per-namespace
+/// map - there is exactly one presence task per process, not one per
+/// namespace. Lets the sleep-aware pause action (see
+/// `spawn_sleep_aware_sync_guard`) signal it to stop cleanly, the same way
+/// `SyncRegistry` lets namespaces be stopped.
+struct PresenceTaskHandle {
+    join: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
+static PRESENCE_TASK: OnceLock<StdMutex<Option<PresenceTaskHandle>>> = OnceLock::new();
+
+fn presence_task() -> &'static StdMutex<Option<PresenceTaskHandle>> {
+    PRESENCE_TASK.get_or_init(|| StdMutex::new(None))
+}
+
 fn spawn_presence(
     store: FsStore,
     endpoint: Endpoint,
@@ -2428,7 +2708,8 @@ fn spawn_presence(
     root_ticket_nodes: Vec<EndpointAddr>,
     presence_peers: SharedPresencePeers,
 ) {
-    tokio::spawn(supervise_presence(
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let join = tokio::spawn(supervise_presence(
         store,
         endpoint,
         docs,
@@ -2437,7 +2718,15 @@ fn spawn_presence(
         root_ticket_text,
         root_ticket_nodes,
         presence_peers,
+        stop_rx,
     ));
+    let mut slot = presence_task().lock().expect("presence task lock poisoned");
+    if let Some(previous) = slot.replace(PresenceTaskHandle {
+        join,
+        stop: stop_tx,
+    }) {
+        previous.join.abort();
+    }
 }
 
 async fn supervise_presence(
@@ -2449,6 +2738,7 @@ async fn supervise_presence(
     root_ticket_text: String,
     root_ticket_nodes: Vec<EndpointAddr>,
     presence_peers: SharedPresencePeers,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     let mut delay = Duration::from_secs(1);
     loop {
@@ -2461,14 +2751,37 @@ async fn supervise_presence(
             &root_ticket_text,
             &root_ticket_nodes,
             &presence_peers,
+            &mut stop_rx,
         )
         .await
         {
-            Ok(()) => eprintln!("presence heartbeat ended unexpectedly"),
+            // Ok(()) is reserved for a deliberate stop request (see the
+            // stop_rx arm below) - unlike a namespace's live-sync task,
+            // presence doesn't get respawned by ensure_namespace_syncing on
+            // the next local request, so it must not auto-restart here; the
+            // sleep-aware resume action calls spawn_presence again itself
+            // when it's actually time to come back.
+            Ok(()) => {
+                eprintln!("presence heartbeat stopped by request");
+                return;
+            }
             Err(error) => eprintln!("presence heartbeat stopped: {error:?}"),
         }
         eprintln!("presence heartbeat restarting in {}s", delay.as_secs());
-        tokio::time::sleep(delay).await;
+        // A stop request landing during this backoff wait must be honored
+        // immediately too, not just while run_presence_once's own select
+        // loop is running - otherwise a pause requested right after a
+        // transient error can sit unacknowledged for up to 60s (this
+        // function's own max backoff) before `pause_presence`'s 5s wait
+        // gives up and force-aborts instead of getting the clean
+        // `root_doc.leave()` a graceful stop is supposed to guarantee.
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = &mut stop_rx => {
+                eprintln!("presence heartbeat stopped by request during backoff");
+                return;
+            }
+        }
         delay = (delay * 2).min(Duration::from_secs(60));
     }
 }
@@ -2510,6 +2823,7 @@ async fn run_presence_once(
     root_ticket_text: &str,
     root_ticket_nodes: &[EndpointAddr],
     presence_peers: &SharedPresencePeers,
+    stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     let root_doc = docs
         .open(root_namespace)
@@ -2526,7 +2840,17 @@ async fn run_presence_once(
     let mut ticker = tokio::time::interval(PRESENCE_HEARTBEAT_INTERVAL);
     let mut empty_neighbor_ticks: u32 = 0;
     loop {
-        ticker.tick().await;
+        tokio::select! {
+            _ = &mut *stop_rx => {
+                if let Err(error) = root_doc.leave().await {
+                    eprintln!(
+                        "root document leave failed during sleep-aware pause: {error:?}"
+                    );
+                }
+                return Ok(());
+            }
+            _ = ticker.tick() => {}
+        }
         let entry = PresenceEntry {
             last_seen_ms: unix_now_ms(),
         };
@@ -2602,6 +2926,10 @@ async fn run_presence_once(
                     "presence found zero gossip neighbors for root document {root_namespace} ({empty_neighbor_ticks} consecutive tick(s))"
                 );
                 if empty_neighbor_ticks >= 2 {
+                    eprintln!(
+                        "root document {root_namespace} gossip actor diagnostics: {:?}",
+                        gossip.diagnostic_counters()
+                    );
                     eprintln!(
                         "root document {root_namespace} has had zero gossip neighbors for {empty_neighbor_ticks} consecutive ticks - forcing leave and reimport"
                     );
@@ -2842,6 +3170,11 @@ async fn run_provider_live_sync_once(
                                 unix_now_ms()
                             );
                             if empty_neighbor_ticks >= 2 {
+                                eprintln!(
+                                    "{} provider live sync gossip actor diagnostics for {namespace}: {:?}",
+                                    unix_now_ms(),
+                                    gossip.diagnostic_counters()
+                                );
                                 anyhow::bail!(
                                     "{namespace} has had zero gossip neighbors for {empty_neighbor_ticks} consecutive resync ticks - forcing live sync restart"
                                 );

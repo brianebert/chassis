@@ -4,7 +4,10 @@ use std::{
     collections::{hash_map::Entry, BTreeSet, HashMap, HashSet, VecDeque},
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
 };
 
@@ -99,6 +102,89 @@ enum LocalActorMessage {
     Shutdown { reply: oneshot::Sender<()> },
 }
 
+/// Point-in-time snapshot of [`AtomicDiagnosticCounters`], returned by
+/// [`Gossip::diagnostic_counters`].
+///
+/// Added 2026-09-03 while investigating an incident where a caller's
+/// `endpoint.connect(target, GOSSIP_ALPN)` reported success against a
+/// wedged process, yet that process's own `event_loop` never logged
+/// `"connection established"` for it - i.e. `Router` handed the connection
+/// to [`Gossip::handle_connection`], but no trace survived to tell us
+/// whether the send into `local_tx` ever completed, or whether it
+/// completed but the actor's own `local_rx` arm never dequeued it. These
+/// counters answer exactly that split without requiring the `"metrics"`
+/// feature (unused by this project - see `Cargo.toml`) or a debugger:
+/// `local_accept_sent > local_accept_processed` and staying that way is the
+/// signature of a stuck handoff; both advancing together but no matching
+/// `NeighborUp` ever following would point further downstream instead.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiagnosticCounters {
+    /// Connections `Gossip::handle_connection` attempted to hand to the actor.
+    pub local_accept_sent: u64,
+    /// Of those, how many the actor's own `local_rx` arm actually dequeued.
+    pub local_accept_processed: u64,
+    /// Times the `local_rx` arm fired at all (any variant, not just accepts).
+    pub tick_local_rx: u64,
+    /// Times the `rpc_rx` (public API call) arm fired.
+    pub tick_rpc_rx: u64,
+    /// Times the `command_rx` (per-topic command) arm fired.
+    pub tick_command_rx: u64,
+    /// Times the endpoint address-update arm fired.
+    pub tick_addr_updates: u64,
+    /// Times the dialer-completion arm fired.
+    pub tick_dialer: u64,
+    /// Times the `in_event_rx` (connection-loop-sourced protocol event) arm fired.
+    pub tick_in_event_rx: u64,
+    /// Times the timer-expiry arm fired.
+    pub tick_timers: u64,
+    /// Times the connection-task-finished arm fired.
+    pub tick_connection_tasks: u64,
+    /// Times the topic-event-forwarder-finished arm fired.
+    pub tick_topic_event_forwarders: u64,
+}
+
+/// Atomic backing store for [`DiagnosticCounters`], shared between
+/// [`Inner`] (written from the caller/Router side, in
+/// [`Gossip::handle_connection`]) and [`Actor`] (written from inside
+/// `event_loop`, once per `select!` arm resolution). Deliberately separate
+/// from the existing `Metrics` struct above: that one is gated behind the
+/// `iroh_metrics` crate's `"metrics"` feature, which this project does not
+/// enable (see `Cargo.toml`), so every `self.metrics.actor_tick_*.inc()`
+/// call already in this file is presently a no-op. Plain atomics avoid that
+/// dependency entirely and are always live.
+#[derive(Debug, Default)]
+struct AtomicDiagnosticCounters {
+    local_accept_sent: AtomicU64,
+    local_accept_processed: AtomicU64,
+    tick_local_rx: AtomicU64,
+    tick_rpc_rx: AtomicU64,
+    tick_command_rx: AtomicU64,
+    tick_addr_updates: AtomicU64,
+    tick_dialer: AtomicU64,
+    tick_in_event_rx: AtomicU64,
+    tick_timers: AtomicU64,
+    tick_connection_tasks: AtomicU64,
+    tick_topic_event_forwarders: AtomicU64,
+}
+
+impl AtomicDiagnosticCounters {
+    fn snapshot(&self) -> DiagnosticCounters {
+        DiagnosticCounters {
+            local_accept_sent: self.local_accept_sent.load(Ordering::Relaxed),
+            local_accept_processed: self.local_accept_processed.load(Ordering::Relaxed),
+            tick_local_rx: self.tick_local_rx.load(Ordering::Relaxed),
+            tick_rpc_rx: self.tick_rpc_rx.load(Ordering::Relaxed),
+            tick_command_rx: self.tick_command_rx.load(Ordering::Relaxed),
+            tick_addr_updates: self.tick_addr_updates.load(Ordering::Relaxed),
+            tick_dialer: self.tick_dialer.load(Ordering::Relaxed),
+            tick_in_event_rx: self.tick_in_event_rx.load(Ordering::Relaxed),
+            tick_timers: self.tick_timers.load(Ordering::Relaxed),
+            tick_connection_tasks: self.tick_connection_tasks.load(Ordering::Relaxed),
+            tick_topic_event_forwarders: self.tick_topic_event_forwarders.load(Ordering::Relaxed),
+        }
+    }
+}
+
 #[allow(missing_docs)]
 #[stack_error(derive, add_meta)]
 #[non_exhaustive]
@@ -124,6 +210,7 @@ pub(crate) struct Inner {
     _actor_handle: AbortOnDropHandle<()>,
     max_message_size: usize,
     metrics: Arc<Metrics>,
+    diagnostics: Arc<AtomicDiagnosticCounters>,
 }
 
 impl ProtocolHandler for Gossip {
@@ -183,6 +270,7 @@ impl Builder {
     /// Spawn a gossip actor and get a handle for it
     pub fn spawn(self, endpoint: Endpoint) -> Gossip {
         let metrics = Arc::new(Metrics::default());
+        let diagnostics = Arc::new(AtomicDiagnosticCounters::default());
         let address_lookup = GossipAddressLookup::default();
 
         // `Endpoint::address_lookup` returns `Err` when the endpoint is closed.
@@ -197,6 +285,7 @@ impl Builder {
             endpoint,
             self.config,
             metrics.clone(),
+            diagnostics.clone(),
             self.alpn,
             address_lookup,
         );
@@ -214,6 +303,7 @@ impl Builder {
                 _actor_handle: AbortOnDropHandle::new(actor_handle),
                 max_message_size,
                 metrics,
+                diagnostics,
             }
             .into(),
         }
@@ -245,6 +335,10 @@ impl Gossip {
     /// Make sure to check the ALPN protocol yourself before passing the connection.
     pub async fn handle_connection(&self, conn: Connection) -> Result<(), Error> {
         self.inner
+            .diagnostics
+            .local_accept_sent
+            .fetch_add(1, Ordering::Relaxed);
+        self.inner
             .local_tx
             .send(LocalActorMessage::HandleConnection(conn))
             .await?;
@@ -268,6 +362,14 @@ impl Gossip {
     /// Returns the metrics tracked for this gossip instance.
     pub fn metrics(&self) -> &Arc<Metrics> {
         &self.inner.metrics
+    }
+
+    /// Returns a snapshot of this instance's actor-loop diagnostic counters.
+    ///
+    /// See [`DiagnosticCounters`] for what each field means and why this
+    /// exists alongside (not instead of) `metrics()`.
+    pub fn diagnostic_counters(&self) -> DiagnosticCounters {
+        self.inner.diagnostics.snapshot()
     }
 }
 
@@ -300,6 +402,7 @@ struct Actor {
     /// Tasks for the connection loops, to keep track of panics.
     connection_tasks: JoinSet<(EndpointId, Connection, Result<(), ConnectionLoopError>)>,
     metrics: Arc<Metrics>,
+    diagnostics: Arc<AtomicDiagnosticCounters>,
     topic_event_forwarders: JoinSet<TopicId>,
     address_lookup: GossipAddressLookup,
 }
@@ -309,6 +412,7 @@ impl Actor {
         endpoint: Endpoint,
         config: proto::Config,
         metrics: Arc<Metrics>,
+        diagnostics: Arc<AtomicDiagnosticCounters>,
         alpn: Option<Bytes>,
         address_lookup: GossipAddressLookup,
     ) -> (
@@ -343,6 +447,7 @@ impl Actor {
             quit_queue: Default::default(),
             connection_tasks: Default::default(),
             metrics,
+            diagnostics,
             local_rx,
             topic_event_forwarders: Default::default(),
             address_lookup,
@@ -383,6 +488,8 @@ impl Actor {
         tokio::select! {
             biased;
             conn = self.local_rx.recv() => {
+                trace!(?i, "tick: local_rx");
+                self.diagnostics.tick_local_rx.fetch_add(1, Ordering::Relaxed);
                 match conn {
                     Some(LocalActorMessage::Shutdown { reply }) => {
                         debug!("received shutdown message, quit all topics");
@@ -393,6 +500,7 @@ impl Actor {
                         return false;
                     },
                     Some(LocalActorMessage::HandleConnection(conn)) => {
+                        self.diagnostics.local_accept_processed.fetch_add(1, Ordering::Relaxed);
                         self.handle_connection(conn.remote_id(), ConnOrigin::Accept, conn);
                     }
                     None => {
@@ -404,6 +512,7 @@ impl Actor {
             msg = self.rpc_rx.recv() => {
                 trace!(?i, "tick: to_actor_rx");
                 self.metrics.actor_tick_rx.inc();
+                self.diagnostics.tick_rpc_rx.fetch_add(1, Ordering::Relaxed);
                 match msg {
                     Some(msg) => {
                         self.handle_rpc_msg(msg, Instant::now()).await;
@@ -416,16 +525,19 @@ impl Actor {
             },
             Some((key, (topic, command))) = self.command_rx.next(), if !self.command_rx.is_empty() => {
                 trace!(?i, "tick: command_rx");
+                self.diagnostics.tick_command_rx.fetch_add(1, Ordering::Relaxed);
                 self.handle_command(topic, key, command).await;
             },
             Some(new_address) = addr_updates.next() => {
                 trace!(?i, "tick: new_address");
                 self.metrics.actor_tick_endpoint.inc();
+                self.diagnostics.tick_addr_updates.fetch_add(1, Ordering::Relaxed);
                 self.handle_addr_update(new_address).await;
             }
             (peer_id, res) = self.dialer.next_conn() => {
                 trace!(?i, "tick: dialer");
                 self.metrics.actor_tick_dialer.inc();
+                self.diagnostics.tick_dialer.fetch_add(1, Ordering::Relaxed);
                 match res {
                     Some(Ok(conn)) => {
                         debug!(peer = %peer_id.fmt_short(), "dial successful");
@@ -451,12 +563,14 @@ impl Actor {
             event = self.in_event_rx.recv() => {
                 trace!(?i, "tick: in_event_rx");
                 self.metrics.actor_tick_in_event_rx.inc();
+                self.diagnostics.tick_in_event_rx.fetch_add(1, Ordering::Relaxed);
                 let event = event.expect("unreachable: in_event_tx is never dropped before receiver");
                 self.handle_in_event(event, Instant::now()).await;
             }
             _ = self.timers.wait_next() => {
                 trace!(?i, "tick: timers");
                 self.metrics.actor_tick_timers.inc();
+                self.diagnostics.tick_timers.fetch_add(1, Ordering::Relaxed);
                 let now = Instant::now();
                 while let Some((_instant, timer)) = self.timers.pop_before(now) {
                     self.handle_in_event(InEvent::TimerExpired(timer), now).await;
@@ -464,10 +578,12 @@ impl Actor {
             }
             Some(res) = self.connection_tasks.join_next(), if !self.connection_tasks.is_empty() => {
                 trace!(?i, "tick: connection_tasks");
+                self.diagnostics.tick_connection_tasks.fetch_add(1, Ordering::Relaxed);
                 let (peer_id, conn, result) = res.expect("connection task panicked");
                 self.handle_connection_task_finished(peer_id, conn, result).await;
             }
             Some(res) = self.topic_event_forwarders.join_next(), if !self.topic_event_forwarders.is_empty() => {
+                self.diagnostics.tick_topic_event_forwarders.fetch_add(1, Ordering::Relaxed);
                 let topic_id = res.expect("topic event forwarder panicked");
                 if let Some(state) = self.topics.get_mut(&topic_id) {
                     if !state.still_needed() {
