@@ -57,7 +57,19 @@ const CLAMSHELL_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const APPS_KEY_PREFIX: &str = "apps/";
 const TOPICS_KEY_PREFIX: &str = "topics/";
 const PRESENCE_KEY_PREFIX: &str = "presence/";
-const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+// Every tick, run_presence_once writes a fresh PresenceEntry{last_seen_ms}
+// under this sidecar's own key - a new content hash every time, since the
+// timestamp always differs - and every other sidecar's live-sync engine
+// then re-fetches it via ensure_local. At 60s this was measured (2026-09-06,
+// via the new /stats-chart.html transport history) as a precise, permanent
+// ~250-300KB direct-channel burst every 60 seconds across the fleet, purely
+// from heartbeat churn. Presence's only real consumers (PresenceState's
+// candidates/failed_at maps in run_presence_once) just need "has a newer
+// heartbeat shown up since the last failed dial" - they don't need
+// minute-level resolution. Widened 5x to collapse that steady-state
+// chatter; lower this again only if 5 minutes proves too slow to notice a
+// newly-appeared peer.
+const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(300);
 // Fixed-cadence transport-rate sampling for the /stats.json history buffer,
 // independent of how often (or whether) anything actually polls /stats.json
 // - see spawn_transport_sampler.
