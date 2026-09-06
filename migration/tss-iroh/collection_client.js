@@ -4,11 +4,219 @@ function apiUrl(path){
   return new URL(path, API_BASE).toString();
 }
 
-async function loadRootConfig(){
-  return fetch(apiUrl('root.json'), {cache: 'no-store'}).then(response => {
-    if(!response.ok) throw new Error(`Root returned HTTP ${response.status}`);
-    return response.json();
+function responseJson(response, label){
+  if(!response.ok) throw new Error(`${label} returned HTTP ${response.status}`);
+  return response.json();
+}
+
+function responseText(response, label){
+  if(!response.ok) throw new Error(`${label} returned HTTP ${response.status}`);
+  return response.text();
+}
+
+// ---------------------------------------------------------------------------
+// Generic chassis API primitives - none of this is tss-specific. Every other
+// app (chat, anything future) reads/writes through the exact same routes.
+
+async function apiPostJson(path, payload){
+  const response = await fetch(apiUrl(path), {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify(payload)
   });
+  return responseJson(response, `POST ${path}`);
+}
+
+async function uploadBlob(bytes){
+  const body = typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes;
+  const response = await fetch(apiUrl('blob'), {method: 'POST', body});
+  return responseJson(response, 'Upload blob'); // {hash, size}
+}
+
+async function patchCollection(base, upsert, remove){
+  const payload = {upsert: upsert || [], remove: remove || []};
+  if(base) payload.base = base;
+  return apiPostJson('collection', payload); // {hash, size}
+}
+
+async function publishDocKey(key, hashSize){
+  return apiPostJson(`doc/${key}`, {hash: hashSize.hash, size: hashSize.size});
+}
+
+async function fetchDocEntry(key){
+  const entries = await fetch(apiUrl(`doc?prefix=${encodeURIComponent(key)}`), {cache: 'no-store'})
+    .then(response => responseJson(response, `doc ${key}`));
+  const entry = entries.find(candidate => candidate.key === key);
+  if(!entry) throw new Error(`No ${key} entry`);
+  return {hash: entry.hash, size: entry.size};
+}
+
+async function loadCollection(hash){
+  return fetch(apiUrl(`collection/${encodeURIComponent(hash)}`), {cache: 'no-store'})
+    .then(response => responseJson(response, `Collection ${hash}`));
+}
+
+// ---------------------------------------------------------------------------
+// tss's page-tree model, entirely client-side: a page is a Collection with a
+// `presentation.html` entry and `child::<name>` entries pointing at
+// sub-pages; `root-page.collection` is the tree's root; `pages.collection`
+// is a flat `page::<name>` -> hash index kept alongside it. Every mutation
+// below is built purely from `patchCollection`/`uploadBlob`/`publishDocKey` -
+// chassis has no idea any of this is happening.
+
+function escapeHtml(value){
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+async function createPage(name){
+  const html = `<h1>${escapeHtml(name)}</h1><p></p>`;
+  const presentation = await uploadBlob(html);
+  return patchCollection(null, [{name: 'presentation.html', hash: presentation.hash}], []);
+}
+
+/// Rebuilds one page collection: optionally replaces `presentation.html`,
+/// and/or upserts/removes `child::<name>` entries by name (never match_hash -
+/// mirrors the server's old `rebuild_page_collection_with_children` exactly,
+/// which always matched children by name, including for renames: an upsert
+/// under the new name plus a removal of the old one in the same call).
+async function rebuildWithChildren(baseHash, presentationHash, childUpserts, childRemovals){
+  const upsert = [];
+  if(presentationHash) upsert.push({name: 'presentation.html', hash: presentationHash});
+  for(const [name, hash] of childUpserts || []) upsert.push({name: `child::${name}`, hash});
+  const remove = (childRemovals || []).map(name => ({name: `child::${name}`}));
+  return patchCollection(baseHash, upsert, remove);
+}
+
+/// Walks from `path`'s leaf (whose hash just changed to `newLeafHashSize`) up
+/// through every ancestor, rebuilding each one's `child::<name>` entry to
+/// point at the new hash below it - mirrors the server's old
+/// `rebuild_path_after_current_page_change`. Returns the new root hash+size,
+/// the path with every hash updated, and the list of {name, oldHash,
+/// newHash} changes (needed to keep pages.collection's flat index in sync).
+async function walkAncestorsAndRebuild(path, oldLeafHash, newLeafHashSize){
+  if(path.length === 0) throw new Error('request path is empty');
+  const leaf = path[path.length - 1];
+  if(leaf.hash !== oldLeafHash) throw new Error('request path leaf does not match current page hash');
+  const changedPages = [{name: leaf.name, oldHash: oldLeafHash, newHash: newLeafHashSize.hash}];
+  const newPath = path.map(row => ({...row}));
+  newPath[newPath.length - 1].hash = newLeafHashSize.hash;
+
+  let childName = leaf.name;
+  let childNewHashSize = newLeafHashSize;
+  for(let index = path.length - 2; index >= 0; index--){
+    const parent = path[index];
+    const parentNewHashSize = await rebuildWithChildren(parent.hash, null, [[childName, childNewHashSize.hash]], []);
+    changedPages.push({name: parent.name, oldHash: parent.hash, newHash: parentNewHashSize.hash});
+    newPath[index].hash = parentNewHashSize.hash;
+    childName = parent.name;
+    childNewHashSize = parentNewHashSize;
+  }
+  return {rootPageHashSize: childNewHashSize, path: newPath, changedPages};
+}
+
+/// Patches pages.collection's flat `page::<name>` index: `changedPages`
+/// entries (pages whose hash changed but kept their name, from the ancestor
+/// cascade above) are replaced by matching on their *old* hash via
+/// `match_hash` - safe because a cascade never renames a page, only points
+/// its parent at a new child hash. `edits` are explicit add/remove/rename
+/// operations on the index by name.
+///
+/// Removals are matched by name only, deliberately never by hash: two
+/// different index names can point at the same content hash (that's what
+/// `linkPage` creates), and chassis's generic collection patch removes an
+/// entry if EITHER its name OR its hash matches - a hash-based removal spec
+/// here would silently delete every other name sharing that hash too. The
+/// server-side code this replaced had exactly that bug (`PageIndexEdit`'s
+/// `removes()` matched by name-or-hash); caught it live while testing this
+/// migration (deleting a page also erased a sibling link to the same
+/// content) and fixed it here rather than reproducing it faithfully.
+async function updatePagesIndex(pagesHash, changedPages, edits){
+  const upsert = changedPages.map(change => ({
+    name: `page::${change.name}`,
+    hash: change.newHash,
+    match_hash: change.oldHash
+  }));
+  const remove = [];
+  for(const edit of edits || []){
+    if(edit.type === 'remove') remove.push({name: `page::${edit.name}`});
+    else upsert.push({name: `page::${edit.name}`, hash: edit.hash});
+  }
+  return patchCollection(pagesHash, upsert, remove);
+}
+
+/// Publishes a completed mutation's two doc keys, plus the undo pointer -
+/// mirrors the server's old `publish_document_mutation`. Same ordering, same
+/// three separate `doc.set_hash`-equivalent calls (iroh-docs entries are
+/// per-key; there was never a cross-key transaction to preserve).
+async function publishMutation(rootPageHashSize, pagesHashSize){
+  await publishDocKey('last-root-page.collection', {
+    hash: ROOT.root_page_collection_hash,
+    size: ROOT.root_page_collection_size
+  });
+  await publishDocKey('root-page.collection', rootPageHashSize);
+  await publishDocKey('pages.collection', pagesHashSize);
+}
+
+async function unlinkPageAt(path, name, removeFromIndex){
+  const parent = path[path.length - 1];
+  const current = await loadCollection(parent.hash);
+  const removedEntry = current.entries.find(entry => entry.name === `child::${name}`);
+  if(!removedEntry) throw new Error('parent has no child with that name');
+  const parentNewHashSize = await rebuildWithChildren(parent.hash, null, [], [name]);
+  const {rootPageHashSize, path: newPath, changedPages} =
+    await walkAncestorsAndRebuild(path, parent.hash, parentNewHashSize);
+  const edits = removeFromIndex ? [{type: 'remove', name, hash: removedEntry.hash}] : [];
+  const pagesNewHashSize = await updatePagesIndex(ROOT.pages_collection_hash, changedPages, edits);
+  await publishMutation(rootPageHashSize, pagesNewHashSize);
+  return {
+    page_collection_hash: parentNewHashSize.hash,
+    root_page_collection_hash: rootPageHashSize.hash,
+    root_page_collection_size: rootPageHashSize.size,
+    pages_collection_hash: pagesNewHashSize.hash,
+    pages_collection_size: pagesNewHashSize.size,
+    path: newPath
+  };
+}
+
+// ---------------------------------------------------------------------------
+// UI state and rendering (unchanged in spirit from the original client - only
+// the network layer above changed).
+
+async function loadRootConfig(){
+  const [rootPage, pages, ticket] = await Promise.all([
+    fetchDocEntry('root-page.collection'),
+    fetchDocEntry('pages.collection'),
+    fetch(apiUrl('ticket'), {cache: 'no-store'}).then(response => responseJson(response, 'ticket'))
+  ]);
+  return {
+    root_page_collection_hash: rootPage.hash,
+    root_page_collection_size: rootPage.size,
+    pages_collection_hash: pages.hash,
+    pages_collection_size: pages.size,
+    can_write: !!ticket.write_ticket
+  };
+}
+
+// Live-refresh only needs to notice a hash change - can_write is a fixed
+// property of this sidecar's replica for the life of the page, so unlike
+// loadRootConfig this never re-derives it (no repeated /ticket capability
+// checks every 1.5s).
+async function pollRootHashes(){
+  const [rootPage, pages] = await Promise.all([
+    fetchDocEntry('root-page.collection'),
+    fetchDocEntry('pages.collection')
+  ]);
+  return {
+    root_page_collection_hash: rootPage.hash,
+    root_page_collection_size: rootPage.size,
+    pages_collection_hash: pages.hash,
+    pages_collection_size: pages.size
+  };
 }
 
 let ROOT = await loadRootConfig();
@@ -25,23 +233,8 @@ let pendingRootConfig = null;
 window.collab ||= {};
 window.collab.saveData ||= async () => {};
 
-function responseJson(response, label){
-  if(!response.ok) throw new Error(`${label} returned HTTP ${response.status}`);
-  return response.json();
-}
-
-function responseText(response, label){
-  if(!response.ok) throw new Error(`${label} returned HTTP ${response.status}`);
-  return response.text();
-}
-
 function abbreviateAddress(address){
   return address && address.length > 24 ? `${address.slice(0, 10)}...${address.slice(-10)}` : address;
-}
-
-async function loadCollection(hash){
-  return fetch(apiUrl(`collection/${encodeURIComponent(hash)}`), {cache: 'no-store'})
-    .then(response => responseJson(response, `Collection ${hash}`));
 }
 
 function entryMap(collection){
@@ -218,8 +411,7 @@ function refreshPageSelectInBackground(){
 
 function rootConfigChanged(next){
   return next.root_page_collection_hash !== ROOT.root_page_collection_hash ||
-    next.pages_collection_hash !== ROOT.pages_collection_hash ||
-    next.app_collection_hash !== ROOT.app_collection_hash;
+    next.pages_collection_hash !== ROOT.pages_collection_hash;
 }
 
 async function resolveCurrentPathOnRoot(pathRows, nextRootHash){
@@ -250,14 +442,14 @@ async function checkForLiveRefresh(){
   if(liveRefreshInFlight) return;
   liveRefreshInFlight = true;
   try {
-    const next = await loadRootConfig();
+    const next = await pollRootHashes();
     if(!rootConfigChanged(next)) return;
     if(isEditing){
-      pendingRootConfig = next;
+      pendingRootConfig = {...ROOT, ...next};
       setOutput('archiveTicket', 'Remote update available after editing.');
       return;
     }
-    await applyRootConfig(next);
+    await applyRootConfig({...ROOT, ...next});
   } catch(error) {
     console.warn('TSS live refresh failed', error);
   } finally {
@@ -319,32 +511,15 @@ function currentPath(){
   }));
 }
 
-async function saveCurrentPage(){
-  if(!CAN_WRITE) throw new Error('This copy was imported read-only.');
-  const activeEditor = await createEditor(currentPage);
-  const html = activeEditor.getData();
-  const result = await postDocumentEdit('/save-page', {
-    page_hash: currentLink.namespace,
-    page_name: currentPage.colName || currentLink.colName || 'root',
-    html,
-    path: currentPath()
-  }, 'Save page');
-  await applyDocumentEditResult(result);
-  setOutput('archiveTicket', `Saved ${currentPage.colName || 'page'}`);
-}
-
-async function postDocumentEdit(endpoint, payload, label){
-  if(!CAN_WRITE) throw new Error('This copy was imported read-only.');
-  const response = await fetch(apiUrl(endpoint.replace(/^\//, '')), {
-    method: 'POST',
-    headers: {'content-type': 'application/json'},
-    body: JSON.stringify(payload)
-  });
-  return responseJson(response, label);
-}
-
 async function applyDocumentEditResult(result){
-  rootLink = {namespace: result.root_page_collection_hash, colName: 'root'};
+  ROOT = {
+    ...ROOT,
+    root_page_collection_hash: result.root_page_collection_hash,
+    root_page_collection_size: result.root_page_collection_size,
+    pages_collection_hash: result.pages_collection_hash,
+    pages_collection_size: result.pages_collection_size
+  };
+  rootLink = {namespace: ROOT.root_page_collection_hash, colName: 'root'};
   const newPath = result.path || [];
   parentStack.length = 0;
   for(const row of newPath.slice(0, -1))
@@ -352,6 +527,131 @@ async function applyDocumentEditResult(result){
   const last = newPath[newPath.length - 1] || {hash: result.page_collection_hash, name: currentPage.colName};
   await render({namespace: last.hash, colName: last.name});
   refreshPageSelectInBackground();
+}
+
+async function saveCurrentPage(){
+  if(!CAN_WRITE) throw new Error('This copy was imported read-only.');
+  const activeEditor = await createEditor(currentPage);
+  const html = activeEditor.getData();
+  const path = currentPath();
+  const leaf = path[path.length - 1];
+  const presentation = await uploadBlob(html);
+  const leafNewHashSize = await rebuildWithChildren(leaf.hash, presentation.hash, [], []);
+  const {rootPageHashSize, path: newPath, changedPages} =
+    await walkAncestorsAndRebuild(path, leaf.hash, leafNewHashSize);
+  const pagesNewHashSize = await updatePagesIndex(ROOT.pages_collection_hash, changedPages, []);
+  await publishMutation(rootPageHashSize, pagesNewHashSize);
+  await applyDocumentEditResult({
+    page_collection_hash: leafNewHashSize.hash,
+    root_page_collection_hash: rootPageHashSize.hash,
+    root_page_collection_size: rootPageHashSize.size,
+    pages_collection_hash: pagesNewHashSize.hash,
+    pages_collection_size: pagesNewHashSize.size,
+    path: newPath
+  });
+  setOutput('archiveTicket', `Saved ${currentPage.colName || 'page'}`);
+}
+
+async function addChildPage(name){
+  if(!CAN_WRITE) throw new Error('This copy was imported read-only.');
+  const newPageHashSize = await createPage(name);
+  const path = currentPath();
+  const parent = path[path.length - 1];
+  const parentNewHashSize = await rebuildWithChildren(parent.hash, null, [[name, newPageHashSize.hash]], []);
+  const {rootPageHashSize, path: newPath, changedPages} =
+    await walkAncestorsAndRebuild(path, parent.hash, parentNewHashSize);
+  const pagesNewHashSize = await updatePagesIndex(
+    ROOT.pages_collection_hash, changedPages, [{type: 'upsert', name, hash: newPageHashSize.hash}]
+  );
+  await publishMutation(rootPageHashSize, pagesNewHashSize);
+  newPath.push({name, hash: newPageHashSize.hash});
+  await applyDocumentEditResult({
+    page_collection_hash: newPageHashSize.hash,
+    root_page_collection_hash: rootPageHashSize.hash,
+    root_page_collection_size: rootPageHashSize.size,
+    pages_collection_hash: pagesNewHashSize.hash,
+    pages_collection_size: pagesNewHashSize.size,
+    path: newPath
+  });
+  setOutput('archiveTicket', `Added ${name}`);
+}
+
+async function linkPage(name, hash){
+  if(!CAN_WRITE) throw new Error('This copy was imported read-only.');
+  await loadCollection(hash); // fails loudly if the linked page isn't resolvable
+  const path = currentPath();
+  const parent = path[path.length - 1];
+  const parentNewHashSize = await rebuildWithChildren(parent.hash, null, [[name, hash]], []);
+  const {rootPageHashSize, path: newPath, changedPages} =
+    await walkAncestorsAndRebuild(path, parent.hash, parentNewHashSize);
+  const pagesNewHashSize = await updatePagesIndex(
+    ROOT.pages_collection_hash, changedPages, [{type: 'upsert', name, hash}]
+  );
+  await publishMutation(rootPageHashSize, pagesNewHashSize);
+  newPath.push({name, hash});
+  await applyDocumentEditResult({
+    page_collection_hash: hash,
+    root_page_collection_hash: rootPageHashSize.hash,
+    root_page_collection_size: rootPageHashSize.size,
+    pages_collection_hash: pagesNewHashSize.hash,
+    pages_collection_size: pagesNewHashSize.size,
+    path: newPath
+  });
+  setOutput('archiveTicket', `Linked ${name}`);
+}
+
+async function unlinkPage(name){
+  if(!CAN_WRITE) throw new Error('This copy was imported read-only.');
+  const result = await unlinkPageAt(currentPath(), name, false);
+  await applyDocumentEditResult(result);
+  setOutput('archiveTicket', `Unlinked ${name}`);
+}
+
+async function deleteCurrentPage(){
+  if(!CAN_WRITE) throw new Error('This copy was imported read-only.');
+  const path = currentPath();
+  if(path.length < 2) throw new Error('The root page cannot be deleted.');
+  const leaf = path[path.length - 1];
+  const result = await unlinkPageAt(path.slice(0, -1), leaf.name, true);
+  await applyDocumentEditResult(result);
+  setOutput('archiveTicket', 'Deleted page link');
+}
+
+async function renamePage(newName){
+  if(!CAN_WRITE) throw new Error('This copy was imported read-only.');
+  const path = currentPath();
+  const leaf = path[path.length - 1];
+  const previousName = leaf.name;
+  let rootPageHashSize;
+  let changedPages;
+  let newPath;
+  if(path.length === 1){
+    rootPageHashSize = {hash: leaf.hash, size: ROOT.root_page_collection_size};
+    changedPages = [];
+    newPath = [{name: newName, hash: leaf.hash}];
+  } else {
+    const parentPath = path.slice(0, -1);
+    const parent = parentPath[parentPath.length - 1];
+    const parentNewHashSize = await rebuildWithChildren(parent.hash, null, [[newName, leaf.hash]], [previousName]);
+    const walked = await walkAncestorsAndRebuild(parentPath, parent.hash, parentNewHashSize);
+    rootPageHashSize = walked.rootPageHashSize;
+    changedPages = walked.changedPages;
+    newPath = [...walked.path, {name: newName, hash: leaf.hash}];
+  }
+  const pagesNewHashSize = await updatePagesIndex(ROOT.pages_collection_hash, changedPages, [
+    {type: 'remove', name: previousName, hash: leaf.hash},
+    {type: 'upsert', name: newName, hash: leaf.hash}
+  ]);
+  await publishMutation(rootPageHashSize, pagesNewHashSize);
+  await applyDocumentEditResult({
+    page_collection_hash: leaf.hash,
+    root_page_collection_hash: rootPageHashSize.hash,
+    root_page_collection_size: rootPageHashSize.size,
+    pages_collection_hash: pagesNewHashSize.hash,
+    pages_collection_size: pagesNewHashSize.size,
+    path: newPath
+  });
+  setOutput('archiveTicket', `Renamed ${newName}`);
 }
 
 function selectedEditAction(){
@@ -375,32 +675,16 @@ function cleanHash(id){
 async function runSelectedDocumentEdit(){
   const action = selectedEditAction();
   if(action === 'newPage'){
-    const name = cleanName('pageName');
-    const result = await postDocumentEdit('/add-child-page', {path: currentPath(), name}, 'Add child page');
-    await applyDocumentEditResult(result);
-    setOutput('archiveTicket', `Added ${name}`);
+    await addChildPage(cleanName('pageName'));
   } else if(action === 'linkPage'){
-    const name = cleanName('linkName');
-    const hash = cleanHash('linkAddress');
-    const result = await postDocumentEdit('/link-page', {path: currentPath(), name, hash}, 'Link page');
-    await applyDocumentEditResult(result);
-    setOutput('archiveTicket', `Linked ${name}`);
+    await linkPage(cleanName('linkName'), cleanHash('linkAddress'));
   } else if(action === 'unlinkPage'){
-    const name = cleanName('unlinkName');
-    const result = await postDocumentEdit('/unlink-page', {path: currentPath(), name}, 'Unlink page');
-    await applyDocumentEditResult(result);
-    setOutput('archiveTicket', `Unlinked ${name}`);
+    await unlinkPage(cleanName('unlinkName'));
   } else if(action === 'rmPage'){
     if(parentStack.length === 0) throw new Error('The root page cannot be deleted.');
-    const hash = cleanHash('rmAddress');
-    const result = await postDocumentEdit('/delete-page', {path: currentPath(), hash}, 'Delete page');
-    await applyDocumentEditResult(result);
-    setOutput('archiveTicket', 'Deleted page link');
+    await deleteCurrentPage();
   } else if(action === 'renamePage'){
-    const name = cleanName('newName');
-    const result = await postDocumentEdit('/rename-page', {path: currentPath(), name}, 'Rename page');
-    await applyDocumentEditResult(result);
-    setOutput('archiveTicket', `Renamed ${name}`);
+    await renamePage(cleanName('newName'));
   } else {
     await saveCurrentPage();
   }

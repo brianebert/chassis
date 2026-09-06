@@ -82,10 +82,6 @@ const HOST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HOST_MAX_CONCURRENT_CONNECTIONS: usize = 256;
 const DEFAULT_APP_COLLECTION_HASH: &str =
     "55fdcd9242b25a2b8ae9943e32407995ba5adffcbd030595f1e7d41009bde0c4";
-const DEFAULT_ROOT_PAGE_COLLECTION_HASH: &str =
-    "7973548a44d175ffa241819065c515606cfab38638d072e512a0d18c48a7f1aa";
-const DEFAULT_PAGES_COLLECTION_HASH: &str =
-    "b50fbd6bfab138088aee076f13afee1b08d896fb4ff8308016cec2e980047aa2";
 const DEFAULT_CKEDITOR_HASH: &str =
     "7fdc9cbd4e91adea8315239a3cbc61a5367a06a8c180f3480f57846dbaab575b";
 
@@ -532,22 +528,8 @@ async fn present_from_collections(store: &FsStore, args: &[String]) -> Result<()
             .unwrap_or(DEFAULT_APP_COLLECTION_HASH),
     )
     .context("parsing app collection hash")?;
-    let root_hash = Hash::from_str(
-        args.get(1)
-            .map(String::as_str)
-            .unwrap_or(DEFAULT_ROOT_PAGE_COLLECTION_HASH),
-    )
-    .context("parsing root page collection hash")?;
-    let pages_hash = Hash::from_str(
-        args.get(2)
-            .map(String::as_str)
-            .unwrap_or(DEFAULT_PAGES_COLLECTION_HASH),
-    )
-    .context("parsing pages collection hash")?;
-    let listen = args.get(3).map(String::as_str).unwrap_or("127.0.0.1:4939");
+    let listen = args.get(1).map(String::as_str).unwrap_or("127.0.0.1:4939");
     verify_collection(store, app_hash, "presenter app").await?;
-    verify_collection(store, root_hash, "presenter root page").await?;
-    verify_collection(store, pages_hash, "presenter pages").await?;
     // Every hash this handler can be asked to serve is already verified local
     // above, so this endpoint never needs to fetch anything over the network;
     // it exists only to satisfy route_presenter_request's signature.
@@ -556,17 +538,13 @@ async fn present_from_collections(store: &FsStore, args: &[String]) -> Result<()
         .await
         .context("binding presenter endpoint")?;
     let listener = TcpListener::bind(listen).with_context(|| format!("binding {listen}"))?;
-    println!("presenting collection-native TSS at http://{listen}/tss/");
+    println!("presenting app collection at http://{listen}/");
     println!("app collection hash: {app_hash}");
-    println!("root page collection hash: {root_hash}");
-    println!("pages collection hash: {pages_hash}");
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                if let Err(error) = handle_presenter_request(
-                    store, &endpoint, app_hash, root_hash, pages_hash, stream,
-                )
-                .await
+                if let Err(error) =
+                    handle_presenter_request(store, &endpoint, app_hash, stream).await
                 {
                     eprintln!("request failed: {error:?}");
                 }
@@ -1489,376 +1467,6 @@ async fn update_progress(progress: &Arc<Mutex<ImportProgress>>, step: &str, deta
     progress.error = None;
 }
 
-fn is_document_edit_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/save-page"
-            | "/add-child-page"
-            | "/link-page"
-            | "/unlink-page"
-            | "/delete-page"
-            | "/rename-page"
-    )
-}
-
-async fn build_document_mutation(
-    store: &FsStore,
-    pages_collection_hash: &str,
-    endpoint: &str,
-    body: &[u8],
-) -> Result<DocumentMutation> {
-    match endpoint {
-        "/save-page" => build_save_page_mutation(store, pages_collection_hash, body).await,
-        "/add-child-page" => {
-            build_add_child_page_mutation(store, pages_collection_hash, body).await
-        }
-        "/link-page" => build_link_page_mutation(store, pages_collection_hash, body).await,
-        "/unlink-page" => {
-            build_unlink_page_mutation(store, pages_collection_hash, body, false).await
-        }
-        "/delete-page" => build_delete_page_mutation(store, pages_collection_hash, body).await,
-        "/rename-page" => build_rename_page_mutation(store, pages_collection_hash, body).await,
-        _ => anyhow::bail!("unknown document edit endpoint {endpoint}"),
-    }
-}
-
-async fn build_save_page_mutation(
-    store: &FsStore,
-    pages_collection_hash: &str,
-    body: &[u8],
-) -> Result<DocumentMutation> {
-    let request: SavePageRequest =
-        serde_json::from_slice(body).context("parsing save page request")?;
-    if request.path.is_empty() {
-        anyhow::bail!("save request path is empty");
-    }
-    let mut changed_pages = Vec::new();
-    let leaf = request.path.last().context("save request path is empty")?;
-    let leaf_old_hash = Hash::from_str(&request.page_hash).context("parsing edited page hash")?;
-    if leaf.hash != request.page_hash {
-        anyhow::bail!("save request path leaf does not match page_hash");
-    }
-    let presentation_hash = add_raw_blob(
-        store,
-        Bytes::from(request.html.into_bytes()),
-        "presentation.html",
-    )
-    .await?;
-    let leaf_new_hash =
-        rebuild_page_collection(store, leaf_old_hash, Some(presentation_hash), None)
-            .await
-            .context("rebuilding edited page collection")?;
-    changed_pages.push(PageHashChange {
-        name: nonempty_name(&leaf.name, &request.page_name),
-        old_hash: leaf_old_hash,
-        new_hash: leaf_new_hash,
-    });
-
-    let mut child_name = nonempty_name(&leaf.name, &request.page_name);
-    let mut child_new_hash = leaf_new_hash;
-    for parent in request.path[..request.path.len() - 1].iter().rev() {
-        let parent_old_hash =
-            Hash::from_str(&parent.hash).context("parsing parent page collection hash")?;
-        let parent_new_hash = rebuild_page_collection(
-            store,
-            parent_old_hash,
-            None,
-            Some((&child_name, child_new_hash)),
-        )
-        .await
-        .with_context(|| format!("rebuilding parent page collection {}", parent.name))?;
-        changed_pages.push(PageHashChange {
-            name: parent.name.clone(),
-            old_hash: parent_old_hash,
-            new_hash: parent_new_hash,
-        });
-        child_name = parent.name.clone();
-        child_new_hash = parent_new_hash;
-    }
-
-    let root_page_hash = child_new_hash;
-    let pages_hash = rebuild_pages_collection(
-        store,
-        Hash::from_str(pages_collection_hash).context("parsing pages collection hash")?,
-        &changed_pages,
-    )
-    .await
-    .context("rebuilding pages collection")?;
-    let mut path = request.path.clone();
-    for row in &mut path {
-        if let Some(change) = changed_pages
-            .iter()
-            .find(|change| row.hash == change.old_hash.to_string() || row.name == change.name)
-        {
-            row.hash = change.new_hash.to_string();
-        }
-    }
-    Ok(DocumentMutation {
-        root_page_hash,
-        pages_hash,
-        response: SavePageResponse {
-            page_collection_hash: leaf_new_hash.to_string(),
-            root_page_collection_hash: root_page_hash.to_string(),
-            pages_collection_hash: pages_hash.to_string(),
-            path,
-        },
-    })
-}
-
-async fn build_add_child_page_mutation(
-    store: &FsStore,
-    pages_collection_hash: &str,
-    body: &[u8],
-) -> Result<DocumentMutation> {
-    let request: NamedPathRequest =
-        serde_json::from_slice(body).context("parsing add child page request")?;
-    validate_page_name(&request.name)?;
-    let parent = request.path.last().context("add request path is empty")?;
-    let parent_old_hash = Hash::from_str(&parent.hash).context("parsing parent page hash")?;
-    let new_page_hash = create_empty_page_collection(store, &request.name).await?;
-    let (root_page_hash, mut path, changed_pages) = rebuild_path_after_current_page_change(
-        store,
-        &request.path,
-        parent_old_hash,
-        rebuild_page_collection_with_children(
-            store,
-            parent_old_hash,
-            None,
-            &[(request.name.clone(), new_page_hash)],
-            &[],
-        )
-        .await
-        .context("rebuilding parent with new child")?,
-    )
-    .await?;
-    let pages_hash = rebuild_pages_collection_edits(
-        store,
-        Hash::from_str(pages_collection_hash).context("parsing pages collection hash")?,
-        &changed_pages,
-        &[PageIndexEdit::upsert(&request.name, new_page_hash)],
-    )
-    .await?;
-    path.push(PagePathEntry {
-        name: request.name.clone(),
-        hash: new_page_hash.to_string(),
-    });
-    Ok(DocumentMutation::new(
-        new_page_hash,
-        root_page_hash,
-        pages_hash,
-        path,
-    ))
-}
-
-async fn build_link_page_mutation(
-    store: &FsStore,
-    pages_collection_hash: &str,
-    body: &[u8],
-) -> Result<DocumentMutation> {
-    let request: LinkPageRequest =
-        serde_json::from_slice(body).context("parsing link page request")?;
-    validate_page_name(&request.name)?;
-    let linked_hash = Hash::from_str(&request.hash).context("parsing linked page hash")?;
-    load_collection(store, linked_hash, "linked page")
-        .await
-        .context("linked page collection is not local")?;
-    let parent = request.path.last().context("link request path is empty")?;
-    let parent_old_hash = Hash::from_str(&parent.hash).context("parsing parent page hash")?;
-    let parent_new_hash = rebuild_page_collection_with_children(
-        store,
-        parent_old_hash,
-        None,
-        &[(request.name.clone(), linked_hash)],
-        &[],
-    )
-    .await
-    .context("rebuilding parent with linked child")?;
-    let (root_page_hash, mut path, changed_pages) = rebuild_path_after_current_page_change(
-        store,
-        &request.path,
-        parent_old_hash,
-        parent_new_hash,
-    )
-    .await?;
-    let pages_hash = rebuild_pages_collection_edits(
-        store,
-        Hash::from_str(pages_collection_hash).context("parsing pages collection hash")?,
-        &changed_pages,
-        &[PageIndexEdit::upsert(&request.name, linked_hash)],
-    )
-    .await?;
-    path.push(PagePathEntry {
-        name: request.name.clone(),
-        hash: linked_hash.to_string(),
-    });
-    Ok(DocumentMutation::new(
-        linked_hash,
-        root_page_hash,
-        pages_hash,
-        path,
-    ))
-}
-
-async fn build_unlink_page_mutation(
-    store: &FsStore,
-    pages_collection_hash: &str,
-    body: &[u8],
-    remove_from_index: bool,
-) -> Result<DocumentMutation> {
-    let request: NamedPathRequest =
-        serde_json::from_slice(body).context("parsing unlink page request")?;
-    validate_page_name(&request.name)?;
-    let parent = request
-        .path
-        .last()
-        .context("unlink request path is empty")?;
-    let parent_old_hash = Hash::from_str(&parent.hash).context("parsing parent page hash")?;
-    let current = load_collection(store, parent_old_hash, "parent")
-        .await
-        .context("loading parent collection")?;
-    let removed_hash = collection_hash_by_name(&current, &format!("child::{}", request.name))
-        .context("parent has no child with that name")?;
-    let parent_new_hash = rebuild_page_collection_with_children(
-        store,
-        parent_old_hash,
-        None,
-        &[],
-        &[request.name.clone()],
-    )
-    .await
-    .context("rebuilding parent without child")?;
-    let (root_page_hash, path, changed_pages) = rebuild_path_after_current_page_change(
-        store,
-        &request.path,
-        parent_old_hash,
-        parent_new_hash,
-    )
-    .await?;
-    let page_edits = if remove_from_index {
-        vec![PageIndexEdit::remove(&request.name, removed_hash)]
-    } else {
-        Vec::new()
-    };
-    let pages_hash = rebuild_pages_collection_edits(
-        store,
-        Hash::from_str(pages_collection_hash).context("parsing pages collection hash")?,
-        &changed_pages,
-        &page_edits,
-    )
-    .await?;
-    Ok(DocumentMutation::new(
-        parent_new_hash,
-        root_page_hash,
-        pages_hash,
-        path,
-    ))
-}
-
-async fn build_delete_page_mutation(
-    store: &FsStore,
-    pages_collection_hash: &str,
-    body: &[u8],
-) -> Result<DocumentMutation> {
-    let request: DeletePageRequest =
-        serde_json::from_slice(body).context("parsing delete page request")?;
-    if request.path.len() < 2 {
-        anyhow::bail!("the root page cannot be deleted");
-    }
-    let leaf = request
-        .path
-        .last()
-        .context("delete request path is empty")?;
-    if leaf.hash != request.hash {
-        anyhow::bail!("delete request path leaf does not match hash");
-    }
-    let parent_path = request.path[..request.path.len() - 1].to_vec();
-    let unlink = NamedPathRequest {
-        path: parent_path,
-        name: leaf.name.clone(),
-    };
-    build_unlink_page_mutation(
-        store,
-        pages_collection_hash,
-        &serde_json::to_vec(&unlink).context("encoding unlink request")?,
-        true,
-    )
-    .await
-}
-
-async fn build_rename_page_mutation(
-    store: &FsStore,
-    pages_collection_hash: &str,
-    body: &[u8],
-) -> Result<DocumentMutation> {
-    let request: NamedPathRequest =
-        serde_json::from_slice(body).context("parsing rename page request")?;
-    validate_page_name(&request.name)?;
-    if request.path.is_empty() {
-        anyhow::bail!("rename request path is empty");
-    }
-    let leaf = request
-        .path
-        .last()
-        .context("rename request path is empty")?;
-    let leaf_hash = Hash::from_str(&leaf.hash).context("parsing renamed page hash")?;
-    let mut path = request.path.clone();
-    let previous_name = leaf.name.clone();
-    path.last_mut().expect("checked non-empty").name = request.name.clone();
-
-    let (root_page_hash, path, changed_pages) = if request.path.len() == 1 {
-        (leaf_hash, path, Vec::new())
-    } else {
-        let parent_path = request.path[..request.path.len() - 1].to_vec();
-        let parent = parent_path.last().context("rename parent path is empty")?;
-        let parent_old_hash = Hash::from_str(&parent.hash).context("parsing parent page hash")?;
-        let parent_new_hash = rebuild_page_collection_with_children(
-            store,
-            parent_old_hash,
-            None,
-            &[(request.name.clone(), leaf_hash)],
-            &[previous_name.clone()],
-        )
-        .await
-        .context("rebuilding parent with renamed child")?;
-        let (root_hash, mut parent_new_path, changed_pages) =
-            rebuild_path_after_current_page_change(
-                store,
-                &parent_path,
-                parent_old_hash,
-                parent_new_hash,
-            )
-            .await?;
-        parent_new_path.push(PagePathEntry {
-            name: request.name.clone(),
-            hash: leaf_hash.to_string(),
-        });
-        (root_hash, parent_new_path, changed_pages)
-    };
-    let pages_hash = rebuild_pages_collection_edits(
-        store,
-        Hash::from_str(pages_collection_hash).context("parsing pages collection hash")?,
-        &changed_pages,
-        &[
-            PageIndexEdit::remove(&previous_name, leaf_hash),
-            PageIndexEdit::upsert(&request.name, leaf_hash),
-        ],
-    )
-    .await?;
-    Ok(DocumentMutation::new(
-        leaf_hash,
-        root_page_hash,
-        pages_hash,
-        path,
-    ))
-}
-
-fn nonempty_name(preferred: &str, fallback: &str) -> String {
-    if preferred.trim().is_empty() {
-        fallback.to_string()
-    } else {
-        preferred.to_string()
-    }
-}
 
 async fn add_raw_blob(store: &FsStore, bytes: Bytes, label: &str) -> Result<Hash> {
     let tag = store
@@ -1879,229 +1487,6 @@ async fn store_collection_hash(
         .map_err(|error| anyhow::anyhow!(error))
         .with_context(|| format!("storing {label} collection"))?;
     Ok(tag.hash())
-}
-
-async fn rebuild_page_collection(
-    store: &FsStore,
-    current_hash: Hash,
-    presentation_hash: Option<Hash>,
-    child_replacement: Option<(&str, Hash)>,
-) -> Result<Hash> {
-    let upserts = child_replacement
-        .map(|(name, hash)| vec![(name.to_string(), hash)])
-        .unwrap_or_default();
-    rebuild_page_collection_with_children(store, current_hash, presentation_hash, &upserts, &[])
-        .await
-}
-
-async fn rebuild_page_collection_with_children(
-    store: &FsStore,
-    current_hash: Hash,
-    presentation_hash: Option<Hash>,
-    child_upserts: &[(String, Hash)],
-    child_removals: &[String],
-) -> Result<Hash> {
-    let current = load_collection(store, current_hash, "current page")
-        .await
-        .context("loading current page collection")?;
-    let mut next = Collection::default();
-    let mut replaced_presentation = false;
-    let mut replaced_children = HashSet::new();
-    let upsert_map = child_upserts
-        .iter()
-        .map(|(name, hash)| (name.as_str(), *hash))
-        .collect::<HashMap<_, _>>();
-    let removals = child_removals
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    for (name, hash) in collection_entries(&current) {
-        if name == "presentation.html" {
-            next.push(name, presentation_hash.unwrap_or(hash));
-            replaced_presentation = true;
-        } else if let Some(child_name) = name.strip_prefix("child::") {
-            let child_name = child_name.to_string();
-            if removals.contains(child_name.as_str()) {
-                continue;
-            }
-            if let Some(child_hash) = upsert_map.get(child_name.as_str()) {
-                next.push(name, *child_hash);
-                replaced_children.insert(child_name);
-            } else {
-                next.push(name, hash);
-            }
-        } else {
-            next.push(name, hash);
-        }
-    }
-    if let Some(hash) = presentation_hash {
-        if !replaced_presentation {
-            next.push("presentation.html".to_string(), hash);
-        }
-    }
-    for (child_name, child_hash) in child_upserts {
-        if !replaced_children.contains(child_name) {
-            next.push(format!("child::{child_name}"), *child_hash);
-        }
-    }
-    store_collection_hash(store, next, "page").await
-}
-
-async fn create_empty_page_collection(store: &FsStore, name: &str) -> Result<Hash> {
-    let html = format!("<h1>{}</h1><p></p>", escape_html(name));
-    let presentation_hash = add_raw_blob(
-        store,
-        Bytes::from(html.into_bytes()),
-        "new page presentation",
-    )
-    .await?;
-    let mut collection = Collection::default();
-    collection.push("presentation.html".to_string(), presentation_hash);
-    store_collection_hash(store, collection, "new page").await
-}
-
-async fn rebuild_path_after_current_page_change(
-    store: &FsStore,
-    path: &[PagePathEntry],
-    old_current_hash: Hash,
-    new_current_hash: Hash,
-) -> Result<(Hash, Vec<PagePathEntry>, Vec<PageHashChange>)> {
-    if path.is_empty() {
-        anyhow::bail!("request path is empty");
-    }
-    let current = path.last().context("request path is empty")?;
-    if current.hash != old_current_hash.to_string() {
-        anyhow::bail!("request path leaf does not match current page hash");
-    }
-    let mut changed_pages = vec![PageHashChange {
-        name: current.name.clone(),
-        old_hash: old_current_hash,
-        new_hash: new_current_hash,
-    }];
-    let mut new_path = path.to_vec();
-    new_path.last_mut().expect("checked non-empty").hash = new_current_hash.to_string();
-
-    let mut child_name = current.name.clone();
-    let mut child_new_hash = new_current_hash;
-    for index in (0..path.len() - 1).rev() {
-        let parent = &path[index];
-        let parent_old_hash =
-            Hash::from_str(&parent.hash).context("parsing ancestor page collection hash")?;
-        let parent_new_hash = rebuild_page_collection_with_children(
-            store,
-            parent_old_hash,
-            None,
-            &[(child_name.clone(), child_new_hash)],
-            &[],
-        )
-        .await
-        .with_context(|| format!("rebuilding ancestor page collection {}", parent.name))?;
-        changed_pages.push(PageHashChange {
-            name: parent.name.clone(),
-            old_hash: parent_old_hash,
-            new_hash: parent_new_hash,
-        });
-        new_path[index].hash = parent_new_hash.to_string();
-        child_name = parent.name.clone();
-        child_new_hash = parent_new_hash;
-    }
-    Ok((child_new_hash, new_path, changed_pages))
-}
-
-async fn rebuild_pages_collection(
-    store: &FsStore,
-    pages_hash: Hash,
-    changes: &[PageHashChange],
-) -> Result<Hash> {
-    rebuild_pages_collection_edits(store, pages_hash, changes, &[]).await
-}
-
-async fn rebuild_pages_collection_edits(
-    store: &FsStore,
-    pages_hash: Hash,
-    changes: &[PageHashChange],
-    edits: &[PageIndexEdit],
-) -> Result<Hash> {
-    let current = load_collection(store, pages_hash, "current pages")
-        .await
-        .context("loading current pages collection")?;
-    let mut next = Collection::default();
-    let mut applied = vec![false; changes.len()];
-    for (name, hash) in collection_entries(&current) {
-        if edits
-            .iter()
-            .any(|edit| edit.removes(&name, hash) || edit.replaces_name(&name))
-        {
-            continue;
-        }
-        let replacement = changes.iter().enumerate().find(|(_, change)| {
-            name == format!("page::{}", change.name) || hash == change.old_hash
-        });
-        if let Some((index, change)) = replacement {
-            next.push(name, change.new_hash);
-            applied[index] = true;
-        } else {
-            next.push(name, hash);
-        }
-    }
-    for (index, change) in changes.iter().enumerate() {
-        if !applied[index] {
-            next.push(format!("page::{}", change.name), change.new_hash);
-        }
-    }
-    let existing = collection_entries(&next)
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect::<HashSet<_>>();
-    for edit in edits {
-        if let Some((name, hash)) = edit.upsert.as_ref() {
-            let entry_name = format!("page::{name}");
-            if !existing.contains(&entry_name) {
-                next.push(entry_name, *hash);
-            }
-        }
-    }
-    store_collection_hash(store, next, "pages").await
-}
-
-async fn publish_document_mutation(
-    store: &FsStore,
-    doc: &iroh_docs::api::Doc,
-    author: iroh_docs::AuthorId,
-    previous_root_page_hash: Hash,
-    mutation: &DocumentMutation,
-) -> Result<()> {
-    set_doc_hash(
-        store,
-        doc,
-        author,
-        "last-root-page.collection",
-        previous_root_page_hash,
-    )
-    .await?;
-    set_doc_hash(
-        store,
-        doc,
-        author,
-        "root-page.collection",
-        mutation.root_page_hash,
-    )
-    .await?;
-    set_doc_hash(store, doc, author, "pages.collection", mutation.pages_hash).await
-}
-
-fn validate_page_name(name: &str) -> Result<()> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("page name is required");
-    }
-    if trimmed.eq_ignore_ascii_case("home") || trimmed.eq_ignore_ascii_case("up") {
-        anyhow::bail!("page name is reserved");
-    }
-    if trimmed.contains("::") {
-        anyhow::bail!("page name cannot contain ::");
-    }
-    Ok(())
 }
 
 async fn set_doc_hash(
@@ -4708,25 +4093,6 @@ async fn handle_empty_host_request(
         .and_then(|doc| doc.write_ticket.as_ref())
         .is_some();
     let provider_ids = provider_ids_for_namespace(&info, &presence_peers, route_namespace);
-    if method == "POST" && is_document_edit_path(document_path) && can_write {
-        let response =
-            apply_host_document_edit(&store, &docs, route_namespace, document_path, &body).await;
-        return match response {
-            Ok(body) => {
-                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
-            }
-            Err(error) => {
-                let body = format!("{}\n", error);
-                write_async_http_response(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    "text/plain; charset=utf-8",
-                    body.as_bytes(),
-                )
-                .await
-            }
-        };
-    }
     if method == "POST" && can_write && document_path == "/blob" {
         let response = handle_generic_blob_upload(&store, &body).await;
         return match response {
@@ -4999,9 +4365,8 @@ async fn handle_empty_host_request(
         // Any other bare top-level filename is looked up generically in the
         // app's own app.collection (its own .css/.js under whatever name it
         // likes, images, etc.) - not a fixed enumeration. If it's not there
-        // (or the app can't be resolved), fall through rather than 404
-        // immediately: tss's /root.json and other non-file routes are still
-        // handled below, by route_presenter_request.
+        // (or the app can't be resolved), fall through to the final 404
+        // below rather than failing immediately.
         if let Some(name) = document_path.strip_prefix('/') {
             if !name.is_empty() && !name.contains('/') {
                 if let Ok(app_hash) = resolve_app_hash(&docs, route_namespace).await {
@@ -5016,86 +4381,16 @@ async fn handle_empty_host_request(
             }
         }
     }
-    let presenter_state = match load_presenter_state_for_namespace(&docs, route_namespace).await {
-        Ok(state) => state,
-        Err(error) => {
-            let body = format!("{}\n", error);
-            return write_async_http_response(
-                &mut stream,
-                "404 Not Found",
-                "text/plain; charset=utf-8",
-                body.as_bytes(),
-            )
-            .await;
-        }
-    };
-    let response = route_presenter_request(
-        &store,
-        &endpoint,
-        &provider_ids,
-        presenter_state.app_hash,
-        presenter_state.root_hash,
-        presenter_state.pages_hash,
-        can_write,
-        document_path,
+    // Every route this namespace could serve is generic and already handled
+    // above (neighbors/ticket/doc/collection/blob/index/bare-asset); nothing
+    // reaches here except a genuinely unknown path.
+    write_async_http_response(
+        &mut stream,
+        "404 Not Found",
+        "text/plain; charset=utf-8",
+        b"not found\n",
     )
-    .await;
-    match response {
-        Ok((status, content_type, body)) => {
-            write_async_http_response(&mut stream, status, content_type, &body).await
-        }
-        Err(error) => {
-            let body = format!("{}\n", error);
-            write_async_http_response(
-                &mut stream,
-                "500 Internal Server Error",
-                "text/plain; charset=utf-8",
-                body.as_bytes(),
-            )
-            .await
-        }
-    }
-}
-
-async fn apply_host_document_edit(
-    store: &FsStore,
-    docs: &Docs,
-    namespace_text: &str,
-    endpoint: &str,
-    body: &[u8],
-) -> Result<Vec<u8>> {
-    let namespace =
-        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
-    let doc = docs
-        .open(namespace)
-        .await?
-        .with_context(|| format!("document namespace {namespace} is not local"))?;
-    let author = docs
-        .author_default()
-        .await
-        .context("getting default author")?;
-    let state = load_presenter_state_for_namespace(docs, namespace_text).await?;
-    let mutation =
-        build_document_mutation(store, &state.pages_hash.to_string(), endpoint, body).await?;
-    publish_document_mutation(store, &doc, author, state.root_hash, &mutation).await?;
-    store
-        .as_ref()
-        .sync_db()
-        .await
-        .context("syncing host blob store after document edit")?;
-    let root_entry = latest_doc_entry(&doc, "root-page.collection").await?;
-    let pages_entry = latest_doc_entry(&doc, "pages.collection").await?;
-    println!(
-        "host document edit confirmed root-page.collection: {} ({})",
-        root_entry.content_hash(),
-        root_entry.timestamp()
-    );
-    println!(
-        "host document edit confirmed pages.collection: {} ({})",
-        pages_entry.content_hash(),
-        pages_entry.timestamp()
-    );
-    serde_json::to_vec_pretty(&mutation.response).context("encoding host document edit response")
+    .await
 }
 
 #[derive(Serialize)]
@@ -5193,8 +4488,8 @@ async fn handle_generic_blob_upload(store: &FsStore, body: &[u8]) -> Result<Vec<
 
 /// Generic collection patch: upserts/removals by name, or by `match_hash` when a
 /// caller needs to replace one specific instance of a name (e.g. a rename).
-/// Unifies what `rebuild_page_collection_with_children` and
-/// `rebuild_pages_collection_edits` each do for the tss app specifically.
+/// tss's page-tree client builds each level of its page tree - and its flat
+/// page-name index - out of exactly this primitive, client-side.
 async fn handle_generic_collection_patch(store: &FsStore, body: &[u8]) -> Result<Vec<u8>> {
     let request: CollectionPatchRequest =
         serde_json::from_slice(body).context("parsing collection patch request")?;
@@ -5864,10 +5159,10 @@ fn top_level_named_path(path: &str) -> Option<(&str, &str)> {
 }
 
 /// Resolves just `app.collection`, the one key every app needs to serve its
-/// own UI. Unlike `load_presenter_state_for_namespace`, this doesn't require
-/// `root-page.collection`/`pages.collection` - those are tss-specific, and
-/// requiring them here would make it impossible for any other app (e.g.
-/// chat, which only ever sets `app.collection`) to serve its own client.js.
+/// own UI. Doesn't require `root-page.collection`/`pages.collection` -
+/// those are tss-specific (tss's client reads them itself, generically, via
+/// `GET /doc?prefix=...`) - so any app (e.g. chat, which only ever sets
+/// `app.collection`) can serve its own client.js through this alone.
 async fn resolve_app_hash(docs: &Docs, namespace_text: &str) -> Result<Hash> {
     let namespace =
         iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
@@ -5876,23 +5171,6 @@ async fn resolve_app_hash(docs: &Docs, namespace_text: &str) -> Result<Hash> {
         .await?
         .with_context(|| format!("document namespace {namespace} is not local"))?;
     get_doc_entry_hash(&doc, "app.collection").await
-}
-
-async fn load_presenter_state_for_namespace(
-    docs: &Docs,
-    namespace_text: &str,
-) -> Result<ProviderPresenterState> {
-    let namespace =
-        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
-    let doc = docs
-        .open(namespace)
-        .await?
-        .with_context(|| format!("document namespace {namespace} is not local"))?;
-    Ok(ProviderPresenterState {
-        app_hash: get_doc_entry_hash(&doc, "app.collection").await?,
-        root_hash: get_doc_entry_hash(&doc, "root-page.collection").await?,
-        pages_hash: get_doc_entry_hash(&doc, "pages.collection").await?,
-    })
 }
 
 async fn get_doc_entry_hash(doc: &iroh_docs::api::Doc, key: &'static str) -> Result<Hash> {
@@ -6433,8 +5711,6 @@ async fn handle_presenter_request(
     store: &FsStore,
     endpoint: &Endpoint,
     app_hash: Hash,
-    root_hash: Hash,
-    pages_hash: Hash,
     mut stream: TcpStream,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone().context("cloning stream")?);
@@ -6455,17 +5731,7 @@ async fn handle_presenter_request(
         !line.trim().is_empty()
     } {}
 
-    let response = route_presenter_request(
-        store,
-        endpoint,
-        &[],
-        app_hash,
-        root_hash,
-        pages_hash,
-        false,
-        path,
-    )
-    .await;
+    let response = route_presenter_request(store, endpoint, &[], app_hash, path).await;
     match response {
         Ok((status, content_type, body)) => {
             write_http_response(&mut stream, status, content_type, &body)
@@ -6531,31 +5797,8 @@ async fn route_presenter_request(
     endpoint: &Endpoint,
     provider_ids: &[iroh::EndpointId],
     app_hash: Hash,
-    root_hash: Hash,
-    pages_hash: Hash,
-    can_write: bool,
     path: &str,
 ) -> Result<(&'static str, &'static str, Vec<u8>)> {
-    if path == "/tss" {
-        return Ok((
-            "302 Found",
-            "text/plain; charset=utf-8",
-            b"see /tss/\n".to_vec(),
-        ));
-    }
-    if path == "/root.json" {
-        let config = RootConfig {
-            app_collection_hash: app_hash.to_string(),
-            root_page_collection_hash: root_hash.to_string(),
-            pages_collection_hash: pages_hash.to_string(),
-            can_write,
-        };
-        return Ok((
-            "200 OK",
-            "application/json",
-            serde_json::to_vec_pretty(&config).context("encoding root config")?,
-        ));
-    }
     if let Some(hash) = path.strip_prefix("/collection/") {
         return read_generic_collection(store, endpoint, provider_ids, hash).await;
     }
@@ -7229,14 +6472,6 @@ fn normalized_route(path: &str) -> &'static str {
     }
 }
 
-#[derive(Serialize)]
-struct RootConfig {
-    app_collection_hash: String,
-    root_page_collection_hash: String,
-    pages_collection_hash: String,
-    can_write: bool,
-}
-
 #[derive(Deserialize)]
 struct StoredCollectionMeta {
     header: [u8; 13],
@@ -7292,12 +6527,6 @@ struct ReceiverNode {
     _services_client: Option<iroh_services::Client>,
 }
 
-struct ProviderPresenterState {
-    app_hash: Hash,
-    root_hash: Hash,
-    pages_hash: Hash,
-}
-
 #[derive(Clone, Default)]
 struct ImportProgress {
     step: String,
@@ -7326,112 +6555,3 @@ struct ReceiverImportState {
     write_ticket: Option<bool>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-struct PagePathEntry {
-    name: String,
-    hash: String,
-}
-
-#[derive(Deserialize)]
-struct SavePageRequest {
-    page_hash: String,
-    page_name: String,
-    html: String,
-    path: Vec<PagePathEntry>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct NamedPathRequest {
-    path: Vec<PagePathEntry>,
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct LinkPageRequest {
-    path: Vec<PagePathEntry>,
-    name: String,
-    hash: String,
-}
-
-#[derive(Deserialize)]
-struct DeletePageRequest {
-    path: Vec<PagePathEntry>,
-    hash: String,
-}
-
-#[derive(Serialize)]
-struct SavePageResponse {
-    page_collection_hash: String,
-    root_page_collection_hash: String,
-    pages_collection_hash: String,
-    path: Vec<PagePathEntry>,
-}
-
-struct PageHashChange {
-    name: String,
-    old_hash: Hash,
-    new_hash: Hash,
-}
-
-struct DocumentMutation {
-    root_page_hash: Hash,
-    pages_hash: Hash,
-    response: SavePageResponse,
-}
-
-impl DocumentMutation {
-    fn new(
-        page_collection_hash: Hash,
-        root_page_hash: Hash,
-        pages_hash: Hash,
-        path: Vec<PagePathEntry>,
-    ) -> Self {
-        Self {
-            root_page_hash,
-            pages_hash,
-            response: SavePageResponse {
-                page_collection_hash: page_collection_hash.to_string(),
-                root_page_collection_hash: root_page_hash.to_string(),
-                pages_collection_hash: pages_hash.to_string(),
-                path,
-            },
-        }
-    }
-}
-
-struct PageIndexEdit {
-    remove_name: Option<String>,
-    remove_hash: Option<Hash>,
-    upsert: Option<(String, Hash)>,
-}
-
-impl PageIndexEdit {
-    fn remove(name: &str, hash: Hash) -> Self {
-        Self {
-            remove_name: Some(name.to_string()),
-            remove_hash: Some(hash),
-            upsert: None,
-        }
-    }
-
-    fn upsert(name: &str, hash: Hash) -> Self {
-        Self {
-            remove_name: None,
-            remove_hash: None,
-            upsert: Some((name.to_string(), hash)),
-        }
-    }
-
-    fn removes(&self, entry_name: &str, hash: Hash) -> bool {
-        self.remove_name
-            .as_ref()
-            .is_some_and(|name| entry_name == format!("page::{name}"))
-            || self.remove_hash.is_some_and(|candidate| candidate == hash)
-    }
-
-    fn replaces_name(&self, entry_name: &str) -> bool {
-        self.upsert
-            .as_ref()
-            .is_some_and(|(name, _)| entry_name == format!("page::{name}"))
-    }
-}
