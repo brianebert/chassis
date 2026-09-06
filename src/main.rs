@@ -58,6 +58,12 @@ const APPS_KEY_PREFIX: &str = "apps/";
 const TOPICS_KEY_PREFIX: &str = "topics/";
 const PRESENCE_KEY_PREFIX: &str = "presence/";
 const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+// Fixed-cadence transport-rate sampling for the /stats.json history buffer,
+// independent of how often (or whether) anything actually polls /stats.json
+// - see spawn_transport_sampler.
+const TRANSPORT_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
+// 10s * 360 = 1 hour of history retained.
+const TRANSPORT_HISTORY_CAPACITY: usize = 360;
 const MAX_HOST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const HOST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -662,7 +668,9 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .await
         .context("binding Iroh endpoint")?;
     println!("document host endpoint id: {}", endpoint.id());
-    let _ = APP_STATS.set(Arc::new(AppStats::new(endpoint.id().to_string())));
+    let app_stats = Arc::new(AppStats::with_endpoint(endpoint.clone()));
+    spawn_transport_sampler(Arc::clone(&app_stats));
+    let _ = APP_STATS.set(app_stats);
     let configured_prefix = std::env::var(PATH_PREFIX_ENV)
         .ok()
         .map(|value| value.trim_end_matches('/').to_string())
@@ -2332,6 +2340,16 @@ async fn graceful_stop_namespace(namespace: &str, log_prefix: &str) {
         .lock()
         .expect("namespace activity lock poisoned")
         .remove(namespace);
+}
+
+fn spawn_transport_sampler(stats: Arc<AppStats>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(TRANSPORT_SAMPLE_INTERVAL);
+        loop {
+            tick.tick().await;
+            stats.record_transport_sample();
+        }
+    });
 }
 
 fn spawn_namespace_idle_sweep() {
@@ -4537,6 +4555,16 @@ async fn handle_empty_host_request(
         return write_async_http_response(&mut stream, "200 OK", "application/json", &body).await;
     }
 
+    if (method == "GET" || method == "HEAD") && path == "/stats-chart.html" {
+        return write_async_http_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            transport_chart_page().as_bytes(),
+        )
+        .await;
+    }
+
     if (method == "GET" || method == "HEAD") && path == "/" {
         let info = provider_snapshot(&provider);
         return write_async_http_response(
@@ -5984,7 +6012,8 @@ async fn import_provider_document_ticket(
     // Reserved so a registered app can never shadow a fixed top-level route
     // (those are matched before the by-name lookup, so a colliding name
     // would just be permanently unreachable rather than causing a conflict).
-    const RESERVED_DOCUMENT_NAMES: [&str; 4] = ["stats.json", "import", "documents", "apps"];
+    const RESERVED_DOCUMENT_NAMES: [&str; 5] =
+        ["stats.json", "stats-chart.html", "import", "documents", "apps"];
     if RESERVED_DOCUMENT_NAMES.contains(&name.as_str()) {
         anyhow::bail!("document name {name:?} is reserved");
     }
@@ -6251,6 +6280,140 @@ fn landing_page(provider: &ProviderInfo) -> String {
 </body>
 </html>
 "#
+    )
+}
+
+/// Self-contained live chart of the transport-rate history buffer (see
+/// `AppStats::transport_history`, `TRANSPORT_SAMPLE_INTERVAL`) - fetches
+/// `/stats.json` on load and every `TRANSPORT_SAMPLE_INTERVAL`, and redraws
+/// a plain-canvas line chart of all four byte rates over the retained
+/// window. No external JS/CSS - same offline-friendly, no-CDN convention as
+/// `landing_page`.
+fn transport_chart_page() -> String {
+    let prefix = path_prefix();
+    let sample_interval_ms = TRANSPORT_SAMPLE_INTERVAL.as_millis();
+    format!(
+        r##"<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>bottom_up transport rates</title>
+  <style>
+    body {{ font-family: system-ui, sans-serif; margin: 2rem; max-width: 60rem; }}
+    canvas {{ border: 1px solid #ccc; max-width: 100%; }}
+    .legend {{ display: flex; gap: 1.5rem; margin: 0.5rem 0 1rem; flex-wrap: wrap; }}
+    .legend span {{ display: inline-flex; align-items: center; gap: 0.4rem; }}
+    .swatch {{ width: 0.9rem; height: 0.9rem; border-radius: 2px; display: inline-block; }}
+    #status {{ color: #666; font-size: 0.9rem; }}
+  </style>
+</head>
+<body>
+  <h1>Transport rates</h1>
+  <p id="status">Loading...</p>
+  <div class="legend">
+    <span><i class="swatch" style="background:#2563eb"></i>direct out</span>
+    <span><i class="swatch" style="background:#16a34a"></i>direct in</span>
+    <span><i class="swatch" style="background:#dc2626"></i>relay out</span>
+    <span><i class="swatch" style="background:#ea580c"></i>relay in</span>
+  </div>
+  <canvas id="chart" width="960" height="420"></canvas>
+  <script>
+    const statsUrl = "{prefix}/stats.json";
+    const sampleIntervalMs = {sample_interval_ms};
+    const canvas = document.getElementById("chart");
+    const ctx = canvas.getContext("2d");
+    const statusEl = document.getElementById("status");
+
+    function draw(history) {{
+      const w = canvas.width, h = canvas.height;
+      const padL = 60, padR = 10, padT = 10, padB = 30;
+      ctx.clearRect(0, 0, w, h);
+      if (!history || history.length === 0) {{
+        ctx.fillStyle = "#666";
+        ctx.fillText("No samples yet.", padL, h / 2);
+        return;
+      }}
+
+      const series = [
+        {{ key: "send_direct_bytes_per_sec", color: "#2563eb" }},
+        {{ key: "recv_direct_bytes_per_sec", color: "#16a34a" }},
+        {{ key: "send_relay_bytes_per_sec", color: "#dc2626" }},
+        {{ key: "recv_relay_bytes_per_sec", color: "#ea580c" }},
+      ];
+      let maxRate = 1; // avoid divide-by-zero when everything is idle
+      for (const point of history) {{
+        for (const s of series) {{
+          maxRate = Math.max(maxRate, point[s.key] || 0);
+        }}
+      }}
+      // Round the axis ceiling up to a friendly KB/s step.
+      const maxKb = Math.ceil((maxRate / 1024) / 5) * 5 || 5;
+      maxRate = maxKb * 1024;
+
+      const first = history[0].at_unix_ms;
+      const last = history[history.length - 1].at_unix_ms;
+      const span = Math.max(1, last - first);
+      const plotW = w - padL - padR;
+      const plotH = h - padT - padB;
+
+      const x = (t) => padL + ((t - first) / span) * plotW;
+      const y = (v) => padT + plotH - (v / maxRate) * plotH;
+
+      // Axes.
+      ctx.strokeStyle = "#999";
+      ctx.beginPath();
+      ctx.moveTo(padL, padT);
+      ctx.lineTo(padL, padT + plotH);
+      ctx.lineTo(padL + plotW, padT + plotH);
+      ctx.stroke();
+
+      ctx.fillStyle = "#666";
+      ctx.font = "12px system-ui, sans-serif";
+      ctx.fillText(maxKb + " KB/s", 4, padT + 10);
+      ctx.fillText("0", 4, padT + plotH);
+
+      const fmtTime = (ms) => new Date(ms).toLocaleTimeString();
+      ctx.fillText(fmtTime(first), padL, h - 8);
+      ctx.textAlign = "right";
+      ctx.fillText(fmtTime(last), padL + plotW, h - 8);
+      ctx.textAlign = "left";
+
+      for (const s of series) {{
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        history.forEach((point, i) => {{
+          const px = x(point.at_unix_ms);
+          const py = y(point[s.key] || 0);
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }});
+        ctx.stroke();
+      }}
+    }}
+
+    async function refresh() {{
+      try {{
+        const res = await fetch(statsUrl, {{ cache: "no-store" }});
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const stats = await res.json();
+        const history = stats.transport.history || [];
+        draw(history);
+        const spanMin = history.length > 1
+          ? ((history[history.length - 1].at_unix_ms - history[0].at_unix_ms) / 60000).toFixed(1)
+          : 0;
+        statusEl.textContent = history.length + " samples covering " + spanMin + " min - last updated " + new Date().toLocaleTimeString();
+      }} catch (err) {{
+        statusEl.textContent = "Failed to load stats: " + err;
+      }}
+    }}
+
+    refresh();
+    setInterval(refresh, sampleIntervalMs);
+  </script>
+</body>
+</html>
+"##
     )
 }
 
@@ -6609,18 +6772,65 @@ struct HttpStatsSnapshot {
 #[derive(Serialize)]
 struct TransportStatsSnapshot {
     transport_metrics_available: bool,
-    total_endpoint_bytes_sent: Option<u64>,
-    total_endpoint_bytes_received: Option<u64>,
-    relay_bytes_sent: Option<u64>,
-    relay_bytes_received: Option<u64>,
-    retry_bytes: Option<u64>,
-    handshake_bytes: Option<u64>,
-    doc_gossip_control_bytes: Option<u64>,
+    // Cumulative byte counters since process start, read straight from
+    // `Endpoint::metrics()` (real AtomicU64 counters in this build - iroh's
+    // "metrics" feature, which gates iroh-metrics' Counter type, is on by
+    // default and confirmed enabled via `cargo metadata`'s resolved feature
+    // list; this is unrelated to iroh-gossip's own separate "metrics"
+    // feature, which is NOT enabled and makes that crate's own counters
+    // permanent no-ops).
+    send_direct_bytes: Option<u64>,
+    send_relay_bytes: Option<u64>,
+    recv_direct_bytes: Option<u64>,
+    recv_relay_bytes: Option<u64>,
+    // Rate since the previous time this snapshot was taken (any caller,
+    // any interval) - null on the first snapshot after startup, since
+    // there's no prior sample to diff against.
+    send_direct_bytes_per_sec: Option<f64>,
+    send_relay_bytes_per_sec: Option<f64>,
+    recv_direct_bytes_per_sec: Option<f64>,
+    recv_relay_bytes_per_sec: Option<f64>,
+    rate_interval_ms: Option<u64>,
+    // Fixed-cadence rate history (see TRANSPORT_SAMPLE_INTERVAL), oldest
+    // first, for driving a live rate chart. The four *_bytes_per_sec/
+    // rate_interval_ms fields above always mirror history's last element -
+    // duplicated at the top level so a consumer that only wants "the
+    // current rate" doesn't have to reach into the array.
+    history: Vec<TransportRateSample>,
     note: &'static str,
+}
+
+/// Last-observed transport byte counters, kept to derive a rate on the next
+/// periodic sample. Counters are endpoint-wide totals across all peers, not
+/// per-peer.
+struct TransportSample {
+    at: Instant,
+    send_direct: u64,
+    send_relay: u64,
+    recv_direct: u64,
+    recv_relay: u64,
+}
+
+/// One fixed-interval transport-rate observation, retained in a rolling
+/// buffer for charting.
+#[derive(Clone, Serialize)]
+struct TransportRateSample {
+    at_unix_ms: u64,
+    interval_ms: u64,
+    send_direct_bytes_per_sec: f64,
+    send_relay_bytes_per_sec: f64,
+    recv_direct_bytes_per_sec: f64,
+    recv_relay_bytes_per_sec: f64,
 }
 
 struct AppStats {
     endpoint_id: String,
+    // Present once the real Iroh endpoint is bound (serve_document_host);
+    // absent in the `stats_snapshot()` "uninitialized" fallback path, where
+    // transport stats simply report unavailable rather than panicking.
+    endpoint: Option<Endpoint>,
+    transport_prev: StdMutex<Option<TransportSample>>,
+    transport_history: StdMutex<VecDeque<TransportRateSample>>,
     started: Instant,
     started_at_unix_ms: u64,
     docs_alpn_attempts: AtomicU64,
@@ -6654,6 +6864,9 @@ impl AppStats {
     fn new(endpoint_id: String) -> Self {
         Self {
             endpoint_id,
+            endpoint: None,
+            transport_prev: StdMutex::new(None),
+            transport_history: StdMutex::new(VecDeque::new()),
             started: Instant::now(),
             started_at_unix_ms: unix_now_ms(),
             docs_alpn_attempts: AtomicU64::new(0),
@@ -6681,6 +6894,119 @@ impl AppStats {
             http_response_body_bytes: AtomicU64::new(0),
             http_requests_by_route: StdMutex::new(BTreeMap::new()),
             http_responses_by_status: StdMutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn with_endpoint(endpoint: Endpoint) -> Self {
+        let mut stats = Self::new(endpoint.id().to_string());
+        stats.endpoint = Some(endpoint);
+        stats
+    }
+
+    /// Called on a fixed `TRANSPORT_SAMPLE_INTERVAL` cadence by
+    /// `spawn_transport_sampler`, independent of any `/stats.json` request.
+    /// Diffs the live counters against the previous tick and appends one
+    /// evenly-spaced sample to the rolling history buffer.
+    fn record_transport_sample(&self) {
+        let Some(endpoint) = &self.endpoint else {
+            return;
+        };
+        let metrics = endpoint.metrics();
+        let send_direct = metrics.socket.send_ipv4.get() + metrics.socket.send_ipv6.get();
+        let send_relay = metrics.socket.send_relay.get();
+        let recv_direct = metrics.socket.recv_data_ipv4.get() + metrics.socket.recv_data_ipv6.get();
+        let recv_relay = metrics.socket.recv_data_relay.get();
+        let now = Instant::now();
+
+        let mut prev = self
+            .transport_prev
+            .lock()
+            .expect("transport_prev lock poisoned");
+        if let Some(p) = prev.as_ref() {
+            let elapsed = now.duration_since(p.at).as_secs_f64();
+            // Guard against a zero-length window and against any counter
+            // appearing to go backwards (shouldn't happen within one
+            // process's lifetime, but a saturating diff would silently
+            // under-report rather than emit a nonsense negative rate).
+            if elapsed > 0.0
+                && send_direct >= p.send_direct
+                && send_relay >= p.send_relay
+                && recv_direct >= p.recv_direct
+                && recv_relay >= p.recv_relay
+            {
+                let sample = TransportRateSample {
+                    at_unix_ms: unix_now_ms(),
+                    interval_ms: (elapsed * 1000.0) as u64,
+                    send_direct_bytes_per_sec: (send_direct - p.send_direct) as f64 / elapsed,
+                    send_relay_bytes_per_sec: (send_relay - p.send_relay) as f64 / elapsed,
+                    recv_direct_bytes_per_sec: (recv_direct - p.recv_direct) as f64 / elapsed,
+                    recv_relay_bytes_per_sec: (recv_relay - p.recv_relay) as f64 / elapsed,
+                };
+                let mut history = self
+                    .transport_history
+                    .lock()
+                    .expect("transport_history lock poisoned");
+                if history.len() >= TRANSPORT_HISTORY_CAPACITY {
+                    history.pop_front();
+                }
+                history.push_back(sample);
+            }
+        }
+        *prev = Some(TransportSample {
+            at: now,
+            send_direct,
+            send_relay,
+            recv_direct,
+            recv_relay,
+        });
+    }
+
+    fn transport_snapshot(&self) -> TransportStatsSnapshot {
+        let Some(endpoint) = &self.endpoint else {
+            return TransportStatsSnapshot {
+                transport_metrics_available: false,
+                send_direct_bytes: None,
+                send_relay_bytes: None,
+                recv_direct_bytes: None,
+                recv_relay_bytes: None,
+                send_direct_bytes_per_sec: None,
+                send_relay_bytes_per_sec: None,
+                recv_direct_bytes_per_sec: None,
+                recv_relay_bytes_per_sec: None,
+                rate_interval_ms: None,
+                history: Vec::new(),
+                note: "no live Iroh endpoint attached to this stats instance",
+            };
+        };
+
+        let metrics = endpoint.metrics();
+        let send_direct = metrics.socket.send_ipv4.get() + metrics.socket.send_ipv6.get();
+        let send_relay = metrics.socket.send_relay.get();
+        let recv_direct = metrics.socket.recv_data_ipv4.get() + metrics.socket.recv_data_ipv6.get();
+        let recv_relay = metrics.socket.recv_data_relay.get();
+
+        let history: Vec<TransportRateSample> = self
+            .transport_history
+            .lock()
+            .expect("transport_history lock poisoned")
+            .iter()
+            .cloned()
+            .collect();
+        let latest = history.last();
+
+        TransportStatsSnapshot {
+            transport_metrics_available: true,
+            send_direct_bytes: Some(send_direct),
+            send_relay_bytes: Some(send_relay),
+            recv_direct_bytes: Some(recv_direct),
+            recv_relay_bytes: Some(recv_relay),
+            send_direct_bytes_per_sec: latest.map(|s| s.send_direct_bytes_per_sec),
+            send_relay_bytes_per_sec: latest.map(|s| s.send_relay_bytes_per_sec),
+            recv_direct_bytes_per_sec: latest.map(|s| s.recv_direct_bytes_per_sec),
+            recv_relay_bytes_per_sec: latest.map(|s| s.recv_relay_bytes_per_sec),
+            rate_interval_ms: latest.map(|s| s.interval_ms),
+            history,
+            note: "cumulative bytes and history are endpoint-wide totals across all peers, not broken out per remote",
         }
     }
 
@@ -6738,17 +7064,7 @@ impl AppStats {
                     .map(|statuses| statuses.clone())
                     .unwrap_or_default(),
             },
-            transport: TransportStatsSnapshot {
-                transport_metrics_available: false,
-                total_endpoint_bytes_sent: None,
-                total_endpoint_bytes_received: None,
-                relay_bytes_sent: None,
-                relay_bytes_received: None,
-                retry_bytes: None,
-                handshake_bytes: None,
-                doc_gossip_control_bytes: None,
-                note: "Iroh transport/relay/control byte counters are not exposed through the current local app instrumentation.",
-            },
+            transport: self.transport_snapshot(),
         }
     }
 }
@@ -6888,6 +7204,8 @@ fn normalized_route(path: &str) -> &'static str {
         "/"
     } else if path == "/stats.json" {
         "/stats.json"
+    } else if path == "/stats-chart.html" {
+        "/stats-chart.html"
     } else if path == "/import" {
         "/import"
     } else if document_route_path(path).is_some() {
