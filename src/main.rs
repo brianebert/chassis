@@ -84,6 +84,18 @@ const DEFAULT_APP_COLLECTION_HASH: &str =
     "55fdcd9242b25a2b8ae9943e32407995ba5adffcbd030595f1e7d41009bde0c4";
 const DEFAULT_CKEDITOR_HASH: &str =
     "7fdc9cbd4e91adea8315239a3cbc61a5367a06a8c180f3480f57846dbaab575b";
+// Reserved so a registered document can never shadow a fixed top-level route
+// (those are matched before the by-name lookup, so a colliding name would
+// just be permanently unreachable rather than causing a conflict). Shared by
+// both /import and /document/<name>, the two routes that register a name.
+const RESERVED_DOCUMENT_NAMES: [&str; 6] = [
+    "stats.json",
+    "stats-chart.html",
+    "import",
+    "document",
+    "documents",
+    "apps",
+];
 
 static APP_STATS: OnceLock<Arc<AppStats>> = OnceLock::new();
 
@@ -4048,6 +4060,38 @@ async fn handle_empty_host_request(
         }
     }
 
+    if method == "POST" {
+        if let Some(name) = path.strip_prefix("/document/") {
+            let response = handle_create_document(
+                &store,
+                &endpoint,
+                &docs,
+                &gossip,
+                &presence_peers,
+                &provider,
+                name,
+                &body,
+            )
+            .await;
+            return match response {
+                Ok(body) => {
+                    write_async_http_response(&mut stream, "200 OK", "application/json", &body)
+                        .await
+                }
+                Err(error) => {
+                    let body = format!("{}\n", error);
+                    write_async_http_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "text/plain; charset=utf-8",
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+            };
+        }
+    }
+
     let info = provider_snapshot(&provider);
     // Every app is reachable two ways: by its stable namespace hash
     // (/documents/<namespace>/...), or - if it's registered under a name -
@@ -4183,53 +4227,6 @@ async fn handle_empty_host_request(
             };
         }
     }
-    if method == "POST" && can_write && document_path == "/topics" {
-        let response = handle_create_topic(&store, &docs, route_namespace, &body).await;
-        return match response {
-            Ok(body) => {
-                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
-            }
-            Err(error) => {
-                let body = format!("{}\n", error);
-                write_async_http_response(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    "text/plain; charset=utf-8",
-                    body.as_bytes(),
-                )
-                .await
-            }
-        };
-    }
-    if method == "POST" && can_write {
-        if let Some(name) = document_path
-            .strip_prefix("/topics/")
-            .and_then(|rest| rest.strip_suffix("/delete"))
-        {
-            let response = handle_delete_topic(&docs, route_namespace, name).await;
-            return match response {
-                Ok(body) => {
-                    write_async_http_response(&mut stream, "200 OK", "application/json", &body)
-                        .await
-                }
-                Err(error) => {
-                    let status = if error.downcast_ref::<AuthorMismatch>().is_some() {
-                        "403 Forbidden"
-                    } else {
-                        "500 Internal Server Error"
-                    };
-                    let body = format!("{}\n", error);
-                    write_async_http_response(
-                        &mut stream,
-                        status,
-                        "text/plain; charset=utf-8",
-                        body.as_bytes(),
-                    )
-                    .await
-                }
-            };
-        }
-    }
     if (method == "GET" || method == "HEAD") && document_path == "/neighbors" {
         let response = handle_generic_neighbors(&gossip, route_namespace).await;
         return match response {
@@ -4270,6 +4267,7 @@ async fn handle_empty_host_request(
         let prefix = query_value(&query, "prefix").unwrap_or_default();
         let inline = query_value(&query, "inline").is_some();
         let after = query_value(&query, "after");
+        let before = query_value(&query, "before");
         let last = query_value(&query, "last").and_then(|v| v.parse::<usize>().ok());
         let response = handle_generic_doc_list(
             &store,
@@ -4280,6 +4278,7 @@ async fn handle_empty_host_request(
             &prefix,
             inline,
             after.as_deref(),
+            before.as_deref(),
             last,
         )
         .await;
@@ -4429,25 +4428,6 @@ struct CollectionPatchRequest {
 struct DocPublishRequest {
     hash: String,
     size: u64,
-}
-
-#[derive(Deserialize)]
-struct CreateTopicRequest {
-    name: String,
-}
-
-#[derive(Serialize)]
-struct CreateTopicResponse {
-    name: String,
-    namespace: String,
-    read_ticket: String,
-    write_ticket: String,
-}
-
-#[derive(Serialize)]
-struct DeleteTopicResponse {
-    name: String,
-    deleted: bool,
 }
 
 #[derive(Serialize)]
@@ -4856,9 +4836,14 @@ async fn handle_publish_app(
     .context("encoding publish-app response")
 }
 
-/// Deletes `apps/<name>` from the root document, gated the same way as
-/// `handle_delete_topic`: only the same author that published the entry can
-/// remove it (`delete_doc_entry_as_owner`).
+#[derive(Serialize)]
+struct DeleteAppResponse {
+    name: String,
+    deleted: bool,
+}
+
+/// Deletes `apps/<name>` from the root document - only the same author that
+/// published the entry can remove it (`delete_doc_entry_as_owner`).
 async fn handle_delete_app(
     docs: &Docs,
     root_namespace: Option<iroh_docs::NamespaceId>,
@@ -4879,7 +4864,7 @@ async fn handle_delete_app(
         .context("getting default author")?;
     let deleted =
         delete_doc_entry_as_owner(&root_doc, author, &format!("{APPS_KEY_PREFIX}{name}")).await?;
-    serde_json::to_vec(&DeleteTopicResponse {
+    serde_json::to_vec(&DeleteAppResponse {
         name: name.to_string(),
         deleted,
     })
@@ -4895,6 +4880,7 @@ async fn handle_generic_doc_list(
     prefix: &str,
     inline: bool,
     after: Option<&str>,
+    before: Option<&str>,
     last: Option<usize>,
 ) -> Result<Vec<u8>> {
     let namespace =
@@ -4904,13 +4890,14 @@ async fn handle_generic_doc_list(
         .await?
         .with_context(|| format!("document namespace {namespace} is not local"))?;
     // Query::single_latest_per_key() sorts ascending by key by default, which
-    // `after` relies on: keys like `msg/<Date.now()>-<rand>` sort in time
-    // order because the epoch-millis segment is a fixed width (until some
-    // time in the year 2286, when it gains a 14th digit).
+    // `after`/`before` rely on: keys like `msg/<Date.now()>-<rand>` sort in
+    // time order because the epoch-millis segment is a fixed width (until
+    // some time in the year 2286, when it gains a 14th digit).
     let query = Query::single_latest_per_key().key_prefix(prefix).build();
     let entries = doc.get_many(query).await.context("listing doc entries")?;
     tokio::pin!(entries);
     let after = after.map(str::as_bytes);
+    let before = before.map(str::as_bytes);
     // `last` keeps only the newest N matching entries. Walking the whole
     // ascending stream to find them is cheap - it's local index metadata,
     // not per-message content - but the `inline` hydration below (an
@@ -4919,11 +4906,22 @@ async fn handle_generic_doc_list(
     // front are dropped before that expensive step ever runs on them.
     // Without this, opening a large topic like chat's `general` pulls and
     // hydrates its entire history on every fresh page load.
+    //
+    // `before`, unlike `after`, lets the walk stop early (`break` rather
+    // than `continue`) the moment it reaches the boundary - a backward
+    // pagination page only ever needs entries strictly older than `before`,
+    // so nothing past that point is worth reading. Combined with the ring
+    // buffer, this makes "give me the `last` N entries older than this key"
+    // cost proportional to how far back that page is, not to the size of
+    // everything newer than it.
     let mut kept: VecDeque<_> = VecDeque::new();
     while let Some(entry) = entries.next().await {
         let entry = entry.context("reading doc entry")?;
         if after.is_some_and(|after| entry.key() <= after) {
             continue;
+        }
+        if before.is_some_and(|before| entry.key() >= before) {
+            break;
         }
         kept.push_back(entry);
         if let Some(last) = last {
@@ -4957,114 +4955,6 @@ async fn handle_generic_doc_list(
         });
     }
     serde_json::to_vec_pretty(&results).context("encoding doc list response")
-}
-
-/// Creates a new writable document and publishes a pointer to it
-/// (`{namespace, ticket}`, matching `NamespaceDirectoryEntry`) under
-/// `topics/<name>` on an existing directory document. This is the write side
-/// of `watch-namespace-directory` - the two together let a directory-holding
-/// app (e.g. chat) grow its own set of child documents at runtime, with no
-/// sidecar restart or manual ProviderInfo edit.
-async fn handle_create_topic(
-    store: &FsStore,
-    docs: &Docs,
-    directory_namespace_text: &str,
-    body: &[u8],
-) -> Result<Vec<u8>> {
-    let request: CreateTopicRequest =
-        serde_json::from_slice(body).context("parsing create-topic request")?;
-    let name = request.name.trim();
-    if name.is_empty() {
-        anyhow::bail!("topic name must not be empty");
-    }
-    if name.contains('/') {
-        anyhow::bail!("topic name must not contain '/'");
-    }
-
-    let topic_doc = docs.create().await.context("creating topic document")?;
-    let author = docs
-        .author_default()
-        .await
-        .context("getting default author")?;
-    topic_doc
-        .start_sync(Vec::new())
-        .await
-        .context("starting topic document sync")?;
-    let read_ticket = topic_doc
-        .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
-        .await
-        .context("sharing topic read ticket")?;
-    let write_ticket = topic_doc
-        .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
-        .await
-        .context("sharing topic write ticket")?;
-    let namespace = topic_doc.id().to_string();
-
-    let directory_namespace = iroh_docs::NamespaceId::from_str(directory_namespace_text)
-        .context("parsing directory namespace")?;
-    let directory_doc = docs
-        .open(directory_namespace)
-        .await?
-        .with_context(|| format!("directory namespace {directory_namespace} is not local"))?;
-    let entry = NamespaceDirectoryEntry {
-        namespace: namespace.clone(),
-        ticket: write_ticket.to_string(),
-    };
-    let entry_bytes = serde_json::to_vec(&entry).context("encoding topic directory entry")?;
-    directory_doc
-        .set_bytes(author, format!("topics/{name}"), entry_bytes)
-        .await
-        .context("publishing topic directory entry")?;
-
-    store
-        .as_ref()
-        .sync_db()
-        .await
-        .context("syncing host blob store after topic creation")?;
-
-    serde_json::to_vec(&CreateTopicResponse {
-        name: name.to_string(),
-        namespace,
-        read_ticket: read_ticket.to_string(),
-        write_ticket: write_ticket.to_string(),
-    })
-    .context("encoding create-topic response")
-}
-
-/// Deletes a topic by writing a tombstone at its directory key. The actual
-/// teardown (aborting its sync task, removing it from `ProviderInfo`) isn't
-/// done here - it happens reactively in `handle_directory_entry` once the
-/// watcher observes the tombstone, the same as it would for a tombstone
-/// written by any other peer with write access to the directory.
-async fn handle_delete_topic(
-    docs: &Docs,
-    directory_namespace_text: &str,
-    name: &str,
-) -> Result<Vec<u8>> {
-    if name.is_empty() {
-        anyhow::bail!("topic name must not be empty");
-    }
-    let directory_namespace = iroh_docs::NamespaceId::from_str(directory_namespace_text)
-        .context("parsing directory namespace")?;
-    let directory_doc = docs
-        .open(directory_namespace)
-        .await?
-        .with_context(|| format!("directory namespace {directory_namespace} is not local"))?;
-    let author = docs
-        .author_default()
-        .await
-        .context("getting default author")?;
-    let deleted = delete_doc_entry_as_owner(
-        &directory_doc,
-        author,
-        &format!("{TOPICS_KEY_PREFIX}{name}"),
-    )
-    .await?;
-    serde_json::to_vec(&DeleteTopicResponse {
-        name: name.to_string(),
-        deleted,
-    })
-    .context("encoding delete-topic response")
 }
 
 async fn write_async_http_response(
@@ -5299,11 +5189,6 @@ async fn import_provider_document_ticket(
     } else {
         requested_name.trim().to_string()
     };
-    // Reserved so a registered app can never shadow a fixed top-level route
-    // (those are matched before the by-name lookup, so a colliding name
-    // would just be permanently unreachable rather than causing a conflict).
-    const RESERVED_DOCUMENT_NAMES: [&str; 5] =
-        ["stats.json", "stats-chart.html", "import", "documents", "apps"];
     if RESERVED_DOCUMENT_NAMES.contains(&name.as_str()) {
         anyhow::bail!("document name {name:?} is reserved");
     }
@@ -5337,6 +5222,92 @@ async fn import_provider_document_ticket(
         skip_shape_detection,
     );
     Ok(format!("{}/documents/{namespace}/", path_prefix()))
+}
+
+#[derive(Serialize)]
+struct CreateDocumentResponse {
+    namespace: String,
+    read_ticket: String,
+    write_ticket: String,
+}
+
+/// Mints a brand-new, empty document and registers it under `name` in this
+/// sidecar's own ProviderInfo - the generic counterpart to `/import`, for the
+/// other half of "get a namespace known locally": creating one instead of
+/// importing an existing ticket. There's no shape to probe (a document this
+/// process just created is trivially empty), so none of
+/// `import_provider_document_ticket`'s app/tss-detection or
+/// `skip_shape_detection` applies here - `spawn_provider_live_sync` is always
+/// called with hydration skipped outright.
+async fn handle_create_document(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
+    provider: &SharedProviderInfo,
+    name: &str,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    if name.is_empty() || name.contains('/') {
+        anyhow::bail!("document name must be non-empty and must not contain '/'");
+    }
+    if RESERVED_DOCUMENT_NAMES.contains(&name) {
+        anyhow::bail!("document name {name:?} is reserved");
+    }
+    // Caller-controlled, unlike /import's listed: !skip_shape_detection - a
+    // document minted here has no content yet to infer app-shape from, so
+    // whether it belongs on the landing page is purely the caller's choice
+    // (chat.js creating a topic passes listed=0, matching the topics
+    // directory watcher's own listed: false for the same class of document).
+    let listed = form_value(body, "listed")
+        .map(|value| value != "0")
+        .unwrap_or(true);
+
+    let doc = docs.create().await.context("creating document")?;
+    doc.start_sync(Vec::new())
+        .await
+        .context("starting document sync")?;
+    let read_ticket = doc
+        .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .context("sharing read ticket")?
+        .to_string();
+    let write_ticket = doc
+        .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .context("sharing write ticket")?
+        .to_string();
+    let namespace = doc.id().to_string();
+
+    update_provider(provider, |p| {
+        p.doc_namespace.insert(
+            namespace.clone(),
+            ProviderDocumentInfo {
+                name: name.to_string(),
+                read_ticket: read_ticket.clone(),
+                write_ticket: Some(write_ticket.clone()),
+                listed,
+            },
+        );
+    });
+    spawn_provider_live_sync(
+        store.clone(),
+        endpoint.clone(),
+        docs.clone(),
+        gossip.clone(),
+        presence_peers.clone(),
+        namespace.clone(),
+        read_ticket.clone(),
+        true,
+    );
+
+    serde_json::to_vec(&CreateDocumentResponse {
+        namespace,
+        read_ticket,
+        write_ticket,
+    })
+    .context("encoding create-document response")
 }
 
 fn query_value(query: &str, key: &str) -> Option<String> {
