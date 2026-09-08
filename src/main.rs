@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex as StdMutex, OnceLock,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -1650,6 +1650,24 @@ fn record_global_activity() {
         .expect("last local activity lock poisoned") = Instant::now();
 }
 
+/// Level-triggered companion to `spawn_sleep_aware_sync_guard`'s pause: set
+/// true for as long as the lid stays closed (or the idle timeout stays
+/// tripped), not just on the closed/open edge. `ensure_namespace_syncing`
+/// checks this before reactivating anything, so a request that sneaks in
+/// mid-sleep (e.g. during a brief macOS dark-wake) can't respawn a
+/// live-sync task the guard already tore down - without this, such a
+/// respawn runs unsupervised until its own wall-clock-gap check kills it,
+/// which repeats every dark-wake cycle for as long as the lid stays shut.
+static SLEEP_PAUSED: AtomicBool = AtomicBool::new(false);
+
+fn is_sleep_paused() -> bool {
+    SLEEP_PAUSED.load(Ordering::Relaxed)
+}
+
+fn set_sleep_paused(paused: bool) {
+    SLEEP_PAUSED.store(paused, Ordering::Relaxed);
+}
+
 /// Ensures `namespace` has a live-sync task running, spawning one from its
 /// known ticket if it doesn't, and always records this as fresh activity
 /// (resetting the idle clock) whether or not a spawn was needed. A no-op for
@@ -1677,6 +1695,9 @@ fn ensure_namespace_syncing(
     record_namespace_request(namespace);
     record_global_activity();
     if sync_registry().is_running(namespace) {
+        return;
+    }
+    if is_sleep_paused() {
         return;
     }
     let snapshot = provider_snapshot(provider);
@@ -1956,6 +1977,7 @@ fn spawn_sleep_aware_sync_guard(
                     >= timeout
             });
             let should_pause = lid_closed || idle_elapsed;
+            set_sleep_paused(should_pause);
 
             if should_pause && !paused {
                 paused = true;
