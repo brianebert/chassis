@@ -2910,11 +2910,12 @@ async fn run_namespace_directory_watch_once(
         .context("starting namespace directory doc sync")?;
     println!("namespace directory watch subscribed to {directory_namespace}/{key_prefix}");
 
-    // key -> namespace, for entries we've successfully processed. Doubles as
-    // both the "already handled" check and the lookup a later tombstone
-    // needs to know which namespace to tear down (a tombstone's own content
-    // is empty, so it can't carry that information itself).
-    let mut seen: HashMap<Vec<u8>, String> = HashMap::new();
+    // key -> (content hash, namespace), for entries we've successfully
+    // processed. The hash lets an in-place update to an already-known key
+    // be reprocessed instead of ignored; the namespace is what a later
+    // tombstone needs to know to tear down (a tombstone's own content is
+    // empty, so it can't carry that information itself).
+    let mut seen: HashMap<Vec<u8>, (Hash, String)> = HashMap::new();
     let initial = doc
         .get_many(Query::single_latest_per_key().key_prefix(&key_prefix))
         .await
@@ -2981,11 +2982,11 @@ async fn handle_directory_entry(
     directory_provider_ids: &[iroh::EndpointId],
     key_prefix: &str,
     entry: &iroh_docs::Entry,
-    seen: &mut HashMap<Vec<u8>, String>,
+    seen: &mut HashMap<Vec<u8>, (Hash, String)>,
 ) {
     let key = entry.key().to_vec();
     if entry.content_len() == 0 {
-        let Some(namespace) = seen.remove(&key) else {
+        let Some((_, namespace)) = seen.remove(&key) else {
             return;
         };
         sync_registry().abort_task(&namespace);
@@ -2996,10 +2997,12 @@ async fn handle_directory_entry(
         );
         return;
     }
-    if seen.contains_key(&key) {
+    let hash = entry.content_hash();
+    // Keyed on (key, content hash), not just key - see the identical fix
+    // and rationale in handle_apps_directory_entry.
+    if seen.get(&key).is_some_and(|(seen_hash, _)| *seen_hash == hash) {
         return;
     }
-    let hash = entry.content_hash();
     if let Err(error) = ensure_local(store, endpoint, directory_provider_ids, hash).await {
         eprintln!("namespace directory: could not fetch entry content {hash}: {error:?}");
         return;
@@ -3021,7 +3024,7 @@ async fn handle_directory_entry(
             return;
         }
     };
-    seen.insert(key.clone(), discovered.namespace.clone());
+    seen.insert(key.clone(), (hash, discovered.namespace.clone()));
     println!(
         "namespace directory: discovered {} at {}",
         discovered.namespace, discovered.ticket
@@ -3200,7 +3203,7 @@ async fn run_apps_directory_watch_once(
         .context("starting root document sync")?;
     println!("apps directory watch subscribed to {root_namespace}/{APPS_KEY_PREFIX}");
 
-    let mut seen: HashMap<Vec<u8>, String> = HashMap::new();
+    let mut seen: HashMap<Vec<u8>, (Hash, String)> = HashMap::new();
     let initial = doc
         .get_many(Query::single_latest_per_key().key_prefix(APPS_KEY_PREFIX))
         .await
@@ -3269,11 +3272,11 @@ async fn handle_apps_directory_entry(
     topics_watch: &SharedTopicsWatchConfig,
     directory_provider_ids: &[iroh::EndpointId],
     entry: &iroh_docs::Entry,
-    seen: &mut HashMap<Vec<u8>, String>,
+    seen: &mut HashMap<Vec<u8>, (Hash, String)>,
 ) {
     let key = entry.key().to_vec();
     if entry.content_len() == 0 {
-        let Some(namespace) = seen.remove(&key) else {
+        let Some((_, namespace)) = seen.remove(&key) else {
             return;
         };
         sync_registry().abort_task(&namespace);
@@ -3284,10 +3287,16 @@ async fn handle_apps_directory_entry(
         );
         return;
     }
-    if seen.contains_key(&key) {
+    let hash = entry.content_hash();
+    // Keyed on (key, content hash), not just key: an in-place update to an
+    // already-known app (e.g. republishing apps/tss after a namespace
+    // rotation) must be reprocessed, not silently ignored forever just
+    // because this key was seen once before. Bit for bit identical content
+    // republished under the same key is the only thing this correctly
+    // treats as a no-op.
+    if seen.get(&key).is_some_and(|(seen_hash, _)| *seen_hash == hash) {
         return;
     }
-    let hash = entry.content_hash();
     if let Err(error) = ensure_local(store, endpoint, directory_provider_ids, hash).await {
         eprintln!("apps directory: could not fetch entry content {hash}: {error:?}");
         return;
@@ -3340,7 +3349,7 @@ async fn handle_apps_directory_entry(
         );
         return;
     }
-    seen.insert(key.clone(), discovered.namespace.clone());
+    seen.insert(key.clone(), (hash, discovered.namespace.clone()));
     println!("apps directory: discovered {} at {key:?}", discovered.namespace);
     let name = key_name;
     // Never clobber a write ticket this sidecar already holds for this
