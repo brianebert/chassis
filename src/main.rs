@@ -86,13 +86,11 @@ const DEFAULT_CKEDITOR_HASH: &str =
     "7fdc9cbd4e91adea8315239a3cbc61a5367a06a8c180f3480f57846dbaab575b";
 // Reserved so a registered document can never shadow a fixed top-level route
 // (those are matched before the by-name lookup, so a colliding name would
-// just be permanently unreachable rather than causing a conflict). Shared by
-// both /import and /document/<name>, the two routes that register a name.
-const RESERVED_DOCUMENT_NAMES: [&str; 6] = [
+// just be permanently unreachable rather than causing a conflict).
+const RESERVED_DOCUMENT_NAMES: [&str; 5] = [
     "stats.json",
     "stats-chart.html",
-    "import",
-    "document",
+    "doc",
     "documents",
     "apps",
 ];
@@ -226,7 +224,7 @@ fn sync_registry() -> &'static SyncRegistry {
 /// `load_provider_info`/`persist_provider_info`, since they're one-shot
 /// processes with their own store, not the long-running host's request
 /// path. The host itself no longer touches disk for this at all: its
-/// registry is populated reactively (by `/import`, by the existing chat
+/// registry is populated reactively (by `/doc`, by the existing chat
 /// topics/ directory watch, and by the apps/ root-document watch) and read
 /// fresh per request from this shared handle instead of being reloaded from
 /// a JSON file on every request.
@@ -245,7 +243,7 @@ fn update_provider<R>(provider: &SharedProviderInfo, f: impl FnOnce(&mut Provide
 /// every namespace's own live-sync task, alongside whatever a namespace's own
 /// DocTicket embeds - critical for a namespace's own origin sidecar, whose
 /// stored ticket can end up listing no one but itself (self-fetched via
-/// `/import`, see vendor/README-patch.md's iroh-gossip incident writeup),
+/// `/doc`, see vendor/README-patch.md's iroh-gossip incident writeup),
 /// leaving it with no other way to learn a real peer address to dial after a
 /// restart. Empty and never populated when `BOTTOM_UP_ROOT_TICKET` isn't set
 /// - purely additive, doesn't change behavior for a sidecar not opted into
@@ -1207,7 +1205,8 @@ async fn hydrate_doc_index_ticket_into(
     // immediate check either.
     //
     // skip_shape_detection lets a caller that already knows structurally
-    // it's importing a topic (chat.js, via /import's topic form field) skip
+    // it's importing a topic (chat.js, via /doc's skip_shape_detection
+    // param) skip
     // both this and the root-page.collection check below entirely - a topic
     // never has either key, by construction (handle_create_topic always
     // starts one empty), so probing for them can only ever time out its
@@ -1316,7 +1315,7 @@ async fn hydrate_doc_index_ticket_into(
     // instance, only ever set app.collection and topics/msg keys. A brief
     // bounded check here, rather than wait_for_doc_entry's up-to-120s retry
     // loop, keeps importing a non-tss doc from hanging until it times out
-    // (and Apache in front of the HTTP /import endpoint gives up first at
+    // (and Apache in front of the HTTP /doc endpoint gives up first at
     // its own, shorter timeout, turning a slow-but-eventual failure into a
     // silent hang from the caller's perspective).
     let has_page_tree =
@@ -2749,11 +2748,11 @@ async fn sync_provider_doc_current_entries_once(
 /// `skip_entirely`, when true, bypasses all three tss-specific checks
 /// outright rather than just bounding them - for a caller that already
 /// knows structurally this namespace is never tss-shaped (a chat topic, or
-/// any /import caller that said so), even the bounded ~4.5s-per-key cost
+/// any /doc caller that said so), even the bounded ~4.5s-per-key cost
 /// below is pure waste. It still calls `nudge_doc_sync` first, though: that
 /// waste-avoidance doesn't extend to skipping active polling altogether -
 /// see that function's own comment for why. Absent skip_entirely (the
-/// general case - apps/ discovery, generic /import, startup wiring), each
+/// general case - apps/ discovery, generic /doc import, startup wiring), each
 /// key is still bounded via key_exists_soon rather than wait_for_doc_entry's
 /// raw up-to-120s retry: this function
 /// runs once per namespace on every live-sync task's initial connect, so an
@@ -2971,7 +2970,7 @@ async fn run_namespace_directory_watch_once(
 /// deletion as an empty entry at the same key) tearing one down.
 ///
 /// On import, this - critically - persists into `ProviderInfo`, the same as
-/// the manual `/import` flow does. Without this, the HTTP router's write gate
+/// the manual `/doc` import flow does. Without this, the HTTP router's write gate
 /// (which only ever consults `ProviderInfo`, not the underlying `Docs`
 /// capability state) would treat every dynamically discovered namespace as
 /// read-only, even when the ticket actually grants write access.
@@ -4016,19 +4015,21 @@ async fn handle_empty_host_request(
         .await;
     }
 
-    if method == "POST" && path == "/import" {
-        let response = import_provider_document_ticket(
+    if method == "POST" && path == "/doc" {
+        let response = handle_doc_request(
             &store,
             &endpoint,
             &docs,
             &gossip,
             &presence_peers,
             &provider,
-            &body,
+            &query,
         )
         .await;
         return match response {
-            Ok(location) => write_async_redirect(&mut stream, &location).await,
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
             Err(error) => {
                 let body = format!("{}\n", error);
                 write_async_http_response(
@@ -4082,38 +4083,6 @@ async fn handle_empty_host_request(
                     write_async_http_response(
                         &mut stream,
                         status,
-                        "text/plain; charset=utf-8",
-                        body.as_bytes(),
-                    )
-                    .await
-                }
-            };
-        }
-    }
-
-    if method == "POST" {
-        if let Some(name) = path.strip_prefix("/document/") {
-            let response = handle_create_document(
-                &store,
-                &endpoint,
-                &docs,
-                &gossip,
-                &presence_peers,
-                &provider,
-                name,
-                &body,
-            )
-            .await;
-            return match response {
-                Ok(body) => {
-                    write_async_http_response(&mut stream, "200 OK", "application/json", &body)
-                        .await
-                }
-                Err(error) => {
-                    let body = format!("{}\n", error);
-                    write_async_http_response(
-                        &mut stream,
-                        "500 Internal Server Error",
                         "text/plain; charset=utf-8",
                         body.as_bytes(),
                     )
@@ -4781,7 +4750,7 @@ struct PublishAppResponse {
 /// Publishes `apps/<name>` on the root document, proving this sidecar holds
 /// write access to `namespace` without ever putting that write secret on
 /// the wire: it looks the namespace up in what this process already knows
-/// locally (via `provider`, populated by prior `/import`/create flows), and
+/// locally (via `provider`, populated by prior `/doc` import-or-create calls), and
 /// if that entry has a write ticket, signs `namespace`'s own bytes with the
 /// secret extracted from it. The signature (`proof`) is what gets published,
 /// never the secret or the write ticket itself.
@@ -4802,7 +4771,7 @@ async fn handle_publish_app(
     let app_info = snapshot
         .doc_namespace
         .get(&namespace.to_string())
-        .context("namespace is not known locally on this sidecar; create or /import it first")?;
+        .context("namespace is not known locally on this sidecar; create or import it via /doc first")?;
     let write_ticket_text = app_info
         .write_ticket
         .as_ref()
@@ -4820,9 +4789,9 @@ async fn handle_publish_app(
     let proof = secret.sign(&apps_proof_message(&name, namespace));
 
     // Deliberately not app_info.read_ticket: that field only records
-    // whichever ticket string this sidecar was most recently /import-ed
-    // with for this namespace, which can itself be a write ticket (e.g.
-    // after recovering this sidecar's own write access via /import). The
+    // whichever ticket string this sidecar was most recently imported via
+    // /doc with for this namespace, which can itself be a write ticket
+    // (e.g. after recovering this sidecar's own write access via /doc). The
     // apps/ directory is broadly readable by design, so what gets published
     // here must be a freshly-minted, genuinely read-only share regardless of
     // what this process happens to have cached - reusing app_info.read_ticket
@@ -5029,23 +4998,6 @@ async fn write_async_http_response(
         .context("writing async response body")
 }
 
-async fn write_async_redirect(stream: &mut tokio::net::TcpStream, location: &str) -> Result<()> {
-    let body = format!("see {location}\n");
-    record_http_response("302 Found", body.len() as u64);
-    let headers = format!(
-        "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-        body.len()
-    );
-    stream
-        .write_all(headers.as_bytes())
-        .await
-        .context("writing redirect headers")?;
-    stream
-        .write_all(body.as_bytes())
-        .await
-        .context("writing redirect body")
-}
-
 fn document_route_path(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix("/documents/")?;
     let Some((namespace, suffix)) = rest.split_once('/') else {
@@ -5165,159 +5117,119 @@ fn resolve_document_name(provider: &ProviderInfo, name: &str) -> Result<String> 
     }
 }
 
-async fn import_provider_document_ticket(
+#[derive(Serialize)]
+struct DocResponse {
+    namespace: String,
+    read_ticket: String,
+    write_ticket: Option<String>,
+}
+
+/// Merged create-or-import entry point for `POST /doc?name=&ticket=&listed=&skip_shape_detection=`,
+/// replacing what used to be two separate routes (`/import` and
+/// `/document/<name>`). With `ticket`: imports an existing document (read or
+/// write capability) under `name`, joining its sync swarm if not already
+/// known - the same job `/import` used to do. Without `ticket`: mints a
+/// brand-new empty document and registers it under `name` - what
+/// `/document/<name>` used to do. Both paths converge immediately after:
+/// validate/reserve the name, record it in this sidecar's own `ProviderInfo`,
+/// spawn its live-sync task, and respond with what was resolved or minted.
+/// Parameters are read from the query string, not the body - this is purely
+/// a control-plane action with no document content of its own to upload.
+async fn handle_doc_request(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
     gossip: &Gossip,
     presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
-    body: &[u8],
-) -> Result<String> {
-    let ticket = form_value(body, "ticket").context("POST /import requires ticket")?;
-    let requested_name = form_value(body, "name").unwrap_or_default();
-    // Opt-in: a caller that already knows structurally what it's importing
-    // (chat.js, for topics) can skip hydrate_doc_index_ticket_into's
-    // app/tss-shape probing outright. Left unset, every ticket still gets
-    // probed as before - this only saves the ~9s cost when the caller can
-    // already guarantee the answer.
-    let skip_shape_detection = form_value(body, "skip_shape_detection").is_ok();
+    query: &str,
+) -> Result<Vec<u8>> {
+    let requested_name = query_value(query, "name").unwrap_or_default();
+    let listed = query_value(query, "listed")
+        .map(|value| value != "0")
+        .unwrap_or(true);
 
-    // If this ticket's namespace is already open locally, this is a repeat
-    // import of a document already fully known to this process - e.g. a
-    // chat topic being re-opened, which chat.js does unconditionally on
-    // every click rather than tracking what's already imported. Skip
-    // hydrate_doc_index_ticket_into entirely in that case: for a document
-    // that will never be app-shaped (a topic), its two key_exists_soon
-    // checks always exhaust their full ~4.5s budget each (since the answer
-    // "no app.collection" never changes), costing ~9s on every single
-    // re-open for no benefit - the namespace's own spawn_provider_live_sync
-    // task (started below, same as the full path) already keeps its content
-    // fresh independent of this handler.
-    let parsed_ticket = DocTicket::from_str(&ticket).context("parsing doc ticket")?;
-    let is_write_ticket = matches!(parsed_ticket.capability, Capability::Write(_));
-    let already_local = docs
-        .open(parsed_ticket.capability.id())
-        .await
-        .ok()
-        .flatten()
-        .is_some();
-    let namespace = parsed_ticket.capability.id().to_string();
-    if !already_local {
-        let progress = Arc::new(Mutex::new(ImportProgress::default()));
-        hydrate_doc_index_ticket_into(
-            store,
-            endpoint,
-            docs,
-            &ticket,
-            &progress,
-            skip_shape_detection,
-        )
-        .await?;
-    }
+    let (namespace, read_ticket, write_ticket, skip_hydration) =
+        if let Some(ticket) = query_value(query, "ticket") {
+            // Opt-in: a caller that already knows structurally what it's
+            // importing (chat.js, for topics) can skip
+            // hydrate_doc_index_ticket_into's app/tss-shape probing
+            // outright. Left unset, every ticket still gets probed as
+            // before - this only saves the ~9s cost when the caller can
+            // already guarantee the answer.
+            let skip_shape_detection = query_value(query, "skip_shape_detection").is_some();
+            // If this ticket's namespace is already open locally, this is a
+            // repeat import of a document already fully known to this
+            // process - e.g. a chat topic being re-opened, which chat.js
+            // does unconditionally on every click rather than tracking
+            // what's already imported. Skip hydrate_doc_index_ticket_into
+            // entirely in that case: for a document that will never be
+            // app-shaped (a topic), its two key_exists_soon checks always
+            // exhaust their full ~4.5s budget each (since the answer "no
+            // app.collection" never changes), costing ~9s on every single
+            // re-open for no benefit - the namespace's own
+            // spawn_provider_live_sync task (started below) already keeps
+            // its content fresh independent of this handler.
+            let parsed_ticket = DocTicket::from_str(&ticket).context("parsing doc ticket")?;
+            let is_write_ticket = matches!(parsed_ticket.capability, Capability::Write(_));
+            let already_local = docs
+                .open(parsed_ticket.capability.id())
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            let namespace = parsed_ticket.capability.id().to_string();
+            if !already_local {
+                let progress = Arc::new(Mutex::new(ImportProgress::default()));
+                hydrate_doc_index_ticket_into(
+                    store,
+                    endpoint,
+                    docs,
+                    &ticket,
+                    &progress,
+                    skip_shape_detection,
+                )
+                .await?;
+            }
+            let write_ticket = is_write_ticket.then_some(ticket.clone());
+            (namespace, ticket, write_ticket, skip_shape_detection)
+        } else {
+            // No shape to probe - a document this process just created is
+            // trivially empty - so hydration is always skipped outright.
+            let doc = docs.create().await.context("creating document")?;
+            doc.start_sync(Vec::new())
+                .await
+                .context("starting document sync")?;
+            let read_ticket = doc
+                .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
+                .await
+                .context("sharing read ticket")?
+                .to_string();
+            let write_ticket = doc
+                .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+                .await
+                .context("sharing write ticket")?
+                .to_string();
+            let namespace = doc.id().to_string();
+            (namespace, read_ticket, Some(write_ticket), true)
+        };
+
     let name = if requested_name.trim().is_empty() {
         format!("document-{}", &namespace[..namespace.len().min(12)])
     } else {
         requested_name.trim().to_string()
     };
-    if RESERVED_DOCUMENT_NAMES.contains(&name.as_str()) {
-        anyhow::bail!("document name {name:?} is reserved");
+    if name.contains('/') || RESERVED_DOCUMENT_NAMES.contains(&name.as_str()) {
+        anyhow::bail!("document name {name:?} is invalid or reserved");
     }
-
-    // Not listed when the caller already told us this is a topic
-    // (skip_shape_detection) - matches handle_directory_entry's own
-    // listed: false for the same class of document, discovered reactively
-    // rather than via this on-demand /import path. A topic belongs under
-    // chat's own topics/ prefix, not as an independent top-level entry on
-    // this sidecar's landing page next to real apps like tss/chat.
-    let read_ticket = update_provider(provider, |p| {
-        p.doc_namespace.insert(
-            namespace.clone(),
-            ProviderDocumentInfo {
-                name,
-                read_ticket: ticket.clone(),
-                write_ticket: is_write_ticket.then_some(ticket.clone()),
-                listed: !skip_shape_detection,
-            },
-        );
-        ticket
-    });
-    spawn_provider_live_sync(
-        store.clone(),
-        endpoint.clone(),
-        docs.clone(),
-        gossip.clone(),
-        presence_peers.clone(),
-        namespace.clone(),
-        read_ticket,
-        skip_shape_detection,
-    );
-    Ok(format!("{}/documents/{namespace}/", path_prefix()))
-}
-
-#[derive(Serialize)]
-struct CreateDocumentResponse {
-    namespace: String,
-    read_ticket: String,
-    write_ticket: String,
-}
-
-/// Mints a brand-new, empty document and registers it under `name` in this
-/// sidecar's own ProviderInfo - the generic counterpart to `/import`, for the
-/// other half of "get a namespace known locally": creating one instead of
-/// importing an existing ticket. There's no shape to probe (a document this
-/// process just created is trivially empty), so none of
-/// `import_provider_document_ticket`'s app/tss-detection or
-/// `skip_shape_detection` applies here - `spawn_provider_live_sync` is always
-/// called with hydration skipped outright.
-async fn handle_create_document(
-    store: &FsStore,
-    endpoint: &Endpoint,
-    docs: &Docs,
-    gossip: &Gossip,
-    presence_peers: &SharedPresencePeers,
-    provider: &SharedProviderInfo,
-    name: &str,
-    body: &[u8],
-) -> Result<Vec<u8>> {
-    if name.is_empty() || name.contains('/') {
-        anyhow::bail!("document name must be non-empty and must not contain '/'");
-    }
-    if RESERVED_DOCUMENT_NAMES.contains(&name) {
-        anyhow::bail!("document name {name:?} is reserved");
-    }
-    // Caller-controlled, unlike /import's listed: !skip_shape_detection - a
-    // document minted here has no content yet to infer app-shape from, so
-    // whether it belongs on the landing page is purely the caller's choice
-    // (chat.js creating a topic passes listed=0, matching the topics
-    // directory watcher's own listed: false for the same class of document).
-    let listed = form_value(body, "listed")
-        .map(|value| value != "0")
-        .unwrap_or(true);
-
-    let doc = docs.create().await.context("creating document")?;
-    doc.start_sync(Vec::new())
-        .await
-        .context("starting document sync")?;
-    let read_ticket = doc
-        .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
-        .await
-        .context("sharing read ticket")?
-        .to_string();
-    let write_ticket = doc
-        .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
-        .await
-        .context("sharing write ticket")?
-        .to_string();
-    let namespace = doc.id().to_string();
 
     update_provider(provider, |p| {
         p.doc_namespace.insert(
             namespace.clone(),
             ProviderDocumentInfo {
-                name: name.to_string(),
+                name,
                 read_ticket: read_ticket.clone(),
-                write_ticket: Some(write_ticket.clone()),
+                write_ticket: write_ticket.clone(),
                 listed,
             },
         );
@@ -5330,15 +5242,15 @@ async fn handle_create_document(
         presence_peers.clone(),
         namespace.clone(),
         read_ticket.clone(),
-        true,
+        skip_hydration,
     );
 
-    serde_json::to_vec(&CreateDocumentResponse {
+    serde_json::to_vec(&DocResponse {
         namespace,
         read_ticket,
         write_ticket,
     })
-    .context("encoding create-document response")
+    .context("encoding doc response")
 }
 
 fn query_value(query: &str, key: &str) -> Option<String> {
@@ -5558,7 +5470,7 @@ fn landing_page(provider: &ProviderInfo) -> String {
   <h1>Documents</h1>
   <ul>{rows}</ul>
   <h2>Add Document</h2>
-  <form method="post" action="{prefix}/import">
+  <form id="importForm">
     <p>
       <label for="documentName">Name</label><br>
       <input id="documentName" name="name" type="text" placeholder="document name">
@@ -5569,6 +5481,26 @@ fn landing_page(provider: &ProviderInfo) -> String {
     </p>
     <button type="submit">Import document</button>
   </form>
+  <script>
+    // POST /doc responds with JSON, not a redirect (it's the same generic
+    // endpoint programmatic callers use), so this form submits via fetch and
+    // navigates on success itself, rather than relying on a native
+    // form-encoded POST + server-side redirect the way this used to work
+    // against the old /import route.
+    document.getElementById('importForm').addEventListener('submit', async (event) => {{
+      event.preventDefault();
+      const name = document.getElementById('documentName').value;
+      const ticket = document.getElementById('ticket').value;
+      const params = new URLSearchParams({{ name, ticket }});
+      const response = await fetch('{prefix}/doc?' + params.toString(), {{ method: 'POST' }});
+      if (!response.ok) {{
+        alert('Import failed: ' + (await response.text()));
+        return;
+      }}
+      const {{ namespace }} = await response.json();
+      window.location.href = '{prefix}/documents/' + namespace + '/';
+    }});
+  </script>
 </body>
 </html>
 "#
@@ -6463,8 +6395,8 @@ fn normalized_route(path: &str) -> &'static str {
         "/stats.json"
     } else if path == "/stats-chart.html" {
         "/stats-chart.html"
-    } else if path == "/import" {
-        "/import"
+    } else if path == "/doc" {
+        "/doc"
     } else if document_route_path(path).is_some() {
         "/documents/*"
     } else if top_level_named_path(path).is_some() {
@@ -6507,7 +6439,7 @@ struct ProviderDocumentInfo {
     write_ticket: Option<String>,
     /// Whether this document should appear on the `/apps/` landing page.
     /// True for real top-level apps (tss, and anything imported by hand via
-    /// `/import`); false for documents discovered dynamically as a directory
+    /// `/doc`); false for documents discovered dynamically as a directory
     /// app's children (e.g. chat topics), which would otherwise clutter the
     /// same shared listing every app appears on. Defaults to true so
     /// existing persisted entries, written before this field existed,
