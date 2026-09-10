@@ -3098,6 +3098,11 @@ struct AppsDirectoryEntry {
     namespace: String,
     read_ticket: String,
     proof: String,
+    /// Free-text, publisher-supplied, not covered by `proof` - see
+    /// `apps_proof_message`. Defaults to `None` so entries published before
+    /// this field existed keep deserializing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
 }
 
 /// The exact bytes signed/verified for an apps/ proof - binds `name` and
@@ -3278,10 +3283,15 @@ async fn handle_apps_directory_entry(
         let Some((_, namespace)) = seen.remove(&key) else {
             return;
         };
-        sync_registry().abort_task(&namespace);
-        update_provider(provider, |p| p.doc_namespace.remove(&namespace));
+        // Deliberately leave the ProviderInfo entry and its live-sync
+        // lifecycle alone here: unpublishing an app should demote it to
+        // "Imported" on the landing page (see landing_page/
+        // published_apps_by_namespace), not erase this sidecar's own
+        // knowledge of it. Its sync task, if any, reverts to the same
+        // navigate-triggered/idle-swept lifecycle every other locally-known
+        // document already uses.
         println!(
-            "apps directory: removed {namespace} ({:?})",
+            "apps directory: unpublished {namespace} ({:?})",
             String::from_utf8_lossy(&key)
         );
         return;
@@ -4006,11 +4016,12 @@ async fn handle_empty_host_request(
 
     if (method == "GET" || method == "HEAD") && path == "/" {
         let info = provider_snapshot(&provider);
+        let body = landing_page(&info, &store, &docs, root_namespace).await;
         return write_async_http_response(
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
-            landing_page(&info).as_bytes(),
+            body.as_bytes(),
         )
         .await;
     }
@@ -4044,7 +4055,7 @@ async fn handle_empty_host_request(
     }
 
     if method == "POST" && path == "/apps" {
-        let response = handle_publish_app(&docs, &provider, root_namespace, &body).await;
+        let response = handle_publish_app(&store, &docs, &provider, root_namespace, &body).await;
         return match response {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
@@ -4246,7 +4257,7 @@ async fn handle_empty_host_request(
         };
     }
     if (method == "GET" || method == "HEAD") && document_path == "/ticket" {
-        let response = handle_generic_ticket(&docs, route_namespace).await;
+        let response = handle_generic_ticket(&docs, &provider, route_namespace).await;
         return match response {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
@@ -4449,6 +4460,19 @@ struct DocDeleteResponse {
 
 #[derive(Serialize)]
 struct TicketResponse {
+    /// This sidecar's own name for the namespace, if it has one - i.e. an
+    /// entry exists for it in `ProviderInfo` (via `/doc` create/import, or
+    /// discovered through the apps/topics directory watchers). `None` for a
+    /// namespace only ever reached directly (`/documents/<ns>/ticket`)
+    /// without ever being locally registered under a name. Together with
+    /// `namespace` and the ticket fields below, this response is a
+    /// self-contained "app ticket" - portable and safe to hand to
+    /// `POST /doc?name=&ticket=` later, on this sidecar or any other, to
+    /// rebind the same name to the same document. Chassis never persists
+    /// this itself; storing (or not, for an ephemeral app) is entirely the
+    /// caller's call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     namespace: String,
     read_ticket: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4702,9 +4726,17 @@ async fn handle_generic_neighbors(gossip: &Gossip, namespace_text: &str) -> Resu
     .context("encoding neighbors response")
 }
 
-async fn handle_generic_ticket(docs: &Docs, namespace_text: &str) -> Result<Vec<u8>> {
+async fn handle_generic_ticket(
+    docs: &Docs,
+    provider: &SharedProviderInfo,
+    namespace_text: &str,
+) -> Result<Vec<u8>> {
     let namespace =
         iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+    let name = provider_snapshot(provider)
+        .doc_namespace
+        .get(namespace_text)
+        .map(|doc| doc.name.clone());
     let doc = docs
         .open(namespace)
         .await?
@@ -4727,6 +4759,7 @@ async fn handle_generic_ticket(docs: &Docs, namespace_text: &str) -> Result<Vec<
         .ok()
         .map(|ticket| ticket.to_string());
     serde_json::to_vec_pretty(&TicketResponse {
+        name,
         namespace: namespace.to_string(),
         read_ticket: read_ticket.to_string(),
         write_ticket,
@@ -4739,12 +4772,64 @@ struct PublishAppRequest {
     namespace: String,
     #[serde(default)]
     name: Option<String>,
+    /// Taken literally, not merged with any prior entry - republishing
+    /// without this field clears a previously-set description. Callers
+    /// that want to preserve an existing description on an unrelated
+    /// republish must resend it explicitly.
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Serialize)]
 struct PublishAppResponse {
     name: String,
     namespace: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
+/// Best-effort scan of the root document's `apps/` prefix for a *different*
+/// key already publishing `namespace` - nothing about the key-value model
+/// stops the same namespace being claimed under two names (unlike the same
+/// name being claimed by two namespaces, which the doc's own CRDT resolution
+/// already makes structurally impossible: `apps/<name>` is one key, so it
+/// can only ever have one current value). Both proof verification and this
+/// scan are keyed on already-authenticated `AppsDirectoryEntry` values, so a
+/// forged claim can't trigger a false collision. Deliberately local-only -
+/// it reads from `store` without forcing a fetch for anything not already
+/// hydrated, since this sidecar's own apps/ directory watch normally keeps
+/// every live entry local already, and a publish shouldn't block on a
+/// network round-trip for a courtesy check. That makes this a good-faith
+/// guard against accidental aliasing, not an authoritative fleet-wide
+/// guarantee - true uniqueness in an eventually-consistent P2P store would
+/// need real coordination, which is out of scope here.
+async fn find_other_name_for_namespace(
+    store: &FsStore,
+    root_doc: &iroh_docs::api::Doc,
+    namespace: iroh_docs::NamespaceId,
+    name: &str,
+) -> Result<Option<String>> {
+    let entries = root_doc
+        .get_many(Query::single_latest_per_key().key_prefix(APPS_KEY_PREFIX))
+        .await
+        .context("listing apps directory entries")?;
+    tokio::pin!(entries);
+    while let Some(entry) = entries.next().await {
+        let entry = entry.context("reading apps directory entry")?;
+        if entry.content_len() == 0 {
+            continue; // tombstone
+        }
+        let Ok(bytes) = store.get_bytes(entry.content_hash()).await else {
+            continue; // not locally hydrated - best-effort, skip rather than fetch
+        };
+        let Ok(existing) = serde_json::from_slice::<AppsDirectoryEntry>(&bytes) else {
+            continue;
+        };
+        if existing.namespace == namespace.to_string() && existing.name != name {
+            return Ok(Some(existing.name));
+        }
+    }
+    Ok(None)
 }
 
 /// Publishes `apps/<name>` on the root document, proving this sidecar holds
@@ -4755,6 +4840,7 @@ struct PublishAppResponse {
 /// secret extracted from it. The signature (`proof`) is what gets published,
 /// never the secret or the write ticket itself.
 async fn handle_publish_app(
+    store: &FsStore,
     docs: &Docs,
     provider: &SharedProviderInfo,
     root_namespace: Option<iroh_docs::NamespaceId>,
@@ -4786,6 +4872,15 @@ async fn handle_publish_app(
     if name.is_empty() || name.contains('/') {
         anyhow::bail!("app name must be non-empty and must not contain '/'");
     }
+    let root_doc = docs
+        .open(root_namespace)
+        .await?
+        .context("root document is not local")?;
+    if let Some(other_name) = find_other_name_for_namespace(store, &root_doc, namespace, &name).await? {
+        anyhow::bail!(
+            "namespace {namespace} is already published as {other_name:?}; publish under that name instead, or delete it first"
+        );
+    }
     let proof = secret.sign(&apps_proof_message(&name, namespace));
 
     // Deliberately not app_info.read_ticket: that field only records
@@ -4812,11 +4907,8 @@ async fn handle_publish_app(
         namespace: namespace.to_string(),
         read_ticket,
         proof: hex::encode(proof.to_bytes()),
+        description: request.description.clone(),
     };
-    let root_doc = docs
-        .open(root_namespace)
-        .await?
-        .context("root document is not local")?;
     let author = docs
         .author_default()
         .await
@@ -4832,6 +4924,7 @@ async fn handle_publish_app(
     serde_json::to_vec(&PublishAppResponse {
         name,
         namespace: namespace.to_string(),
+        description: request.description,
     })
     .context("encoding publish-app response")
 }
@@ -5119,6 +5212,10 @@ fn resolve_document_name(provider: &ProviderInfo, name: &str) -> Result<String> 
 
 #[derive(Serialize)]
 struct DocResponse {
+    /// Together with the fields below, this is a self-contained "app
+    /// ticket" - the same shape `GET /ticket` returns later for anything
+    /// registered here. See `TicketResponse` for the full rationale.
+    name: String,
     namespace: String,
     read_ticket: String,
     write_ticket: Option<String>,
@@ -5227,7 +5324,7 @@ async fn handle_doc_request(
         p.doc_namespace.insert(
             namespace.clone(),
             ProviderDocumentInfo {
-                name,
+                name: name.clone(),
                 read_ticket: read_ticket.clone(),
                 write_ticket: write_ticket.clone(),
                 listed,
@@ -5246,6 +5343,7 @@ async fn handle_doc_request(
     );
 
     serde_json::to_vec(&DocResponse {
+        name,
         namespace,
         read_ticket,
         write_ticket,
@@ -5429,13 +5527,71 @@ async fn persist_provider_info(path: &Path, provider: &ProviderInfo) -> Result<(
         .with_context(|| format!("writing {}", path.display()))
 }
 
-fn landing_page(provider: &ProviderInfo) -> String {
+/// Scans the root document's `apps/` prefix for every currently-published
+/// entry, keyed by namespace - used by `landing_page` to split known
+/// documents into published ("apps") vs merely locally-known ("Imported").
+/// Same local-only, best-effort posture as `find_other_name_for_namespace`:
+/// skips anything not already hydrated rather than forcing a fetch. Returns
+/// an empty map if there's no root document configured or it isn't local
+/// yet - the landing page still renders fine, everything just falls into
+/// Imported, matching today's behavior with no `BOTTOM_UP_ROOT_TICKET` set.
+async fn published_apps_by_namespace(
+    store: &FsStore,
+    docs: &Docs,
+    root_namespace: Option<iroh_docs::NamespaceId>,
+) -> HashMap<String, AppsDirectoryEntry> {
+    let mut result = HashMap::new();
+    let Some(root_namespace) = root_namespace else {
+        return result;
+    };
+    let Ok(Some(root_doc)) = docs.open(root_namespace).await else {
+        return result;
+    };
+    let Ok(entries) = root_doc
+        .get_many(Query::single_latest_per_key().key_prefix(APPS_KEY_PREFIX))
+        .await
+    else {
+        return result;
+    };
+    tokio::pin!(entries);
+    while let Some(Ok(entry)) = entries.next().await {
+        if entry.content_len() == 0 {
+            continue; // tombstone
+        }
+        let Ok(bytes) = store.get_bytes(entry.content_hash()).await else {
+            continue;
+        };
+        let Ok(published) = serde_json::from_slice::<AppsDirectoryEntry>(&bytes) else {
+            continue;
+        };
+        result.insert(published.namespace.clone(), published);
+    }
+    result
+}
+
+async fn landing_page(
+    provider: &ProviderInfo,
+    store: &FsStore,
+    docs: &Docs,
+    root_namespace: Option<iroh_docs::NamespaceId>,
+) -> String {
     let prefix = path_prefix();
-    let mut rows = String::new();
+    let published = published_apps_by_namespace(store, docs, root_namespace).await;
+
+    let mut app_rows = String::new();
+    let mut imported_rows = String::new();
     for (namespace, doc) in &provider.doc_namespace {
         if !doc.listed {
             continue;
         }
+        // write_ticket presence is what actually gates whether this
+        // sidecar's own /apps calls (publish, delete, edit-description) can
+        // succeed - see handle_publish_app/handle_delete_app - so it's also
+        // the right signal for which controls to even show. Best-effort,
+        // not exact: delete is really gated on root-doc entry authorship,
+        // which usually but not always tracks write-ticket possession (same
+        // caveat already documented on find_other_name_for_namespace).
+        let can_write = doc.write_ticket.is_some();
         // Named route, not the raw /documents/<ns>/ one: that route serves
         // the same app-shell HTML (index.html, including this same
         // app.collection's asset files), but this app's own relative asset
@@ -5443,15 +5599,51 @@ fn landing_page(provider: &ProviderInfo) -> String {
         // resolve correctly from the URL depth the named route sits at -
         // from /documents/<ns>/ instead, ./chat.js resolves to
         // /documents/<ns>/chat.js, a route this app doesn't serve, 404ing.
-        rows.push_str(&format!(
-            r#"<li><a href="{prefix}/{}/">{}</a><br><code>{}</code></li>"#,
-            escape_html(&doc.name),
-            escape_html(&doc.name),
-            escape_html(namespace)
-        ));
+        let name = escape_html(&doc.name);
+        let ns = escape_html(namespace);
+        if let Some(entry) = published.get(namespace) {
+            let description = entry.description.clone().unwrap_or_default();
+            let desc_html = if can_write {
+                format!(
+                    r#"<p><input class="desc-input" type="text" value="{d}" placeholder="description"> <button class="save-desc-btn" data-name="{name}" data-namespace="{ns}">Save</button></p>"#,
+                    d = escape_html(&description),
+                )
+            } else if !description.is_empty() {
+                format!("<p>{}</p>", escape_html(&description))
+            } else {
+                String::new()
+            };
+            let delete_html = if can_write {
+                format!(r#" <button class="delete-btn" data-name="{name}">Delete</button>"#)
+            } else {
+                String::new()
+            };
+            app_rows.push_str(&format!(
+                r#"<li data-name="{name}"><a href="{prefix}/{name}/">{name}</a> <code>{ns}</code>
+{desc_html}
+<p><button class="ticket-btn" data-name="{name}">Ticket</button>{delete_html}</p>
+<pre class="ticket-out" hidden></pre></li>"#
+            ));
+        } else {
+            let publish_html = if can_write {
+                format!(
+                    r#" <input class="publish-desc" type="text" placeholder="description (optional)"> <button class="publish-btn" data-name="{name}" data-namespace="{ns}">Publish</button>"#
+                )
+            } else {
+                String::new()
+            };
+            imported_rows.push_str(&format!(
+                r#"<li data-name="{name}"><a href="{prefix}/{name}/">{name}</a> <code>{ns}</code>
+<p><button class="ticket-btn" data-name="{name}">Ticket</button>{publish_html}</p>
+<pre class="ticket-out" hidden></pre></li>"#
+            ));
+        }
     }
-    if rows.is_empty() {
-        rows.push_str("<li>No local documents are currently advertised.</li>");
+    if app_rows.is_empty() {
+        app_rows.push_str("<li>No apps are currently published.</li>");
+    }
+    if imported_rows.is_empty() {
+        imported_rows.push_str("<li>No imported apps are pending publication.</li>");
     }
     format!(
         r#"<!doctype html>
@@ -5459,29 +5651,43 @@ fn landing_page(provider: &ProviderInfo) -> String {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>bottom_up documents</title>
+  <title>bottom_up apps</title>
   <style>
     body {{ font-family: system-ui, sans-serif; margin: 2rem; max-width: 70rem; }}
     li {{ margin: 0 0 1rem; }}
     code {{ overflow-wrap: anywhere; }}
+    .ticket-out {{ background: #f4f4f4; padding: 0.5rem; overflow-wrap: anywhere; white-space: pre-wrap; }}
   </style>
 </head>
 <body>
-  <h1>Documents</h1>
-  <ul>{rows}</ul>
-  <h2>Add Document</h2>
+  <h1>apps</h1>
+  <ul>{app_rows}</ul>
+  <h2>Imported</h2>
+  <ul>{imported_rows}</ul>
+  <h2>Add or import an app</h2>
   <form id="importForm">
     <p>
       <label for="documentName">Name</label><br>
       <input id="documentName" name="name" type="text" placeholder="document name">
     </p>
     <p>
-      <label for="ticket">Document ticket</label><br>
+      <label><input type="checkbox" id="importMode"> Import an existing app ticket</label>
+    </p>
+    <p id="ticketField" hidden>
+      <label for="ticket">App ticket (paste the JSON from a "Ticket" button above, or a raw ticket string)</label><br>
       <textarea id="ticket" name="ticket" rows="6" style="box-sizing:border-box;width:100%;"></textarea>
     </p>
-    <button type="submit">Import document</button>
+    <button type="submit" id="importSubmit">Create document</button>
   </form>
   <script>
+    const importMode = document.getElementById('importMode');
+    const ticketField = document.getElementById('ticketField');
+    const importSubmit = document.getElementById('importSubmit');
+    importMode.addEventListener('change', () => {{
+      ticketField.hidden = !importMode.checked;
+      importSubmit.textContent = importMode.checked ? 'Import document' : 'Create document';
+    }});
+
     // POST /doc responds with JSON, not a redirect (it's the same generic
     // endpoint programmatic callers use), so this form submits via fetch and
     // navigates on success itself, rather than relying on a native
@@ -5489,9 +5695,21 @@ fn landing_page(provider: &ProviderInfo) -> String {
     // against the old /import route.
     document.getElementById('importForm').addEventListener('submit', async (event) => {{
       event.preventDefault();
-      const name = document.getElementById('documentName').value;
-      const ticket = document.getElementById('ticket').value;
-      const params = new URLSearchParams({{ name, ticket }});
+      let name = document.getElementById('documentName').value;
+      let ticket = '';
+      if (importMode.checked) {{
+        const raw = document.getElementById('ticket').value.trim();
+        try {{
+          const parsed = JSON.parse(raw);
+          ticket = parsed.write_ticket || parsed.read_ticket || '';
+          if (!name && parsed.name) name = parsed.name;
+        }} catch (error) {{
+          // Not JSON - treat it as a plain ticket string.
+          ticket = raw;
+        }}
+      }}
+      const params = new URLSearchParams({{ name }});
+      if (ticket) params.set('ticket', ticket);
       const response = await fetch('{prefix}/doc?' + params.toString(), {{ method: 'POST' }});
       if (!response.ok) {{
         alert('Import failed: ' + (await response.text()));
@@ -5499,6 +5717,69 @@ fn landing_page(provider: &ProviderInfo) -> String {
       }}
       const {{ namespace }} = await response.json();
       window.location.href = '{prefix}/documents/' + namespace + '/';
+    }});
+
+    // Delegated handler for every per-app button on both lists.
+    document.addEventListener('click', async (event) => {{
+      const btn = event.target.closest('button');
+      if (!btn) return;
+      const name = btn.dataset.name;
+      if (btn.classList.contains('ticket-btn')) {{
+        const out = btn.closest('li').querySelector('.ticket-out');
+        if (!out.hidden) {{ out.hidden = true; return; }}
+        const response = await fetch('{prefix}/' + encodeURIComponent(name) + '/ticket');
+        if (!response.ok) {{
+          alert('Could not fetch ticket: ' + (await response.text()));
+          return;
+        }}
+        out.textContent = JSON.stringify(await response.json(), null, 2);
+        out.hidden = false;
+        return;
+      }}
+      if (btn.classList.contains('delete-btn')) {{
+        if (!confirm('Delete ' + name + ' from the apps registry?')) return;
+        const response = await fetch(
+          '{prefix}/apps/' + encodeURIComponent(name) + '/delete',
+          {{ method: 'POST' }}
+        );
+        if (!response.ok) {{
+          alert('Delete failed: ' + (await response.text()));
+          return;
+        }}
+        window.location.reload();
+        return;
+      }}
+      if (btn.classList.contains('save-desc-btn')) {{
+        const namespace = btn.dataset.namespace;
+        const input = btn.closest('li').querySelector('.desc-input');
+        const response = await fetch('{prefix}/apps', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ namespace, name, description: input.value }}),
+        }});
+        if (!response.ok) {{
+          alert('Save failed: ' + (await response.text()));
+          return;
+        }}
+        window.location.reload();
+        return;
+      }}
+      if (btn.classList.contains('publish-btn')) {{
+        const namespace = btn.dataset.namespace;
+        const input = btn.closest('li').querySelector('.publish-desc');
+        const description = input && input.value ? input.value : undefined;
+        const response = await fetch('{prefix}/apps', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ namespace, name, description }}),
+        }});
+        if (!response.ok) {{
+          alert('Publish failed: ' + (await response.text()));
+          return;
+        }}
+        window.location.reload();
+        return;
+      }}
     }});
   </script>
 </body>
