@@ -2329,6 +2329,31 @@ async fn run_presence_once(
             )
             .await
             .context("writing presence heartbeat")?;
+        // Merge in the root document's *current* live gossip neighbors
+        // alongside the ticket's frozen node list before fetching anyone's
+        // heartbeat content below. Presence's own bootstrap can't lean on
+        // provider_ids_for_namespace's presence-augmentation the way every
+        // other on-demand fetch does (that would be circular - presence
+        // augmenting itself), so without this a peer only reachable this
+        // way (e.g. after a self-fetch+reimport restart left
+        // `root_provider_ids` effectively self-only, see
+        // project_bottom_up_deployment_topology memory) could never surface
+        // as a presence candidate at all, even while perfectly reachable -
+        // confirmed live 2026-09-11 against `crosstest`'s stuck message.
+        // `current_gossip_neighbors`'s ~300ms subscribe-and-drain cost is
+        // exactly why `provider_ids_for_namespace` deliberately avoids it on
+        // the hot per-request content-serving path (see
+        // PROPOSAL-navigate-triggered-sync.md) - that tradeoff doesn't apply
+        // here, since this only runs once per `PRESENCE_HEARTBEAT_INTERVAL`
+        // (5 minutes), not per request.
+        let mut heartbeat_provider_ids = root_provider_ids.clone();
+        if let Ok(neighbors) = current_gossip_neighbors(gossip, root_namespace).await {
+            for id in neighbors {
+                if !heartbeat_provider_ids.contains(&id) {
+                    heartbeat_provider_ids.push(id);
+                }
+            }
+        }
         let entries = root_doc
             .get_many(Query::single_latest_per_key().key_prefix(PRESENCE_KEY_PREFIX))
             .await
@@ -2354,7 +2379,7 @@ async fn run_presence_once(
             // seen a given id's entry once (root-doc sync already replicates
             // it reactively), and a not-yet-fetched entry just isn't merged
             // in yet rather than treated as fatal.
-            if ensure_local(store, endpoint, &root_provider_ids, entry.content_hash())
+            if ensure_local(store, endpoint, &heartbeat_provider_ids, entry.content_hash())
                 .await
                 .is_err()
             {
