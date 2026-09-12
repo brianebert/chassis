@@ -5889,12 +5889,12 @@ async fn landing_page(
   <h2>Imported</h2>
   <ul>{imported_rows}</ul>
   <form id="importForm">
+    <p><button type="submit" id="importSubmit">Import app</button></p>
     <p id="ticketField" hidden>
       <label for="ticket">App ticket (paste an "appaaa..." string from a "Read ticket"/"Write ticket" button above)</label><br>
       <textarea id="ticket" name="ticket" rows="6" style="box-sizing:border-box;width:100%;"></textarea>
     </p>
-    <a class="btn-link" href="{prefix}/create-app">Create app</a>
-    <button type="submit" id="importSubmit">Import app</button>
+    <p><a class="btn-link" href="{prefix}/create-app">Create app</a></p>
   </form>
   <script>
     const ticketField = document.getElementById('ticketField');
