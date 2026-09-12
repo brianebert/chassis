@@ -55,6 +55,18 @@ const SLEEP_AWARE_SYNC_ENV: &str = "BOTTOM_UP_SLEEP_AWARE_SYNC";
 const IDLE_SYNC_TIMEOUT_ENV: &str = "BOTTOM_UP_IDLE_SYNC_TIMEOUT";
 const CLAMSHELL_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const APPS_KEY_PREFIX: &str = "apps/";
+/// A well-known doc key, alongside `app.collection`/`root-page.collection`/
+/// `pages.collection`, holding the app's own self-declared name as plain
+/// UTF-8 bytes. Written once, at doc-creation time only (see
+/// `handle_doc_request`'s no-ticket branch) - never overwritten on a later
+/// import or rename, so it can't flap between whatever different local
+/// names different write-capable sidecars happen to call it. Read
+/// best-effort (local-only, no network fetch) on import when the caller
+/// supplied no explicit name, as a more meaningful default than the
+/// namespace-hash fallback. Advisory only, same trust level as any other
+/// doc content - unlike `apps/<name>`'s proof-of-possession binding, this
+/// carries no cryptographic claim on the name.
+const APP_NAME_KEY: &str = "name";
 const TOPICS_KEY_PREFIX: &str = "topics/";
 const PRESENCE_KEY_PREFIX: &str = "presence/";
 // Every tick, run_presence_once writes a fresh PresenceEntry{last_seen_ms}
@@ -5246,6 +5258,41 @@ struct DocResponse {
     write_ticket: Option<String>,
 }
 
+/// Best-effort, local-only read of a doc's self-declared `APP_NAME_KEY`
+/// entry - no network fetch, so it only succeeds if the name happened to
+/// already sync in alongside whatever else this document already
+/// exchanged with peers. Returns `None` (never an error) for anything
+/// short of a valid, present, non-empty UTF-8 name, since this is purely a
+/// nicer default - a caller with no explicit name falls back to the usual
+/// namespace-hash name regardless.
+async fn read_self_declared_name(store: &FsStore, doc: &iroh_docs::api::Doc) -> Option<String> {
+    let entry = doc
+        .get_one(Query::single_latest_per_key().key_exact(APP_NAME_KEY))
+        .await
+        .ok()??;
+    let bytes = store.get_bytes(entry.content_hash()).await.ok()?;
+    let name = String::from_utf8(bytes.to_vec()).ok()?;
+    (!name.trim().is_empty()).then_some(name)
+}
+
+/// Writes a doc's self-declared `APP_NAME_KEY` entry. Called exactly once,
+/// right after a brand-new document is created (`handle_doc_request`'s
+/// no-ticket branch) - never on import or rename, so two write-capable
+/// sidecars calling the same doc different local names can't make this
+/// value flap. Failure is logged, not propagated - this is a nice-to-have
+/// default for future importers, not something the create itself should
+/// fail over.
+async fn write_self_declared_name(docs: &Docs, doc: &iroh_docs::api::Doc, name: &str) -> Result<()> {
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author for self-declared name")?;
+    doc.set_bytes(author, APP_NAME_KEY, name.as_bytes().to_vec())
+        .await
+        .context("writing self-declared name")?;
+    Ok(())
+}
+
 /// Merged create-or-import entry point for `POST /doc?name=&ticket=&listed=&skip_shape_detection=`,
 /// replacing what used to be two separate routes (`/import` and
 /// `/document/<name>`). With `ticket`: imports an existing document (read or
@@ -5266,7 +5313,7 @@ async fn handle_doc_request(
     provider: &SharedProviderInfo,
     query: &str,
 ) -> Result<Vec<u8>> {
-    let requested_name = query_value(query, "name").unwrap_or_default();
+    let mut requested_name = query_value(query, "name").unwrap_or_default();
     let listed = query_value(query, "listed")
         .map(|value| value != "0")
         .unwrap_or(true);
@@ -5313,6 +5360,18 @@ async fn handle_doc_request(
                 )
                 .await?;
             }
+            // No explicit name given - fall back to whatever this document
+            // declared for itself (see APP_NAME_KEY), if it happened to
+            // already sync in, rather than the generic namespace-hash name
+            // below. Best-effort only: a name that hasn't arrived yet just
+            // means this import gets today's fallback, same as before.
+            if requested_name.trim().is_empty() {
+                if let Ok(Some(doc)) = docs.open(parsed_ticket.capability.id()).await {
+                    if let Some(declared) = read_self_declared_name(store, &doc).await {
+                        requested_name = declared;
+                    }
+                }
+            }
             let write_ticket = is_write_ticket.then_some(ticket.clone());
             (namespace, ticket, write_ticket, skip_shape_detection)
         } else {
@@ -5333,6 +5392,14 @@ async fn handle_doc_request(
                 .context("sharing write ticket")?
                 .to_string();
             let namespace = doc.id().to_string();
+            let declared_name = if requested_name.trim().is_empty() {
+                format!("document-{}", &namespace[..namespace.len().min(12)])
+            } else {
+                requested_name.trim().to_string()
+            };
+            if let Err(error) = write_self_declared_name(docs, &doc, &declared_name).await {
+                eprintln!("could not write self-declared name for {namespace}: {error:?}");
+            }
             (namespace, read_ticket, Some(write_ticket), true)
         };
 
@@ -5594,6 +5661,22 @@ async fn published_apps_by_namespace(
     result
 }
 
+/// Read-ticket button always shown; write-ticket button only when this
+/// sidecar actually holds a `NamespaceSecret` for the namespace (i.e.
+/// `can_write`) - there's nothing to write-ticket otherwise. Both fetch the
+/// same `GET .../ticket` response and each displays only its own field
+/// client-side (see the click handler below), so copying one never hands
+/// out more access than it says it does.
+fn ticket_buttons_html(name: &str, can_write: bool) -> String {
+    if can_write {
+        format!(
+            r#"<button class="ticket-read-btn" data-name="{name}">Read ticket</button> <button class="ticket-write-btn" data-name="{name}">Write ticket</button>"#
+        )
+    } else {
+        format!(r#"<button class="ticket-read-btn" data-name="{name}">Read ticket</button>"#)
+    }
+}
+
 async fn landing_page(
     provider: &ProviderInfo,
     store: &FsStore,
@@ -5646,11 +5729,12 @@ async fn landing_page(
             } else {
                 String::new()
             };
+            let ticket_buttons = ticket_buttons_html(&name, can_write);
             app_rows.push_str(&format!(
                 r#"<li data-name="{name}">
 <p>{name_line}</p>
 <p><code>{ns}</code></p>
-<p><button class="ticket-btn" data-name="{name}">Ticket</button>{delete_html}</p>
+<p>{ticket_buttons}{delete_html}</p>
 <pre class="ticket-out" hidden></pre></li>"#
             ));
         } else {
@@ -5661,11 +5745,12 @@ async fn landing_page(
             } else {
                 format!(r#"<a href="{prefix}/{name}/">{name}</a>"#)
             };
+            let ticket_buttons = ticket_buttons_html(&name, can_write);
             imported_rows.push_str(&format!(
                 r#"<li data-name="{name}">
 <p>{name_line}</p>
 <p><code>{ns}</code></p>
-<p><button class="ticket-btn" data-name="{name}">Ticket</button></p>
+<p>{ticket_buttons}</p>
 <pre class="ticket-out" hidden></pre></li>"#
             ));
         }
@@ -5769,7 +5854,8 @@ async fn landing_page(
       const btn = event.target.closest('button');
       if (!btn) return;
       const name = btn.dataset.name;
-      if (btn.classList.contains('ticket-btn')) {{
+      if (btn.classList.contains('ticket-read-btn') || btn.classList.contains('ticket-write-btn')) {{
+        const kind = btn.classList.contains('ticket-write-btn') ? 'write_ticket' : 'read_ticket';
         const out = btn.closest('li').querySelector('.ticket-out');
         if (!out.hidden) {{ out.hidden = true; return; }}
         const response = await fetch('{prefix}/' + encodeURIComponent(name) + '/ticket');
@@ -5777,7 +5863,10 @@ async fn landing_page(
           alert('Could not fetch ticket: ' + (await response.text()));
           return;
         }}
-        out.textContent = JSON.stringify(await response.json(), null, 2);
+        const full = await response.json();
+        // Show only the requested field - copying a "read ticket" should
+        // never also hand along a write ticket buried in the same blob.
+        out.textContent = JSON.stringify({{ name: full.name, namespace: full.namespace, [kind]: full[kind] }}, null, 2);
         out.hidden = false;
         return;
       }}
