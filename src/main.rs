@@ -4052,6 +4052,19 @@ async fn handle_empty_host_request(
         .await;
     }
 
+    // Placeholder for the eventual from-scratch app creation flow (as
+    // opposed to importing an existing app's ticket, which the landing
+    // page's "import app" button already handles).
+    if (method == "GET" || method == "HEAD") && path == "/create-app" {
+        return write_async_http_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            b"<!doctype html><title>Create app</title><p>Coming soon!</p>",
+        )
+        .await;
+    }
+
     if (method == "GET" || method == "HEAD") && path == "/" {
         let info = provider_snapshot(&provider);
         let body = landing_page(&info, &store, &docs, root_namespace).await;
@@ -5865,8 +5878,9 @@ async fn landing_page(
     .ticket-out {{ background: #f4f4f4; padding: 0.5rem; overflow-wrap: anywhere; white-space: pre-wrap; }}
     .desc-input, .publish-desc {{ border: 1px solid #ccc; }}
     .desc-input:focus, .publish-desc:focus {{ outline: none; border-color: #ccc; }}
-    button {{ background: none; border: none; padding: 0; font: inherit; cursor: pointer; text-transform: lowercase; text-decoration: underline; text-decoration-thickness: 1px; }}
+    button, .btn-link {{ background: none; border: none; padding: 0; font: inherit; cursor: pointer; text-transform: lowercase; text-decoration: underline; text-decoration-thickness: 1px; }}
     button:disabled {{ cursor: default; }}
+    .btn-link {{ color: inherit; display: inline-block; }}
   </style>
 </head>
 <body>
@@ -5874,52 +5888,33 @@ async fn landing_page(
   <ul>{app_rows}</ul>
   <h2>Imported</h2>
   <ul>{imported_rows}</ul>
-  <h2>Add or import an app</h2>
   <form id="importForm">
-    <p>
-      <label for="documentName">Name</label><br>
-      <input id="documentName" name="name" type="text" placeholder="document name">
-    </p>
-    <p>
-      <label><input type="checkbox" id="importMode"> Import an existing app ticket</label>
-    </p>
     <p id="ticketField" hidden>
-      <label for="ticket">App ticket (paste the string from a "Read ticket"/"Write ticket" button above)</label><br>
+      <label for="ticket">App ticket (paste an "appaaa..." string from a "Read ticket"/"Write ticket" button above)</label><br>
       <textarea id="ticket" name="ticket" rows="6" style="box-sizing:border-box;width:100%;"></textarea>
     </p>
-    <button type="submit" id="importSubmit">Create document</button>
+    <a class="btn-link" href="{prefix}/create-app">Create app</a>
+    <button type="submit" id="importSubmit">Import app</button>
   </form>
   <script>
-    const importMode = document.getElementById('importMode');
     const ticketField = document.getElementById('ticketField');
-    const importSubmit = document.getElementById('importSubmit');
-    importMode.addEventListener('change', () => {{
-      ticketField.hidden = !importMode.checked;
-      importSubmit.textContent = importMode.checked ? 'Import document' : 'Create document';
-    }});
 
     // POST /doc responds with JSON, not a redirect (it's the same generic
     // endpoint programmatic callers use), so this form submits via fetch and
     // navigates on success itself, rather than relying on a native
     // form-encoded POST + server-side redirect the way this used to work
-    // against the old /import route.
+    // against the old /import route. First submit just reveals the ticket
+    // field instead of importing anything - that only happens once a
+    // ticket has actually been pasted in.
     document.getElementById('importForm').addEventListener('submit', async (event) => {{
       event.preventDefault();
-      let name = document.getElementById('documentName').value;
-      let ticket = '';
-      if (importMode.checked) {{
-        const raw = document.getElementById('ticket').value.trim();
-        try {{
-          const parsed = JSON.parse(raw);
-          ticket = parsed.write_ticket || parsed.read_ticket || '';
-          if (!name && parsed.name) name = parsed.name;
-        }} catch (error) {{
-          // Not JSON - treat it as a plain ticket string.
-          ticket = raw;
-        }}
+      if (ticketField.hidden) {{
+        ticketField.hidden = false;
+        return;
       }}
-      const params = new URLSearchParams({{ name }});
-      if (ticket) params.set('ticket', ticket);
+      const ticket = document.getElementById('ticket').value.trim();
+      if (!ticket) return;
+      const params = new URLSearchParams({{ ticket }});
       const response = await fetch('{prefix}/doc?' + params.toString(), {{ method: 'POST' }});
       if (!response.ok) {{
         alert('Import failed: ' + (await response.text()));
