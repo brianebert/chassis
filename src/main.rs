@@ -5884,7 +5884,7 @@ async fn landing_page(
       <label><input type="checkbox" id="importMode"> Import an existing app ticket</label>
     </p>
     <p id="ticketField" hidden>
-      <label for="ticket">App ticket (paste the JSON from a "Ticket" button above, or a raw ticket string)</label><br>
+      <label for="ticket">App ticket (paste the string from a "Read ticket"/"Write ticket" button above)</label><br>
       <textarea id="ticket" name="ticket" rows="6" style="box-sizing:border-box;width:100%;"></textarea>
     </p>
     <button type="submit" id="importSubmit">Create document</button>
@@ -5953,9 +5953,11 @@ async fn landing_page(
           return;
         }}
         const full = await response.json();
-        // Show only the requested field - copying a "read ticket" should
-        // never also hand along a write ticket buried in the same blob.
-        out.textContent = JSON.stringify({{ name: full.name, namespace: full.namespace, [kind]: full[kind] }}, null, 2);
+        // Show only the requested field's raw ticket string - copying a
+        // "read ticket" should never also hand along a write ticket buried
+        // in the same blob. The ticket string is self-describing (name
+        // included), so no surrounding JSON wrapper is needed here.
+        out.textContent = full[kind];
         out.hidden = false;
         return;
       }}
