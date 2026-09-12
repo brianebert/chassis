@@ -308,6 +308,7 @@ dependencies = [
  "iroh-docs",
  "iroh-gossip",
  "iroh-services",
+ "iroh-tickets",
  "postcard",
  "serde",
  "serde_json",

@@ -34,6 +34,7 @@ use iroh_docs::{
     Capability, DocTicket, ALPN as DOCS_ALPN,
 };
 use iroh_gossip::{net::Gossip, TopicId, ALPN as GOSSIP_ALPN};
+use iroh_tickets::{ParseError as TicketParseError, Ticket};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::sync::{Mutex, Semaphore};
@@ -4495,6 +4496,77 @@ struct DocDeleteResponse {
     deleted: bool,
 }
 
+/// Same payload as iroh-docs' own `DocTicket` (a `Capability` plus the
+/// nodes to contact), with one addition: this sidecar's locally-registered
+/// name for the namespace, if it has one. Implements the same
+/// `iroh_tickets::Ticket` trait `DocTicket` does - postcard bytes, then
+/// base32-no-padding with a `KIND` prefix - just under its own `"app"`
+/// prefix rather than `"doc"`, so an `AppTicket` string can never collide
+/// with or be mistaken for a plain `DocTicket` string. That lets a single
+/// copy-pasted string carry a name, instead of the caller needing a
+/// separate JSON wrapper around a nameless ticket. Anything already holding
+/// or emitting a bare `DocTicket` string keeps working unchanged - importing
+/// always tries `AppTicket` first and falls back to plain `DocTicket`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct AppTicket {
+    name: Option<String>,
+    capability: Capability,
+    nodes: Vec<EndpointAddr>,
+}
+
+/// Wire format for `AppTicket`, mirroring `DocTicket`'s own single-variant
+/// enum (forces postcard to add a discriminator byte, leaving room for a
+/// future second variant without breaking already-issued tickets).
+#[derive(Serialize, Deserialize)]
+enum AppTicketWireFormat {
+    Variant0(AppTicket),
+}
+
+impl Ticket for AppTicket {
+    const KIND: &'static str = "app";
+
+    fn encode_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&AppTicketWireFormat::Variant0(self.clone()))
+            .expect("postcard serialization failed")
+    }
+
+    fn decode_bytes(bytes: &[u8]) -> Result<Self, TicketParseError> {
+        let AppTicketWireFormat::Variant0(res) = postcard::from_bytes(bytes)?;
+        Ok(res)
+    }
+}
+
+impl FromStr for AppTicket {
+    type Err = TicketParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ticket::decode_string(s)
+    }
+}
+
+impl std::fmt::Display for AppTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", Ticket::encode_string(self))
+    }
+}
+
+impl AppTicket {
+    fn from_doc_ticket(ticket: &DocTicket, name: Option<String>) -> Self {
+        Self {
+            name,
+            capability: ticket.capability.clone(),
+            nodes: ticket.nodes.clone(),
+        }
+    }
+
+    fn into_doc_ticket(self) -> DocTicket {
+        DocTicket {
+            capability: self.capability,
+            nodes: self.nodes,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct TicketResponse {
     /// This sidecar's own name for the namespace, if it has one - i.e. an
@@ -4794,11 +4866,12 @@ async fn handle_generic_ticket(
         .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
         .await
         .ok()
-        .map(|ticket| ticket.to_string());
+        .map(|ticket| AppTicket::from_doc_ticket(&ticket, name.clone()).to_string());
+    let read_ticket = AppTicket::from_doc_ticket(&read_ticket, name.clone()).to_string();
     serde_json::to_vec_pretty(&TicketResponse {
         name,
         namespace: namespace.to_string(),
-        read_ticket: read_ticket.to_string(),
+        read_ticket,
         write_ticket,
     })
     .context("encoding ticket response")
@@ -5319,7 +5392,19 @@ async fn handle_doc_request(
         .unwrap_or(true);
 
     let (namespace, read_ticket, write_ticket, skip_hydration) =
-        if let Some(ticket) = query_value(query, "ticket") {
+        if let Some(raw_ticket) = query_value(query, "ticket") {
+            // A ticket pasted from the ticket-button UI may be either kind:
+            // a self-describing AppTicket (carries its own name) or a plain
+            // DocTicket (no name). Normalize to a DocTicket string either
+            // way, since that's what hydrate_doc_index_ticket_into and
+            // everything below already expects - AppTicket support is
+            // purely additive at this one entry point.
+            let app_ticket = AppTicket::from_str(&raw_ticket).ok();
+            let ticket = app_ticket
+                .as_ref()
+                .map(|app| app.clone().into_doc_ticket().to_string())
+                .unwrap_or(raw_ticket);
+            let app_ticket_name = app_ticket.and_then(|app| app.name);
             // Opt-in: a caller that already knows structurally what it's
             // importing (chat.js, for topics) can skip
             // hydrate_doc_index_ticket_into's app/tss-shape probing
@@ -5360,13 +5445,17 @@ async fn handle_doc_request(
                 )
                 .await?;
             }
-            // No explicit name given - fall back to whatever this document
-            // declared for itself (see APP_NAME_KEY), if it happened to
-            // already sync in, rather than the generic namespace-hash name
-            // below. Best-effort only: a name that hasn't arrived yet just
-            // means this import gets today's fallback, same as before.
+            // No explicit name given - prefer the name carried by an
+            // AppTicket, if the pasted ticket was one; otherwise fall back
+            // to whatever this document declared for itself (see
+            // APP_NAME_KEY), if it happened to already sync in, rather than
+            // the generic namespace-hash name below. Both are best-effort:
+            // a name that hasn't arrived yet just means this import gets
+            // today's fallback, same as before.
             if requested_name.trim().is_empty() {
-                if let Ok(Some(doc)) = docs.open(parsed_ticket.capability.id()).await {
+                if let Some(name) = app_ticket_name.filter(|name| !name.trim().is_empty()) {
+                    requested_name = name;
+                } else if let Ok(Some(doc)) = docs.open(parsed_ticket.capability.id()).await {
                     if let Some(declared) = read_self_declared_name(store, &doc).await {
                         requested_name = declared;
                     }
