@@ -5628,15 +5628,18 @@ async fn landing_page(
         let ns = escape_html(namespace);
         if let Some(entry) = published.get(namespace) {
             let description = entry.description.clone().unwrap_or_default();
-            let desc_html = if can_write {
+            let name_line = if can_write {
                 format!(
-                    r#"<p><input class="desc-input" type="text" value="{d}" placeholder="description"> <button class="save-desc-btn" data-name="{name}" data-namespace="{ns}">Save</button></p>"#,
+                    r#"<a href="{prefix}/{name}/">{name}</a> <input class="desc-input" type="text" value="{d}" placeholder="description"> <button class="save-desc-btn" data-name="{name}" data-namespace="{ns}" disabled>Save</button>"#,
                     d = escape_html(&description),
                 )
             } else if !description.is_empty() {
-                format!("<p>{}</p>", escape_html(&description))
+                format!(
+                    r#"<a href="{prefix}/{name}/">{name}</a> {d}"#,
+                    d = escape_html(&description)
+                )
             } else {
-                String::new()
+                format!(r#"<a href="{prefix}/{name}/">{name}</a>"#)
             };
             let delete_html = if can_write {
                 format!(r#" <button class="delete-btn" data-name="{name}">Delete</button>"#)
@@ -5644,22 +5647,25 @@ async fn landing_page(
                 String::new()
             };
             app_rows.push_str(&format!(
-                r#"<li data-name="{name}"><a href="{prefix}/{name}/">{name}</a> <code>{ns}</code>
-{desc_html}
+                r#"<li data-name="{name}">
+<p>{name_line}</p>
+<p><code>{ns}</code></p>
 <p><button class="ticket-btn" data-name="{name}">Ticket</button>{delete_html}</p>
 <pre class="ticket-out" hidden></pre></li>"#
             ));
         } else {
-            let publish_html = if can_write {
+            let name_line = if can_write {
                 format!(
-                    r#" <input class="publish-desc" type="text" placeholder="description (optional)"> <button class="publish-btn" data-name="{name}" data-namespace="{ns}">Publish</button>"#
+                    r#"<a href="{prefix}/{name}/">{name}</a> <input class="publish-desc" type="text" placeholder="description (optional)"> <button class="publish-btn" data-name="{name}" data-namespace="{ns}">Publish</button>"#
                 )
             } else {
-                String::new()
+                format!(r#"<a href="{prefix}/{name}/">{name}</a>"#)
             };
             imported_rows.push_str(&format!(
-                r#"<li data-name="{name}"><a href="{prefix}/{name}/">{name}</a> <code>{ns}</code>
-<p><button class="ticket-btn" data-name="{name}">Ticket</button>{publish_html}</p>
+                r#"<li data-name="{name}">
+<p>{name_line}</p>
+<p><code>{ns}</code></p>
+<p><button class="ticket-btn" data-name="{name}">Ticket</button></p>
 <pre class="ticket-out" hidden></pre></li>"#
             ));
         }
@@ -5680,8 +5686,13 @@ async fn landing_page(
   <style>
     body {{ font-family: system-ui, sans-serif; margin: 2rem; max-width: 70rem; }}
     li {{ margin: 0 0 1rem; }}
+    li p {{ margin: 0.2rem 0; }}
     code {{ overflow-wrap: anywhere; }}
     .ticket-out {{ background: #f4f4f4; padding: 0.5rem; overflow-wrap: anywhere; white-space: pre-wrap; }}
+    .desc-input, .publish-desc {{ border: 1px solid #ccc; }}
+    .desc-input:focus, .publish-desc:focus {{ outline: none; border-color: #ccc; }}
+    button {{ background: none; border: none; padding: 0; font: inherit; cursor: pointer; text-transform: lowercase; text-decoration: underline; text-decoration-thickness: 1px; }}
+    button:disabled {{ cursor: default; }}
   </style>
 </head>
 <body>
@@ -5742,6 +5753,15 @@ async fn landing_page(
       }}
       const {{ namespace }} = await response.json();
       window.location.href = '{prefix}/documents/' + namespace + '/';
+    }});
+
+    // Save only makes sense once the description has actually changed -
+    // defaultValue reflects the server-rendered original and is unaffected
+    // by user edits, so comparing against it needs no extra bookkeeping.
+    document.addEventListener('input', (event) => {{
+      if (!event.target.classList.contains('desc-input')) return;
+      const btn = event.target.closest('li').querySelector('.save-desc-btn');
+      btn.disabled = event.target.value === event.target.defaultValue;
     }});
 
     // Delegated handler for every per-app button on both lists.
