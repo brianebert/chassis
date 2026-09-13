@@ -781,15 +781,16 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         let namespace = root_ticket.capability.id();
         let root_ticket_nodes = root_ticket.nodes.clone();
         let root_doc = docs.import(root_ticket).await.context("joining root document")?;
+        let mut bootstrap_addrs =
+            merged_peer_addrs(&root_ticket_nodes, &presence_peers, endpoint.id());
+        let known_ids: HashSet<EndpointId> = bootstrap_addrs.iter().map(|addr| addr.id).collect();
+        for addr in root_doc_presence_ids(&root_doc, endpoint.id()).await {
+            if !known_ids.contains(&addr.id) {
+                bootstrap_addrs.push(addr);
+            }
+        }
         root_doc
-            .start_sync(
-                refreshed_sync_peers(
-                    &endpoint,
-                    &merged_peer_addrs(&root_ticket_nodes, &presence_peers, endpoint.id()),
-                    Some(&presence_peers),
-                )
-                .await,
-            )
+            .start_sync(refreshed_sync_peers(&endpoint, &bootstrap_addrs, Some(&presence_peers)).await)
             .await
             .context("starting root document sync")?;
         root_namespace = Some(namespace);
@@ -2111,6 +2112,56 @@ fn merged_peer_addrs(
     addrs
 }
 
+/// Every `EndpointId` `doc`'s own already-local copy of the root document's
+/// `presence/*` entries currently lists, as bare address-less
+/// `EndpointAddr`s (same posture as `merged_peer_addrs`'s presence-derived
+/// entries - relay/DNS discovery resolves them by id). Unlike
+/// `merged_peer_addrs`, which only draws on the in-memory `presence_peers`
+/// state (empty at root-document bootstrap, before presence's own task has
+/// run even once), this reads straight from `doc`'s on-disk content -
+/// available instantly on ANY restart of an already-known root document,
+/// regardless of whether the frozen `BOTTOM_UP_ROOT_TICKET` happens to list
+/// a still-reachable peer.
+///
+/// Built to fix a real, confirmed gap: 4939/4949/4950's actual configured
+/// root tickets are all self-referential (list only themselves - see
+/// session history/reference_chassis_git_remote memory), so
+/// `docs_alpn_self_skip` throws away the ticket's only node on every
+/// restart, and reconnection has been surviving purely on incidental luck
+/// (whichever `apps/*` entry was last republished happening to embed a
+/// live peer address, or presence's own five-minute tick eventually
+/// finding one). Seeding `start_sync` with this instead makes that
+/// recovery deliberate rather than incidental, using data this process
+/// already has, not a re-minted ticket.
+async fn root_doc_presence_ids(
+    doc: &iroh_docs::api::Doc,
+    self_id: EndpointId,
+) -> Vec<EndpointAddr> {
+    let Ok(entries) = doc
+        .get_many(Query::single_latest_per_key().key_prefix(PRESENCE_KEY_PREFIX))
+        .await
+    else {
+        return Vec::new();
+    };
+    tokio::pin!(entries);
+    let mut addrs = Vec::new();
+    while let Some(Ok(entry)) = entries.next().await {
+        let Some(id_text) = entry
+            .key()
+            .strip_prefix(PRESENCE_KEY_PREFIX.as_bytes())
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        else {
+            continue;
+        };
+        if let Ok(id) = EndpointId::from_str(id_text) {
+            if id != self_id {
+                addrs.push(EndpointAddr::new(id));
+            }
+        }
+    }
+    addrs
+}
+
 /// Handle for the single, process-wide presence task, mirroring
 /// `SyncTaskHandle`'s shape but held as one slot rather than a per-namespace
 /// map - there is exactly one presence task per process, not one per
@@ -3242,11 +3293,17 @@ async fn run_apps_directory_watch_once(
 ) -> Result<()> {
     let ticket = DocTicket::from_str(&root_ticket).context("parsing root document ticket")?;
     let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
-    let provider_addrs = ticket.nodes.clone();
+    let mut provider_addrs = ticket.nodes.clone();
     let doc = docs
         .import(ticket)
         .await
         .context("joining root document")?;
+    let known_ids: HashSet<EndpointId> = provider_addrs.iter().map(|addr| addr.id).collect();
+    for addr in root_doc_presence_ids(&doc, endpoint.id()).await {
+        if !known_ids.contains(&addr.id) {
+            provider_addrs.push(addr);
+        }
+    }
     doc.start_sync(refreshed_sync_peers(&endpoint, &provider_addrs, Some(&presence_peers)).await)
         .await
         .context("starting root document sync")?;
