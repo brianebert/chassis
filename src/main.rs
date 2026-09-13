@@ -46,6 +46,13 @@ const DOCS_DIR: &str = ".iroh-docs";
 const RECEIVER_DIR: &str = ".iroh-receiver";
 const ENDPOINT_KEY_FILE: &str = ".iroh-endpoint.key";
 const PROVIDER_INFO_FILE: &str = ".iroh-doc-index-provider.json";
+/// The root document's namespace id, persisted here the moment a
+/// `BOTTOM_UP_ROOT_TICKET` join succeeds, so a *later* restart can rejoin
+/// without the env var - see `join_root_document`. Plain text, one line: no
+/// secret ever lives here, only the public namespace id, since the actual
+/// capability (read or write) is already durably held by the local
+/// `iroh-docs` store from whatever import originally granted it.
+const ROOT_NAMESPACE_FILE: &str = ".iroh-root-namespace";
 const IROH_SERVICES_API_KEY_FILE: &str = "iroh_api_key.txt";
 const DATA_DIR_ENV: &str = "DATA_DIR";
 const LISTEN_ENV: &str = "BOTTOM_UP_LISTEN";
@@ -773,16 +780,17 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
     // (potentially broadly-readable) root document itself. Absent by
     // default; doesn't change behavior unless configured.
     let mut root_namespace: Option<iroh_docs::NamespaceId> = None;
-    let mut root_presence_args: Option<(iroh_docs::NamespaceId, String, Vec<EndpointAddr>)> = None;
-    if let Ok(root_ticket_text) = std::env::var(ROOT_TICKET_ENV) {
-        let root_ticket =
-            DocTicket::from_str(&root_ticket_text).context("parsing BOTTOM_UP_ROOT_TICKET")?;
-        let root_can_write = matches!(root_ticket.capability, Capability::Write(_));
-        let namespace = root_ticket.capability.id();
-        let root_ticket_nodes = root_ticket.nodes.clone();
-        let root_doc = docs.import(root_ticket).await.context("joining root document")?;
-        let mut bootstrap_addrs =
-            merged_peer_addrs(&root_ticket_nodes, &presence_peers, endpoint.id());
+    let mut root_presence_args: Option<(iroh_docs::NamespaceId, Option<String>, Vec<EndpointAddr>)> =
+        None;
+    if let Some(join) = join_root_document(&bottom_up_dir, &docs).await? {
+        let RootJoin {
+            namespace,
+            ticket_text,
+            ticket_nodes,
+            can_write,
+            doc: root_doc,
+        } = join;
+        let mut bootstrap_addrs = merged_peer_addrs(&ticket_nodes, &presence_peers, endpoint.id());
         let known_ids: HashSet<EndpointId> = bootstrap_addrs.iter().map(|addr| addr.id).collect();
         for addr in root_doc_presence_ids(&root_doc, endpoint.id()).await {
             if !known_ids.contains(&addr.id) {
@@ -794,7 +802,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             .await
             .context("starting root document sync")?;
         root_namespace = Some(namespace);
-        println!("joined root document {namespace} (write: {root_can_write})");
+        println!("joined root document {namespace} (write: {can_write})");
         tokio::spawn(supervise_apps_directory(
             store.clone(),
             endpoint.clone(),
@@ -803,7 +811,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             provider.clone(),
             topics_watch.clone(),
             namespace,
-            root_ticket_text.clone(),
+            ticket_text.clone(),
         ));
         // Opt-in bootstrap-peer registry: publishes this sidecar's own
         // liveness into the root document and keeps presence_peers refreshed
@@ -817,11 +825,11 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             docs.clone(),
             gossip.clone(),
             namespace,
-            root_ticket_text.clone(),
-            root_ticket_nodes.clone(),
+            ticket_text.clone(),
+            ticket_nodes.clone(),
             presence_peers.clone(),
         );
-        root_presence_args = Some((namespace, root_ticket_text, root_ticket_nodes));
+        root_presence_args = Some((namespace, ticket_text, ticket_nodes));
     }
     if std::env::var(SLEEP_AWARE_SYNC_ENV).is_ok() {
         spawn_sleep_aware_sync_guard(
@@ -1923,7 +1931,7 @@ fn spawn_sleep_aware_sync_guard(
     gossip: Gossip,
     presence_peers: SharedPresencePeers,
     provider: SharedProviderInfo,
-    root_presence_args: Option<(iroh_docs::NamespaceId, String, Vec<EndpointAddr>)>,
+    root_presence_args: Option<(iroh_docs::NamespaceId, Option<String>, Vec<EndpointAddr>)>,
 ) {
     let idle_timeout = std::env::var(IDLE_SYNC_TIMEOUT_ENV)
         .ok()
@@ -2162,6 +2170,100 @@ async fn root_doc_presence_ids(
     addrs
 }
 
+/// Everything `main` needs to finish setting up the root document, from
+/// whichever source `join_root_document` used.
+struct RootJoin {
+    namespace: iroh_docs::NamespaceId,
+    /// `Some` when this join came from `BOTTOM_UP_ROOT_TICKET` this run;
+    /// `None` when it came from a namespace persisted by a past run's
+    /// ticket-based join (see `ROOT_NAMESPACE_FILE`). Threaded through to
+    /// `supervise_apps_directory`/`spawn_presence`, both of which fall back
+    /// to reopening the document by id (no ticket needed - the capability
+    /// is already durably held locally) wherever they'd otherwise reimport.
+    ticket_text: Option<String>,
+    ticket_nodes: Vec<EndpointAddr>,
+    can_write: bool,
+    doc: iroh_docs::api::Doc,
+}
+
+/// Joins the root document if configured either way: `BOTTOM_UP_ROOT_TICKET`
+/// set (the normal path - also persists the namespace to
+/// `ROOT_NAMESPACE_FILE` so a *later* restart can rejoin without it), or,
+/// absent that, a namespace this same `DATA_DIR` persisted from some past
+/// run's ticket-based join. The env var always wins when both are present -
+/// pointing a sidecar at a different root document is just setting it once
+/// more, same as today.
+///
+/// A completely new instance has no way around supplying the ticket at
+/// least once: nothing else can tell this process which namespace *is* the
+/// root document. But once that's happened, `BOTTOM_UP_ROOT_TICKET` stops
+/// being load-bearing on every subsequent restart - reopening the
+/// already-local document recovers whatever capability (read or write) the
+/// original import durably granted, and `root_doc_presence_ids` (used by
+/// both call sites right after this returns) gives it real fleet-member
+/// ids to reconnect through independent of any ticket.
+///
+/// A persisted-but-no-longer-locally-known namespace (`DATA_DIR` wiped, or
+/// never actually finished importing) degrades to "no root document
+/// configured" - logged, not a hard error - the same graceful fallback as
+/// a sidecar that never had either source set.
+async fn join_root_document(bottom_up_dir: &Path, docs: &Docs) -> Result<Option<RootJoin>> {
+    let namespace_file = bottom_up_dir.join(ROOT_NAMESPACE_FILE);
+    if let Ok(root_ticket_text) = std::env::var(ROOT_TICKET_ENV) {
+        let root_ticket =
+            DocTicket::from_str(&root_ticket_text).context("parsing BOTTOM_UP_ROOT_TICKET")?;
+        let can_write = matches!(root_ticket.capability, Capability::Write(_));
+        let namespace = root_ticket.capability.id();
+        let ticket_nodes = root_ticket.nodes.clone();
+        let doc = docs
+            .import(root_ticket)
+            .await
+            .context("joining root document")?;
+        tokio::fs::write(&namespace_file, namespace.to_string())
+            .await
+            .with_context(|| format!("persisting {}", namespace_file.display()))?;
+        return Ok(Some(RootJoin {
+            namespace,
+            ticket_text: Some(root_ticket_text),
+            ticket_nodes,
+            can_write,
+            doc,
+        }));
+    }
+    let Ok(saved) = tokio::fs::read_to_string(&namespace_file).await else {
+        return Ok(None);
+    };
+    let Ok(namespace) = iroh_docs::NamespaceId::from_str(saved.trim()) else {
+        eprintln!(
+            "ignoring malformed {} - set BOTTOM_UP_ROOT_TICKET to rejoin",
+            namespace_file.display()
+        );
+        return Ok(None);
+    };
+    let Some(doc) = docs
+        .open(namespace)
+        .await
+        .context("reopening persisted root document")?
+    else {
+        eprintln!(
+            "persisted root document {namespace} is not locally known (DATA_DIR reset?) - \
+             set BOTTOM_UP_ROOT_TICKET to rejoin"
+        );
+        return Ok(None);
+    };
+    let can_write = doc
+        .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .is_ok();
+    Ok(Some(RootJoin {
+        namespace,
+        ticket_text: None,
+        ticket_nodes: Vec::new(),
+        can_write,
+        doc,
+    }))
+}
+
 /// Handle for the single, process-wide presence task, mirroring
 /// `SyncTaskHandle`'s shape but held as one slot rather than a per-namespace
 /// map - there is exactly one presence task per process, not one per
@@ -2185,7 +2287,7 @@ fn spawn_presence(
     docs: Docs,
     gossip: Gossip,
     root_namespace: iroh_docs::NamespaceId,
-    root_ticket_text: String,
+    root_ticket_text: Option<String>,
     root_ticket_nodes: Vec<EndpointAddr>,
     presence_peers: SharedPresencePeers,
 ) {
@@ -2216,7 +2318,7 @@ async fn supervise_presence(
     docs: Docs,
     gossip: Gossip,
     root_namespace: iroh_docs::NamespaceId,
-    root_ticket_text: String,
+    root_ticket_text: Option<String>,
     root_ticket_nodes: Vec<EndpointAddr>,
     presence_peers: SharedPresencePeers,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
@@ -2229,7 +2331,7 @@ async fn supervise_presence(
             &docs,
             &gossip,
             root_namespace,
-            &root_ticket_text,
+            root_ticket_text.as_deref(),
             &root_ticket_nodes,
             &presence_peers,
             &mut stop_rx,
@@ -2301,7 +2403,7 @@ async fn run_presence_once(
     docs: &Docs,
     gossip: &Gossip,
     root_namespace: iroh_docs::NamespaceId,
-    root_ticket_text: &str,
+    root_ticket_text: Option<&str>,
     root_ticket_nodes: &[EndpointAddr],
     presence_peers: &SharedPresencePeers,
     stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
@@ -2497,12 +2599,27 @@ async fn run_presence_once(
                             "root document leave failed during forced reactivation: {error:?}"
                         );
                     }
-                    let fresh_ticket = DocTicket::from_str(root_ticket_text)
-                        .context("reparsing root ticket for forced reactivation")?;
-                    let fresh_doc = docs
-                        .import(fresh_ticket)
-                        .await
-                        .context("reimporting root document for forced reactivation")?;
+                    // With a ticket: reimport fresh, same as always. Without
+                    // one (this process only knows the root document by a
+                    // persisted namespace id - see `join_root_document`),
+                    // there's no ticket to reimport, but none is needed
+                    // either: the document is already local from a past
+                    // import, so reopening it by id recovers the same
+                    // durable capability a reimport would have.
+                    let fresh_doc = match root_ticket_text {
+                        Some(text) => {
+                            let fresh_ticket = DocTicket::from_str(text)
+                                .context("reparsing root ticket for forced reactivation")?;
+                            docs.import(fresh_ticket)
+                                .await
+                                .context("reimporting root document for forced reactivation")?
+                        }
+                        None => docs
+                            .open(root_namespace)
+                            .await
+                            .context("reopening root document for forced reactivation")?
+                            .context("root document unexpectedly not local during forced reactivation")?,
+                    };
                     fresh_doc
                         .start_sync(tick_peer_addrs)
                         .await
@@ -3250,7 +3367,7 @@ async fn supervise_apps_directory(
     provider: SharedProviderInfo,
     topics_watch: SharedTopicsWatchConfig,
     root_namespace: iroh_docs::NamespaceId,
-    root_ticket: String,
+    root_ticket: Option<String>,
 ) {
     let mut delay = Duration::from_secs(1);
     loop {
@@ -3289,15 +3406,34 @@ async fn run_apps_directory_watch_once(
     provider: SharedProviderInfo,
     topics_watch: SharedTopicsWatchConfig,
     root_namespace: iroh_docs::NamespaceId,
-    root_ticket: String,
+    root_ticket: Option<String>,
 ) -> Result<()> {
-    let ticket = DocTicket::from_str(&root_ticket).context("parsing root document ticket")?;
-    let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
-    let mut provider_addrs = ticket.nodes.clone();
-    let doc = docs
-        .import(ticket)
-        .await
-        .context("joining root document")?;
+    // With a ticket: parse+import as always. Without one (this sidecar
+    // rejoined the root document from a persisted namespace id instead -
+    // see `join_root_document`), the document is already local from a
+    // past import, so just reopen it by id - no ticket needed to recover
+    // whatever capability that past import already durably granted.
+    let (provider_ids, mut provider_addrs, doc) = match root_ticket {
+        Some(root_ticket) => {
+            let ticket =
+                DocTicket::from_str(&root_ticket).context("parsing root document ticket")?;
+            let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+            let provider_addrs = ticket.nodes.clone();
+            let doc = docs
+                .import(ticket)
+                .await
+                .context("joining root document")?;
+            (provider_ids, provider_addrs, doc)
+        }
+        None => {
+            let doc = docs
+                .open(root_namespace)
+                .await
+                .context("reopening root document")?
+                .context("persisted root document is not locally known")?;
+            (Vec::new(), Vec::new(), doc)
+        }
+    };
     let known_ids: HashSet<EndpointId> = provider_addrs.iter().map(|addr| addr.id).collect();
     for addr in root_doc_presence_ids(&doc, endpoint.id()).await {
         if !known_ids.contains(&addr.id) {
