@@ -2281,11 +2281,7 @@ async fn run_presence_once(
     docs: &Docs,
     gossip: &Gossip,
     root_namespace: iroh_docs::NamespaceId,
-    // Unused while escalation is disabled for experimentation - see the
-    // comment above the neighbor-check match below. Kept (not deleted) so
-    // reverting that disable doesn't also require re-threading this
-    // parameter back through every call site.
-    _root_ticket_text: &str,
+    root_ticket_text: &str,
     root_ticket_nodes: &[EndpointAddr],
     presence_peers: &SharedPresencePeers,
     stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
@@ -2437,22 +2433,64 @@ async fn run_presence_once(
         // the 2026-09-01 zero-neighbors incident needed without generating
         // traffic on every single empty tick along the way.
         // Escalation (forced leave+reimport+restart after sustained
-        // isolation) deliberately disabled 2026-09-04 for experimentation -
-        // see git history for the full leave/reimport/bail sequence that
-        // used to run here once `empty_neighbor_ticks >= 2`. The counter and
-        // log line stay so the experiment's own behavior is still
-        // observable; the recovery action they used to trigger doesn't run.
-        // This trades away the 2026-09-01 zero-neighbors safety net - a
-        // topic that never gets *anything* else to reactivate it (nothing
-        // ever browses the root document's own route) could now sit at zero
-        // neighbors indefinitely with nothing forcing it to try a fresh
-        // `docs.import`/`start_sync`. Revert this commit to restore it.
+        // isolation) was disabled fleet-wide 2026-09-04 for a sleep-traffic
+        // experiment (proving zero network traffic across a real sleep -
+        // see project_chassis_sleep_traffic_experiment memory) and re-enabled
+        // here alone on 2026-09-13, after the root document sat at zero
+        // gossip neighbors on both nobody.news (never sleeps - no lid, no
+        // IDLE_SYNC_TIMEOUT configured) and 4939 simultaneously, silently
+        // diverging two independent `apps/chat` description edits for over
+        // an hour. This is the *only* reactivation path the root topic has
+        // at all (see the doc comment on this function) - unlike every other
+        // namespace, nothing ever browses `/documents/<root-namespace>/...`
+        // to trigger `ensure_namespace_syncing`'s request-driven recovery.
+        // Safe to re-enable without reopening the sleep-traffic question:
+        // this whole function is itself paused/resumed alongside every other
+        // namespace during real sleep (`pause_presence`/`spawn_presence` in
+        // the sleep-aware guard), so this tick - and any escalation it
+        // triggers - simply doesn't run while genuinely asleep. It only
+        // fires while presence is actively ticking but the root topic has
+        // independently gone stale, exactly the nobody.news case. The
+        // fleet-wide per-namespace version of this same escalation (in
+        // `run_provider_live_sync_once`, covering chat/tss/topics) stays
+        // disabled - that one really did generate redial traffic during
+        // sleep and is what the 2026-09-04/05 experiment was about; this
+        // root-only version ticks at most once per `PRESENCE_HEARTBEAT_INTERVAL`
+        // regardless of how many namespaces exist, so it was never the cost
+        // that experiment was measuring.
         match current_gossip_neighbors(gossip, root_namespace).await {
             Ok(neighbors) if neighbors.is_empty() => {
                 empty_neighbor_ticks += 1;
                 eprintln!(
                     "presence found zero gossip neighbors for root document {root_namespace} ({empty_neighbor_ticks} consecutive tick(s))"
                 );
+                if empty_neighbor_ticks >= 2 {
+                    eprintln!(
+                        "root document {root_namespace} gossip actor diagnostics: {:?}",
+                        gossip.diagnostic_counters()
+                    );
+                    eprintln!(
+                        "root document {root_namespace} has had zero gossip neighbors for {empty_neighbor_ticks} consecutive ticks - forcing leave and reimport"
+                    );
+                    if let Err(error) = root_doc.leave().await {
+                        eprintln!(
+                            "root document leave failed during forced reactivation: {error:?}"
+                        );
+                    }
+                    let fresh_ticket = DocTicket::from_str(root_ticket_text)
+                        .context("reparsing root ticket for forced reactivation")?;
+                    let fresh_doc = docs
+                        .import(fresh_ticket)
+                        .await
+                        .context("reimporting root document for forced reactivation")?;
+                    fresh_doc
+                        .start_sync(tick_peer_addrs)
+                        .await
+                        .context("restarting root document sync after forced reactivation")?;
+                    anyhow::bail!(
+                        "root document {root_namespace} forced reactivation after {empty_neighbor_ticks} consecutive empty-neighbor ticks"
+                    );
+                }
             }
             Ok(_) => empty_neighbor_ticks = 0,
             Err(error) => {
