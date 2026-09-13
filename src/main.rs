@@ -50,7 +50,6 @@ const IROH_SERVICES_API_KEY_FILE: &str = "iroh_api_key.txt";
 const DATA_DIR_ENV: &str = "DATA_DIR";
 const LISTEN_ENV: &str = "BOTTOM_UP_LISTEN";
 const PATH_PREFIX_ENV: &str = "BOTTOM_UP_PATH_PREFIX";
-const WATCH_TOPICS_ENV: &str = "BOTTOM_UP_WATCH_TOPICS";
 const ROOT_TICKET_ENV: &str = "BOTTOM_UP_ROOT_TICKET";
 const SLEEP_AWARE_SYNC_ENV: &str = "BOTTOM_UP_SLEEP_AWARE_SYNC";
 const IDLE_SYNC_TIMEOUT_ENV: &str = "BOTTOM_UP_IDLE_SYNC_TIMEOUT";
@@ -68,6 +67,17 @@ const APPS_KEY_PREFIX: &str = "apps/";
 /// doc content - unlike `apps/<name>`'s proof-of-possession binding, this
 /// carries no cryptographic claim on the name.
 const APP_NAME_KEY: &str = "name";
+/// A well-known doc key, same posture as `APP_NAME_KEY`: presence of any
+/// non-empty value means this app's own document has a `topics/`-style
+/// child-document directory worth proactively watching (see
+/// `spawn_topics_watch_once`) - i.e. it wants the same eager, permanent
+/// discovery `BOTTOM_UP_WATCH_TOPICS` used to grant only to a hardcoded,
+/// per-process namespace list, set identically on every sidecar by hand.
+/// Self-declared and advisory; a fleet member discovers it automatically
+/// via the same apps/ registry pipeline that already carries names and
+/// descriptions, so a newly-published topic-bearing app needs no
+/// launch-config change on any sidecar to be picked up.
+const TOPICS_WATCH_KEY: &str = "topics.watch";
 const TOPICS_KEY_PREFIX: &str = "topics/";
 const PRESENCE_KEY_PREFIX: &str = "presence/";
 // Every tick, run_presence_once writes a fresh PresenceEntry{last_seen_ms}
@@ -304,16 +314,12 @@ struct PresenceEntry {
     last_seen_ms: u64,
 }
 
-/// Namespaces named in `BOTTOM_UP_WATCH_TOPICS` (`targets`) whose topics/
-/// directory watch should be spawned the moment the namespace becomes known
-/// - whichever happens first: it's already in `ProviderInfo` at startup (a
-/// sidecar with a persisted provider-info file), or the apps/ root-document
-/// watch discovers it later (a sidecar relying purely on root-document
-/// discovery, with nothing in `ProviderInfo` yet at the moment `main` used to
-/// check it once and give up). `spawned` guards against double-spawning if
-/// both paths reach the same namespace.
+/// Guards against double-spawning `supervise_namespace_directory` for the
+/// same namespace - a self-declared `TOPICS_WATCH_KEY` marker can be
+/// (re)confirmed more than once (e.g. every time an app's `apps/` registry
+/// entry is republished with a new description), but the permanent watcher
+/// it authorizes must only ever start once.
 struct TopicsWatchConfig {
-    targets: HashSet<String>,
     spawned: StdMutex<HashSet<String>>,
 }
 
@@ -329,9 +335,6 @@ fn spawn_topics_watch_once(
     namespace: &str,
     read_ticket: String,
 ) {
-    if !topics_watch.targets.contains(namespace) {
-        return;
-    }
     {
         let mut spawned = topics_watch
             .spawned
@@ -341,7 +344,7 @@ fn spawn_topics_watch_once(
             return;
         }
     }
-    println!("watching {namespace}/{TOPICS_KEY_PREFIX} for topics");
+    println!("watching {namespace}/{TOPICS_KEY_PREFIX} for topics (self-declared)");
     tokio::spawn(supervise_namespace_directory(
         store.clone(),
         endpoint.clone(),
@@ -752,51 +755,17 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             info.doc_namespace.len()
         );
     }
-    // Opt-in: for each listed namespace, watch its "topics/" entries for
-    // child documents to discover and sync - in this same process, sharing
-    // this same store/endpoint/docs, so anything discovered is immediately
-    // usable by the HTTP handlers below. Empty by default; doesn't change
-    // behavior unless configured.
-    //
-    // A named namespace might already be in `info` (a sidecar with a
-    // persisted provider-info file) or might not become known until the
-    // apps/ root-document watch discovers it later (a sidecar relying purely
-    // on root-document discovery, set up below) - `topics_watch` is a shared
-    // target list plus already-spawned guard, checked from both places via
-    // `spawn_topics_watch_once`, so whichever path learns the namespace
-    // first spawns its watch exactly once. Previously this only checked
-    // `info` here, synchronously, before the apps/ watch below had any
-    // chance to run - so a root-document-only sidecar (nothing in `info` at
-    // this point) always lost that race and never watched its topics at all.
+    // Which namespaces get their "topics/" entries watched for child
+    // documents to discover and sync is no longer configured here - it's
+    // discovered per-app from each app's own self-declared `TOPICS_WATCH_KEY`
+    // (see `check_topics_watch_marker`, spawned from `handle_apps_directory_entry`
+    // as each app is discovered via the apps/ root-document watch below).
+    // `topics_watch` itself is now just the already-spawned guard shared
+    // between however many apps end up declaring the marker.
     let topics_watch: SharedTopicsWatchConfig = Arc::new(TopicsWatchConfig {
-        targets: std::env::var(WATCH_TOPICS_ENV)
-            .ok()
-            .map(|watch_list| {
-                watch_list
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
         spawned: StdMutex::new(HashSet::new()),
     });
-    for directory_namespace in &topics_watch.targets {
-        if let Some(document) = info.doc_namespace.get(directory_namespace) {
-            spawn_topics_watch_once(
-                &store,
-                &endpoint,
-                &docs,
-                &presence_peers,
-                &provider,
-                &topics_watch,
-                directory_namespace,
-                document.read_ticket.clone(),
-            );
-        }
-    }
-    // Opt-in, mirrors BOTTOM_UP_WATCH_TOPICS above: joins a shared "root"
+    // Opt-in: joins a shared "root"
     // document and watches its "apps/" prefix for {namespace, read_ticket,
     // proof} pointers, each proving (via a signature only the app's own
     // write-secret holder could produce) that its publisher held write
@@ -3460,24 +3429,25 @@ async fn handle_apps_directory_entry(
     // No eager spawn_provider_live_sync here - same navigate-triggered-sync
     // reasoning as `handle_directory_entry`'s discovery path: this app's own
     // content sync starts on demand via `ensure_namespace_syncing` when a
-    // local request first hits it. Note this doesn't fully apply if the app
-    // is also a `BOTTOM_UP_WATCH_TOPICS` target - `spawn_topics_watch_once`
-    // below independently imports and `start_sync`s this same namespace
-    // (to read its topics/ prefix) regardless of local request activity, so
-    // such an app's own doc stays permanently synced either way. That's an
-    // existing, separate mechanism this proposal doesn't touch - it's why
-    // the proposal calls topics, not apps, "where nearly all the benefit
-    // is."
-    spawn_topics_watch_once(
-        store,
-        endpoint,
-        docs,
-        presence_peers,
-        provider,
-        topics_watch,
-        &discovered.namespace,
+    // local request first hits it. `check_topics_watch_marker` is a
+    // deliberate, bounded exception: it briefly opens/syncs this app's own
+    // document (independent of any real local request) purely to check for
+    // a self-declared `TOPICS_WATCH_KEY`. If absent, that sync is no
+    // different from any other locally-known-but-idle document and gets
+    // reclaimed by the normal idle sweep; if present, `spawn_topics_watch_once`
+    // takes over and keeps this namespace permanently synced from here on -
+    // the same promise `BOTTOM_UP_WATCH_TOPICS`'s hardcoded per-sidecar list
+    // used to make, now discovered automatically instead.
+    tokio::spawn(check_topics_watch_marker(
+        store.clone(),
+        endpoint.clone(),
+        docs.clone(),
+        presence_peers.clone(),
+        provider.clone(),
+        topics_watch.clone(),
+        discovered.namespace.clone(),
         discovered.read_ticket,
-    );
+    ));
 }
 
 fn index_entry_key(bytes: &[u8]) -> Result<Option<&'static str>> {
@@ -5415,6 +5385,75 @@ async fn write_self_declared_name(docs: &Docs, doc: &iroh_docs::api::Doc, name: 
         .await
         .context("writing self-declared name")?;
     Ok(())
+}
+
+/// Spawned once per newly-discovered app (never for a tombstone or a
+/// repeat of unchanged content - see `handle_apps_directory_entry`'s `seen`
+/// map), independent of that namespace's own on-demand provider live-sync
+/// task. Briefly imports and starts sync on the app's own document just
+/// long enough to check for a self-declared `TOPICS_WATCH_KEY` marker, then
+/// gets out of the way - `docs` multiplexes many concurrent handles onto
+/// the same underlying replica safely, so this doesn't compete with
+/// whatever `ensure_namespace_syncing` does for the same namespace later.
+///
+/// If the marker isn't present, this was a one-time, bounded cost: the doc
+/// this briefly synced is exactly like any other locally-known-but-unused
+/// namespace and gets reclaimed by the normal idle sweep - no different
+/// from a document nobody happens to have browsed yet. If it is present,
+/// `spawn_topics_watch_once` takes over and keeps the namespace
+/// permanently synced from here on, watching its `TOPICS_KEY_PREFIX` for
+/// child documents - the same promise `BOTTOM_UP_WATCH_TOPICS`'s hardcoded,
+/// manually-kept-in-sync-across-every-sidecar namespace list used to make,
+/// now discovered automatically from the app's own content instead.
+///
+/// Deliberately does not attempt to bound how many topics stay
+/// individually synced once discovered - `ensure_namespace_syncing` (spawns
+/// on first local request) and `spawn_namespace_idle_sweep` (reclaims one
+/// after `NAMESPACE_IDLE_TIMEOUT` unused) already give exactly the right
+/// invariant: however many topics are actually in current use, no more, no
+/// less. A hard "only one synced at a time" cap was considered and
+/// rejected: it would tear down a still-open topic the moment a second one
+/// is opened (in another tab, or by another user hitting this same
+/// sidecar), and would thrash on every switch between two topics someone
+/// is legitimately going back and forth between - a real regression with
+/// no resource saving beyond what the idle timeout already provides.
+async fn check_topics_watch_marker(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    presence_peers: SharedPresencePeers,
+    provider: SharedProviderInfo,
+    topics_watch: SharedTopicsWatchConfig,
+    namespace: String,
+    read_ticket: String,
+) {
+    let Ok(ticket) = DocTicket::from_str(&read_ticket) else {
+        return;
+    };
+    let provider_addrs = ticket.nodes.clone();
+    let Ok(doc) = docs.import(ticket).await else {
+        return;
+    };
+    let peers = refreshed_sync_peers(&endpoint, &provider_addrs, Some(&presence_peers)).await;
+    if doc.start_sync(peers).await.is_err() {
+        return;
+    }
+    // A single immediate query would race the sync that `start_sync` just
+    // kicked off and reliably lose - `key_exists_soon` is this project's
+    // own established fix for exactly that (see its doc comment; already
+    // used for app/tss shape detection on every fresh import).
+    if key_exists_soon(&doc, TOPICS_WATCH_KEY).await.unwrap_or(false) {
+        spawn_topics_watch_once(
+            &store,
+            &endpoint,
+            &docs,
+            &presence_peers,
+            &provider,
+            &topics_watch,
+            &namespace,
+            read_ticket,
+        );
+    }
 }
 
 /// Merged create-or-import entry point for `POST /doc?name=&ticket=&listed=&skip_shape_detection=`,
