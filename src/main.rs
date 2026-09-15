@@ -110,6 +110,15 @@ const MAX_HOST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const HOST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HOST_MAX_CONCURRENT_CONNECTIONS: usize = 256;
+// How long download_hash will wait for *any* progress event (not just bytes -
+// a TryProvider/ProviderFailed cycling through candidates counts as alive)
+// before treating a blob fetch as stalled. iroh-blobs' own downloader has no
+// such bound: a fetch whose providers are all unreachable can otherwise sit
+// in its progress stream forever, silently starving whatever task called it
+// (a namespace's own live-sync setup, presence's per-tick merge loop, or an
+// HTTP handler serving content on demand) - see the comment on
+// `pause_presence` for a real, already-documented case of exactly this.
+const ON_DEMAND_STALL_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_APP_COLLECTION_HASH: &str =
     "55fdcd9242b25a2b8ae9943e32407995ba5adffcbd030595f1e7d41009bde0c4";
 const DEFAULT_CKEDITOR_HASH: &str =
@@ -1223,6 +1232,7 @@ async fn hydrate_doc_index_ticket_into(
         .await;
         download_hash(
             store,
+            endpoint,
             &downloader,
             &provider_ids,
             "app.collection",
@@ -1233,6 +1243,7 @@ async fn hydrate_doc_index_ticket_into(
         .await?;
         let app_collection = load_downloaded_collection(
             store,
+            endpoint,
             &downloader,
             &provider_ids,
             "app.collection",
@@ -1257,6 +1268,7 @@ async fn hydrate_doc_index_ticket_into(
             .await;
             download_hash(
                 store,
+                endpoint,
                 &downloader,
                 &provider_ids,
                 name,
@@ -1280,6 +1292,7 @@ async fn hydrate_doc_index_ticket_into(
             {
                 download_hash(
                     store,
+                    endpoint,
                     &downloader,
                     &provider_ids,
                     "ckeditor.js",
@@ -1330,6 +1343,7 @@ async fn hydrate_doc_index_ticket_into(
             .await;
             download_hash(
                 store,
+                endpoint,
                 &downloader,
                 &provider_ids,
                 "pages.collection",
@@ -1340,6 +1354,7 @@ async fn hydrate_doc_index_ticket_into(
             .await?;
             let pages_collection = load_downloaded_collection(
                 store,
+                endpoint,
                 &downloader,
                 &provider_ids,
                 "pages.collection",
@@ -1366,6 +1381,7 @@ async fn hydrate_doc_index_ticket_into(
                 .await;
                 download_hash(
                     store,
+                    endpoint,
                     &downloader,
                     &provider_ids,
                     page_name,
@@ -1375,7 +1391,7 @@ async fn hydrate_doc_index_ticket_into(
                 )
                 .await?;
                 let page_collection = load_downloaded_collection(
-                    store, &downloader, &provider_ids, page_name, *page_hash,
+                    store, endpoint, &downloader, &provider_ids, page_name, *page_hash,
                 )
                 .await
                 .with_context(|| format!("loading {page_name} collection"))?;
@@ -1383,6 +1399,7 @@ async fn hydrate_doc_index_ticket_into(
                     if entry_name == "presentation.html" || entry_name.starts_with("images::") {
                         download_hash(
                             store,
+                            endpoint,
                             &downloader,
                             &provider_ids,
                             &format!("{page_name}/{entry_name}"),
@@ -1400,6 +1417,7 @@ async fn hydrate_doc_index_ticket_into(
 
             download_hash(
                 store,
+                endpoint,
                 &downloader,
                 &provider_ids,
                 "root-page.collection",
@@ -3022,14 +3040,23 @@ async fn sync_provider_doc_index_entry(
     let downloader = store.downloader(endpoint);
     match key {
         "app.collection" => {
-            hydrate_app_collection_hash(store, &downloader, provider_ids, hash, include_editor)
-                .await?;
+            hydrate_app_collection_hash(
+                store,
+                endpoint,
+                &downloader,
+                provider_ids,
+                hash,
+                include_editor,
+            )
+            .await?;
         }
         "root-page.collection" => {
-            hydrate_page_collection_hash(store, &downloader, provider_ids, key, hash).await?;
+            hydrate_page_collection_hash(store, endpoint, &downloader, provider_ids, key, hash)
+                .await?;
         }
         "pages.collection" => {
-            hydrate_pages_collection_hash(store, &downloader, provider_ids, "", hash).await?;
+            hydrate_pages_collection_hash(store, endpoint, &downloader, provider_ids, "", hash)
+                .await?;
         }
         _ => {}
     }
@@ -3655,6 +3682,7 @@ fn index_entry_key(bytes: &[u8]) -> Result<Option<&'static str>> {
 
 async fn hydrate_app_collection_hash(
     store: &FsStore,
+    endpoint: &Endpoint,
     downloader: &iroh_blobs::api::downloader::Downloader,
     provider_ids: &[iroh::EndpointId],
     hash: Hash,
@@ -3662,6 +3690,7 @@ async fn hydrate_app_collection_hash(
 ) -> Result<()> {
     download_hash(
         store,
+        endpoint,
         downloader,
         provider_ids,
         "app.collection",
@@ -3671,7 +3700,8 @@ async fn hydrate_app_collection_hash(
     )
     .await?;
     let app_collection =
-        load_downloaded_collection(store, downloader, provider_ids, "app.collection", hash).await?;
+        load_downloaded_collection(store, endpoint, downloader, provider_ids, "app.collection", hash)
+            .await?;
     // "index.html"/"styles.css"/"client.js" is tss's own naming convention,
     // not a requirement - other apps (e.g. chat) are free to name their
     // assets however their own index.html references them (see
@@ -3684,6 +3714,7 @@ async fn hydrate_app_collection_hash(
         };
         download_hash(
             store,
+            endpoint,
             downloader,
             provider_ids,
             name,
@@ -3700,6 +3731,7 @@ async fn hydrate_app_collection_hash(
         {
             download_hash(
                 store,
+                endpoint,
                 downloader,
                 provider_ids,
                 "ckeditor.js",
@@ -3715,6 +3747,7 @@ async fn hydrate_app_collection_hash(
 
 async fn hydrate_page_collection_hash(
     store: &FsStore,
+    endpoint: &Endpoint,
     downloader: &iroh_blobs::api::downloader::Downloader,
     provider_ids: &[iroh::EndpointId],
     label: &str,
@@ -3722,6 +3755,7 @@ async fn hydrate_page_collection_hash(
 ) -> Result<usize> {
     download_hash(
         store,
+        endpoint,
         downloader,
         provider_ids,
         label,
@@ -3730,14 +3764,16 @@ async fn hydrate_page_collection_hash(
         BlobFormat::HashSeq,
     )
     .await?;
-    let page_collection = load_downloaded_collection(store, downloader, provider_ids, label, hash)
-        .await
-        .with_context(|| format!("loading {label} collection"))?;
+    let page_collection =
+        load_downloaded_collection(store, endpoint, downloader, provider_ids, label, hash)
+            .await
+            .with_context(|| format!("loading {label} collection"))?;
     let mut asset_count = 0usize;
     for (entry_name, entry_hash) in collection_entries(&page_collection) {
         if entry_name == "presentation.html" || entry_name.starts_with("images::") {
             download_hash(
                 store,
+                endpoint,
                 downloader,
                 provider_ids,
                 &format!("{label}/{entry_name}"),
@@ -3756,6 +3792,7 @@ async fn hydrate_page_collection_hash(
 
 async fn hydrate_pages_collection_hash(
     store: &FsStore,
+    endpoint: &Endpoint,
     downloader: &iroh_blobs::api::downloader::Downloader,
     provider_ids: &[iroh::EndpointId],
     old_pages_hash: &str,
@@ -3763,6 +3800,7 @@ async fn hydrate_pages_collection_hash(
 ) -> Result<(usize, usize)> {
     download_hash(
         store,
+        endpoint,
         downloader,
         provider_ids,
         "pages.collection",
@@ -3773,6 +3811,7 @@ async fn hydrate_pages_collection_hash(
     .await?;
     let new_pages_collection = load_downloaded_collection(
         store,
+        endpoint,
         downloader,
         provider_ids,
         "pages.collection",
@@ -3803,9 +3842,15 @@ async fn hydrate_pages_collection_hash(
             }
             continue;
         }
-        let page_asset_count =
-            hydrate_page_collection_hash(store, downloader, provider_ids, page_name, *page_hash)
-                .await?;
+        let page_asset_count = hydrate_page_collection_hash(
+            store,
+            endpoint,
+            downloader,
+            provider_ids,
+            page_name,
+            *page_hash,
+        )
+        .await?;
         asset_count += page_asset_count;
     }
     Ok((page_entries.len(), asset_count))
@@ -3886,30 +3931,24 @@ async fn nudge_doc_sync(doc: &iroh_docs::api::Doc) {
     }
 }
 
-async fn download_hash(
-    store: &FsStore,
+enum DownloadOutcome {
+    Completed,
+    Stalled,
+}
+
+/// Consumes one download attempt's progress stream, treating a gap of
+/// `ON_DEMAND_STALL_TIMEOUT` with no event at all (not just no byte progress -
+/// a TryProvider/ProviderFailed cycle counts as alive) as a stall rather than
+/// letting `stream.next()` sit unbounded, which is what let a single
+/// unreachable-provider fetch block its caller forever (see
+/// `ON_DEMAND_STALL_TIMEOUT`'s own comment).
+async fn run_download_attempt(
     downloader: &iroh_blobs::api::downloader::Downloader,
     provider_ids: &[iroh::EndpointId],
     label: &str,
     hash: Hash,
     request_format: BlobFormat,
-    tag_format: BlobFormat,
-) -> Result<()> {
-    if store.get_bytes(hash).await.is_ok() {
-        record_blob_already_local();
-        store
-            .tags()
-            .create(HashAndFormat {
-                hash,
-                format: tag_format,
-            })
-            .await
-            .with_context(|| format!("tagging local {label}"))?;
-        println!("      {label}: already local {hash}");
-        return Ok(());
-    }
-    println!("      {label}: fetching {hash}");
-    let started = Instant::now();
+) -> Result<DownloadOutcome> {
     let progress = downloader.download(
         HashAndFormat {
             hash,
@@ -3922,7 +3961,12 @@ async fn download_hash(
         .await
         .with_context(|| format!("starting download for {label}"))?;
     let mut last_reported = 0u64;
-    while let Some(item) = stream.next().await {
+    loop {
+        let item = match tokio::time::timeout(ON_DEMAND_STALL_TIMEOUT, stream.next()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => return Ok(DownloadOutcome::Completed),
+            Err(_) => return Ok(DownloadOutcome::Stalled),
+        };
         match item {
             DownloadProgressItem::Progress(bytes) => {
                 if bytes.saturating_sub(last_reported) >= 256 * 1024 {
@@ -3946,6 +3990,60 @@ async fn download_hash(
             DownloadProgressItem::Error(error) => {
                 record_blob_download_failure();
                 return Err(anyhow::anyhow!(error)).with_context(|| format!("downloading {label}"));
+            }
+        }
+    }
+}
+
+async fn download_hash(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    downloader: &iroh_blobs::api::downloader::Downloader,
+    provider_ids: &[iroh::EndpointId],
+    label: &str,
+    hash: Hash,
+    request_format: BlobFormat,
+    tag_format: BlobFormat,
+) -> Result<()> {
+    if store.get_bytes(hash).await.is_ok() {
+        record_blob_already_local();
+        store
+            .tags()
+            .create(HashAndFormat {
+                hash,
+                format: tag_format,
+            })
+            .await
+            .with_context(|| format!("tagging local {label}"))?;
+        println!("      {label}: already local {hash}");
+        return Ok(());
+    }
+    println!("      {label}: fetching {hash}");
+    let started = Instant::now();
+    // One forced re-dial on a stall, then one retry - deliberately not a
+    // general backoff/retry policy yet. This is testing a single hypothesis
+    // (a stale connection pool, not a genuinely dead peer, is why on-demand
+    // fetches wedge forever - see the still-open theory in this project's own
+    // blob-download-stuck-state history) in isolation, before layering on
+    // presence-derived provider refresh or anything else.
+    let mut redialed = false;
+    loop {
+        match run_download_attempt(downloader, provider_ids, label, hash, request_format).await? {
+            DownloadOutcome::Completed => break,
+            DownloadOutcome::Stalled if !redialed => {
+                eprintln!(
+                    "      {label}: no progress for {}s fetching {hash}, forcing a fresh dial to known providers",
+                    ON_DEMAND_STALL_TIMEOUT.as_secs()
+                );
+                let addrs: Vec<EndpointAddr> =
+                    provider_ids.iter().map(|id| EndpointAddr::new(*id)).collect();
+                refreshed_sync_peers(endpoint, &addrs, None).await;
+                redialed = true;
+            }
+            DownloadOutcome::Stalled => {
+                anyhow::bail!(
+                    "on-demand fetch for {label} ({hash}) stalled again after a forced re-dial"
+                );
             }
         }
     }
@@ -4003,6 +4101,7 @@ async fn ensure_local(
     let downloader = store.downloader(endpoint);
     download_hash(
         store,
+        endpoint,
         &downloader,
         &remote_provider_ids,
         "on-demand",
@@ -4015,6 +4114,7 @@ async fn ensure_local(
 
 async fn load_downloaded_collection(
     store: &FsStore,
+    endpoint: &Endpoint,
     downloader: &iroh_blobs::api::downloader::Downloader,
     provider_ids: &[iroh::EndpointId],
     label: &str,
@@ -4033,6 +4133,7 @@ async fn load_downloaded_collection(
         .with_context(|| format!("{label} collection hash sequence is empty"))?;
     download_hash(
         store,
+        endpoint,
         downloader,
         provider_ids,
         &format!("{label}/metadata"),
