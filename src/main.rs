@@ -4910,6 +4910,18 @@ startBtn.addEventListener('click', async () => {
   }
 });
 
+// Tenki's preview URL can briefly 502/404 right after it first appears -
+// GetSession/ExposePort succeeding doesn't guarantee the edge route has
+// finished propagating yet (confirmed live during design; the server-side
+// status poll already tolerates this, but the very first iframe load here
+// does not unless retried). Cross-origin restrictions mean this page can't
+// tell whether the iframe actually rendered the app or an error page, so
+// instead of detecting success, just keep reloading it (with a cache-bust
+// param, since setting .src to an unchanged string is a no-op) for the
+// first several ticks after the preview URL appears, then leave it alone.
+let previewLoadAttempts = 0;
+const MAX_PREVIEW_LOAD_ATTEMPTS = 10;
+
 async function poll(id) {
   let statusText, j = null;
   try {
@@ -4925,9 +4937,10 @@ async function poll(id) {
   }
   document.getElementById('status').textContent = statusText;
   const preview = document.getElementById('preview');
-  if (j && j.preview_url && preview.hidden) {
-    preview.src = j.preview_url;
+  if (j && j.preview_url && previewLoadAttempts < MAX_PREVIEW_LOAD_ATTEMPTS) {
     preview.hidden = false;
+    preview.src = j.preview_url + '?retry=' + previewLoadAttempts;
+    previewLoadAttempts++;
   }
   if (j && (j.status === 'published' || j.status === 'budget_exhausted')) {
     document.getElementById('status').textContent = statusText + ' - reload the home page to see it under Imported';
