@@ -4656,7 +4656,7 @@ async fn run_create_app_session(
     // fix for a chassis crash mid-session (see TENKI_SESSION_MAX_LIFETIME,
     // enforced cooperatively above rather than via a cancelling timeout,
     // precisely so this cleanup still runs on expiry).
-    if let Err(error) = tenki_call(
+    match tenki_call(
         &http,
         &config.api_key,
         "TerminateSession",
@@ -4664,9 +4664,12 @@ async fn run_create_app_session(
     )
     .await
     {
-        eprintln!(
+        Ok(_) => println!(
+            "create-app session {session_id}: terminated Tenki session {tenki_session_id}"
+        ),
+        Err(error) => eprintln!(
             "create-app session {session_id}: failed to terminate Tenki session {tenki_session_id}: {error:?}"
-        );
+        ),
     }
 
     result
@@ -4850,6 +4853,10 @@ async fn run_create_app_session_inner(
         .await
         .context("getting default author")?;
     set_collection_hash(store, &app_doc, author, "app.collection", app_hash).await?;
+    println!(
+        "create-app session {session_id}: published as {} ({}) - closing Tenki session {tenki_session_id}",
+        doc.name, doc.namespace
+    );
 
     update_create_app_session(session, |s| {
         s.status = if final_harness_status == "budget_exhausted" {
