@@ -13,6 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use iroh::{
@@ -60,6 +61,29 @@ const PATH_PREFIX_ENV: &str = "BOTTOM_UP_PATH_PREFIX";
 const ROOT_TICKET_ENV: &str = "BOTTOM_UP_ROOT_TICKET";
 const SLEEP_AWARE_SYNC_ENV: &str = "BOTTOM_UP_SLEEP_AWARE_SYNC";
 const IDLE_SYNC_TIMEOUT_ENV: &str = "BOTTOM_UP_IDLE_SYNC_TIMEOUT";
+// "Create app" via an ephemeral Tenki (https://tenki.cloud) sandbox agent -
+// see the design plan for the full transport-split rationale. Every secret
+// here is file-based (env var holds a path, not the value), extending the
+// existing IROH_SERVICES_API_KEY_FILE convention to credentials that, unlike
+// that one, aren't per-sidecar-provisioned.
+const TENKI_API_KEY_FILE_ENV: &str = "BOTTOM_UP_TENKI_API_KEY_FILE";
+const TENKI_ANTHROPIC_KEY_FILE_ENV: &str = "BOTTOM_UP_TENKI_ANTHROPIC_KEY_FILE";
+const TENKI_GITHUB_TOKEN_FILE_ENV: &str = "BOTTOM_UP_TENKI_GITHUB_TOKEN_FILE";
+const TENKI_BUDGET_USD_ENV: &str = "BOTTOM_UP_TENKI_BUDGET_USD";
+const TENKI_MODEL_ENV: &str = "BOTTOM_UP_TENKI_MODEL";
+const TENKI_POLL_INTERVAL_SECS_ENV: &str = "BOTTOM_UP_TENKI_POLL_INTERVAL_SECS";
+const TENKI_HARNESS_REPO_URL_ENV: &str = "BOTTOM_UP_TENKI_HARNESS_REPO_URL";
+const TENKI_DEFAULT_BUDGET_USD: f64 = 1.00;
+const TENKI_DEFAULT_MODEL: &str = "claude-sonnet-5";
+const TENKI_DEFAULT_POLL_INTERVAL_SECS: u64 = 3;
+const TENKI_DEFAULT_HARNESS_REPO_URL: &str = "https://github.com/brianebert/app_creator.git";
+const TENKI_API_BASE: &str = "https://api.tenki.cloud/tenki.sandbox.v1.SandboxService";
+// Hard safety-net cap against runaway billing if chassis itself crashes
+// mid-session - enforced cooperatively inside run_create_app_session_inner's
+// own polling loops, not via an external cancelling timeout, so the
+// guaranteed TerminateSession cleanup in run_create_app_session still runs
+// on expiry rather than being dropped mid-flight.
+const TENKI_SESSION_MAX_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const CLAMSHELL_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const APPS_KEY_PREFIX: &str = "apps/";
 /// A well-known doc key, alongside `app.collection`/`root-page.collection`/
@@ -674,6 +698,29 @@ async fn build_app_collection_from_dir(store: &FsStore, source_dir: &Path) -> Re
     println!("app collection hash: {app_hash}");
     verify_collection(store, app_hash, "app").await?;
     Ok(())
+}
+
+/// Like `build_app_collection_from_dir`, but takes already-in-memory files
+/// (pulled from a Tenki sandbox's harness via its own `/export` endpoint -
+/// see `run_create_app_session_inner`) rather than reading a fixed
+/// four-file set off disk, and requires only `index.html` - a generated
+/// app has no `ckeditor.js` (that's tss-specific) and may not need
+/// `styles.css`/`client.js` at all. Operates on the already-open `store`
+/// the HTTP server holds rather than opening a second standalone
+/// store/endpoint the way the CLI path does.
+async fn build_app_collection_from_files(
+    store: &FsStore,
+    files: Vec<(String, Vec<u8>)>,
+) -> Result<Hash> {
+    if !files.iter().any(|(name, _)| name == "index.html") {
+        anyhow::bail!("generated app has no index.html");
+    }
+    let mut collection = Collection::default();
+    for (name, bytes) in files {
+        let hash = add_raw_blob(store, Bytes::from(bytes), &name).await?;
+        collection.push(name, hash);
+    }
+    store_collection_hash(store, collection, "create-app").await
 }
 
 async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<()> {
@@ -4275,6 +4322,625 @@ async fn serve_empty_host_until_ctrl_c(
     Ok(())
 }
 
+// ---------------------------------------------------------------------
+// Create app via an ephemeral Tenki sandbox agent
+// ---------------------------------------------------------------------
+//
+// A user clicks "Create app"; chassis launches a Tenki
+// (https://tenki.cloud) sandbox that clones a small chat-driven agent
+// harness (github.com/brianebert/app_creator, private) and starts it
+// automatically at boot via CreateSession's own runtime.start - no Tenki
+// file-write/exec call is ever made, since those 404 over the plain-JSON
+// transport this client uses (confirmed live during design; ExposePort,
+// CreatePreviewUrl, and every session/template/volume lifecycle call do
+// work over it). Chassis then polls the harness's own exposed HTTP
+// server - never a Tenki call - until the user publishes or the budget
+// runs out, pulls the finished files via the harness's `/export`
+// endpoint, and publishes them as an ordinary chassis app.
+
+fn read_tenki_secret_file(env_var: &str) -> Result<String> {
+    let path = std::env::var_os(env_var)
+        .with_context(|| format!("{env_var} not set; create-app is disabled"))?;
+    let contents = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading {env_var} ({})", Path::new(&path).display()))?;
+    let trimmed = contents.trim().to_string();
+    if trimmed.is_empty() {
+        anyhow::bail!("{env_var} points to an empty file");
+    }
+    Ok(trimmed)
+}
+
+struct TenkiConfig {
+    api_key: String,
+    anthropic_key: String,
+    github_token: String,
+    budget_usd: f64,
+    model: String,
+    poll_interval: Duration,
+    harness_repo_url: String,
+}
+
+fn load_tenki_config() -> Result<TenkiConfig> {
+    Ok(TenkiConfig {
+        api_key: read_tenki_secret_file(TENKI_API_KEY_FILE_ENV)?,
+        anthropic_key: read_tenki_secret_file(TENKI_ANTHROPIC_KEY_FILE_ENV)?,
+        github_token: read_tenki_secret_file(TENKI_GITHUB_TOKEN_FILE_ENV)?,
+        budget_usd: std::env::var(TENKI_BUDGET_USD_ENV)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(TENKI_DEFAULT_BUDGET_USD),
+        model: std::env::var(TENKI_MODEL_ENV).unwrap_or_else(|_| TENKI_DEFAULT_MODEL.to_string()),
+        poll_interval: std::env::var(TENKI_POLL_INTERVAL_SECS_ENV)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::from_secs(TENKI_DEFAULT_POLL_INTERVAL_SECS)),
+        harness_repo_url: std::env::var(TENKI_HARNESS_REPO_URL_ENV)
+            .unwrap_or_else(|_| TENKI_DEFAULT_HARNESS_REPO_URL.to_string()),
+    })
+}
+
+/// Posts plain Connect-JSON to one Tenki `SandboxService` method - confirmed
+/// live this session as sufficient for every call this feature needs
+/// (`WhoAmI`, `CreateSession` including `clone_repo_url` + `runtime.start` +
+/// `env`, `GetSession`, `ExposePort`, `CreatePreviewUrl`, `DeletePreviewUrl`,
+/// `TerminateSession`). Deliberately `serde_json::Value` in/out rather than
+/// strict structs: Tenki's responses are `camelCase` while request fields
+/// were confirmed working in `snake_case` (protojson's unmarshaler accepts
+/// both), so strict structs would need per-direction renaming for little
+/// benefit at this scale.
+async fn tenki_call(
+    http: &reqwest::Client,
+    api_key: &str,
+    method: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let url = format!("{TENKI_API_BASE}/{method}");
+    let response = http
+        .post(&url)
+        .bearer_auth(api_key)
+        .header("Connect-Protocol-Version", "1")
+        .json(body)
+        .send()
+        .await
+        .with_context(|| format!("calling Tenki {method}"))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .with_context(|| format!("reading Tenki {method} response"))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("parsing Tenki {method} response: {text}"))?;
+    if !status.is_success() {
+        let message = value
+            .get("message")
+            .and_then(|value| value.as_str())
+            .unwrap_or(text.as_str());
+        anyhow::bail!("Tenki {method} failed ({status}): {message}");
+    }
+    Ok(value)
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum CreateAppStatus {
+    Launching,
+    Ready,
+    Publishing,
+    Published,
+    BudgetExhausted,
+    Failed,
+}
+
+#[derive(Clone, Serialize)]
+struct CreateAppSession {
+    status: CreateAppStatus,
+    preview_url: Option<String>,
+    namespace: Option<String>,
+    name: Option<String>,
+    error: Option<String>,
+}
+
+static CREATE_APP_SESSIONS: OnceLock<StdMutex<HashMap<String, Arc<StdMutex<CreateAppSession>>>>> =
+    OnceLock::new();
+
+fn create_app_sessions() -> &'static StdMutex<HashMap<String, Arc<StdMutex<CreateAppSession>>>> {
+    CREATE_APP_SESSIONS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn update_create_app_session(
+    session: &Arc<StdMutex<CreateAppSession>>,
+    f: impl FnOnce(&mut CreateAppSession),
+) {
+    f(&mut session.lock().expect("create-app session lock poisoned"));
+}
+
+static CREATE_APP_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn mint_create_app_session_id() -> String {
+    let counter = CREATE_APP_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{nanos:x}-{counter:x}")
+}
+
+#[derive(Deserialize)]
+struct CreateAppRequest {
+    #[serde(default)]
+    agree_to_pay: bool,
+}
+
+#[derive(Serialize)]
+struct CreateAppStartResponse {
+    session_id: String,
+}
+
+async fn handle_start_create_app(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    gossip: Gossip,
+    presence_peers: SharedPresencePeers,
+    provider: SharedProviderInfo,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    let request: CreateAppRequest =
+        serde_json::from_slice(body).context("parsing create-app request")?;
+    // This one check *is* the stub payment gate - the future real-payment
+    // integration point.
+    if !request.agree_to_pay {
+        anyhow::bail!("payment checkbox must be checked");
+    }
+    let config = load_tenki_config()?;
+
+    let session_id = mint_create_app_session_id();
+    let session = Arc::new(StdMutex::new(CreateAppSession {
+        status: CreateAppStatus::Launching,
+        preview_url: None,
+        namespace: None,
+        name: None,
+        error: None,
+    }));
+    create_app_sessions()
+        .lock()
+        .expect("create-app session registry lock poisoned")
+        .insert(session_id.clone(), session.clone());
+
+    tokio::spawn(supervise_create_app_session(
+        store,
+        endpoint,
+        docs,
+        gossip,
+        presence_peers,
+        provider,
+        config,
+        session_id.clone(),
+        session,
+    ));
+
+    serde_json::to_vec(&CreateAppStartResponse { session_id })
+        .context("encoding create-app response")
+}
+
+fn create_app_status_json(session_id: &str) -> Result<Vec<u8>> {
+    let sessions = create_app_sessions()
+        .lock()
+        .expect("create-app session registry lock poisoned");
+    let session = sessions
+        .get(session_id)
+        .context("unknown create-app session id")?;
+    let snapshot = session
+        .lock()
+        .expect("create-app session lock poisoned")
+        .clone();
+    serde_json::to_vec(&snapshot).context("encoding create-app status")
+}
+
+async fn supervise_create_app_session(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    gossip: Gossip,
+    presence_peers: SharedPresencePeers,
+    provider: SharedProviderInfo,
+    config: TenkiConfig,
+    session_id: String,
+    session: Arc<StdMutex<CreateAppSession>>,
+) {
+    if let Err(error) = run_create_app_session(
+        &store,
+        &endpoint,
+        &docs,
+        &gossip,
+        &presence_peers,
+        &provider,
+        &config,
+        &session_id,
+        &session,
+    )
+    .await
+    {
+        eprintln!("create-app session {session_id} failed: {error:?}");
+        update_create_app_session(&session, |s| {
+            s.status = CreateAppStatus::Failed;
+            s.error = Some(format!("{error:?}"));
+        });
+    }
+}
+
+async fn run_create_app_session(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
+    provider: &SharedProviderInfo,
+    config: &TenkiConfig,
+    session_id: &str,
+    session: &Arc<StdMutex<CreateAppSession>>,
+) -> Result<()> {
+    let http = reqwest::Client::new();
+    let deadline = Instant::now() + TENKI_SESSION_MAX_LIFETIME;
+
+    let who = tenki_call(&http, &config.api_key, "WhoAmI", &serde_json::json!({})).await?;
+    let owner_id = who
+        .get("ownerId")
+        .and_then(|value| value.as_str())
+        .context("Tenki WhoAmI response missing ownerId")?
+        .to_string();
+
+    // owner_type "WORKSPACE" (what WhoAmI itself reports) is rejected by
+    // CreateSession - "USER"/"SERVICE" are the only accepted values, even
+    // when the id supplied is actually a workspace id. Confirmed live.
+    let create_body = serde_json::json!({
+        "owner_id": owner_id,
+        "owner_type": "USER",
+        "cpu_cores": 1,
+        "memory_mb": 1024,
+        "allow_inbound": true,
+        "allow_outbound": true,
+        "clone_repo_url": config.harness_repo_url,
+        "env": {
+            "ANTHROPIC_API_KEY": config.anthropic_key,
+            "BUDGET_USD": config.budget_usd.to_string(),
+            "MODEL": config.model,
+            "PORT": "8080",
+            // Replicates what the Python SDK's github_token convenience
+            // parameter does internally - github_token itself is not a
+            // real CreateSessionRequest field (confirmed by reading the
+            // SDK's request builder). Unverified: whether this actually
+            // authenticates the clone against a private repo.
+            "GH_TOKEN": config.github_token,
+            "GIT_TOKEN": config.github_token,
+        },
+        "runtime": {
+            "start": {
+                // A clone lands in ~/repo (never a directory named after
+                // the source repo) while the command's own cwd stays
+                // ~ - confirmed live - hence the "cd repo". pip
+                // availability in the base image is assumed, not yet
+                // confirmed.
+                "command": "cd repo && python3 -m pip install -r requirements.txt -q && python3 harness.py",
+                "run_at": "boot",
+            }
+        },
+    });
+    let created = tenki_call(&http, &config.api_key, "CreateSession", &create_body).await?;
+    let tenki_session_id = created
+        .get("session")
+        .and_then(|value| value.get("id"))
+        .and_then(|value| value.as_str())
+        .context("Tenki CreateSession response missing session.id")?
+        .to_string();
+
+    let result = run_create_app_session_inner(
+        &http,
+        store,
+        endpoint,
+        docs,
+        gossip,
+        presence_peers,
+        provider,
+        config,
+        session_id,
+        session,
+        &tenki_session_id,
+        deadline,
+    )
+    .await;
+
+    // Always attempt to close the Tenki session, regardless of how the
+    // inner logic ended - the safety net against runaway billing, not a
+    // fix for a chassis crash mid-session (see TENKI_SESSION_MAX_LIFETIME,
+    // enforced cooperatively above rather than via a cancelling timeout,
+    // precisely so this cleanup still runs on expiry).
+    if let Err(error) = tenki_call(
+        &http,
+        &config.api_key,
+        "TerminateSession",
+        &serde_json::json!({"session_id": tenki_session_id}),
+    )
+    .await
+    {
+        eprintln!(
+            "create-app session {session_id}: failed to terminate Tenki session {tenki_session_id}: {error:?}"
+        );
+    }
+
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_create_app_session_inner(
+    http: &reqwest::Client,
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
+    provider: &SharedProviderInfo,
+    config: &TenkiConfig,
+    session_id: &str,
+    session: &Arc<StdMutex<CreateAppSession>>,
+    tenki_session_id: &str,
+    deadline: Instant,
+) -> Result<()> {
+    // Wait for the runtime to actually be ready before exposing its port -
+    // calling ExposePort any earlier silently registers a route that 404s
+    // forever afterward, even once the session does become ready
+    // (confirmed live during design).
+    loop {
+        if Instant::now() >= deadline {
+            anyhow::bail!("session exceeded its max lifetime while booting");
+        }
+        let snapshot = tenki_call(
+            http,
+            &config.api_key,
+            "GetSession",
+            &serde_json::json!({"session_id": tenki_session_id}),
+        )
+        .await?;
+        let runtime_state = snapshot
+            .get("session")
+            .and_then(|value| value.get("runtimeState"))
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        if runtime_state == "TEMPLATE_RUNTIME_STATE_READY" {
+            break;
+        }
+        tokio::time::sleep(config.poll_interval).await;
+    }
+
+    let exposed = tenki_call(
+        http,
+        &config.api_key,
+        "ExposePort",
+        &serde_json::json!({"session_id": tenki_session_id, "port": 8080}),
+    )
+    .await?;
+    let preview_url = exposed
+        .get("previewUrl")
+        .and_then(|value| value.as_str())
+        .context("Tenki ExposePort response missing previewUrl")?
+        .to_string();
+
+    update_create_app_session(session, |s| {
+        s.status = CreateAppStatus::Ready;
+        s.preview_url = Some(preview_url.clone());
+    });
+
+    // Poll the harness's OWN /status endpoint - never a Tenki call - until
+    // the user publishes or the budget runs out. Tolerates a bounded run of
+    // failures right after ExposePort: confirmed live that Tenki's preview
+    // URL can 404 (or return a body that isn't even valid JSON) for a few
+    // seconds after GetSession already reports the runtime READY and
+    // ExposePort has already succeeded - the edge route evidently needs a
+    // moment to actually propagate. A real, persistent problem still
+    // surfaces - just after MAX_CONSECUTIVE_POLL_FAILURES failed attempts
+    // in a row, not on the first one.
+    const MAX_CONSECUTIVE_POLL_FAILURES: u32 = 20;
+    let mut consecutive_poll_failures = 0u32;
+    let final_harness_status = loop {
+        if Instant::now() >= deadline {
+            anyhow::bail!("session exceeded its max lifetime while building");
+        }
+        tokio::time::sleep(config.poll_interval).await;
+
+        let response = match http.get(format!("{preview_url}/status")).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                consecutive_poll_failures += 1;
+                if consecutive_poll_failures >= MAX_CONSECUTIVE_POLL_FAILURES {
+                    return Err(error).context("polling harness status");
+                }
+                continue;
+            }
+        };
+        if !response.status().is_success() {
+            consecutive_poll_failures += 1;
+            if consecutive_poll_failures >= MAX_CONSECUTIVE_POLL_FAILURES {
+                anyhow::bail!(
+                    "harness status endpoint kept failing (last: HTTP {})",
+                    response.status()
+                );
+            }
+            continue;
+        }
+        let status: serde_json::Value = match response.json().await {
+            Ok(value) => value,
+            Err(_) => {
+                consecutive_poll_failures += 1;
+                if consecutive_poll_failures >= MAX_CONSECUTIVE_POLL_FAILURES {
+                    anyhow::bail!("harness status endpoint kept returning unparseable responses");
+                }
+                continue;
+            }
+        };
+        consecutive_poll_failures = 0;
+
+        let harness_status = status
+            .get("status")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if harness_status == "published" || harness_status == "budget_exhausted" {
+            break harness_status;
+        }
+    };
+
+    update_create_app_session(session, |s| {
+        s.status = CreateAppStatus::Publishing;
+    });
+
+    let export: serde_json::Value = http
+        .get(format!("{preview_url}/export"))
+        .send()
+        .await
+        .context("fetching harness export")?
+        .json()
+        .await
+        .context("parsing harness export response")?;
+    let files: Vec<(String, Vec<u8>)> = export
+        .get("files")
+        .and_then(|value| value.as_array())
+        .context("harness export response missing files array")?
+        .iter()
+        .map(|entry| -> Result<(String, Vec<u8>)> {
+            let path = entry
+                .get("path")
+                .and_then(|value| value.as_str())
+                .context("export file entry missing path")?
+                .to_string();
+            let content_base64 = entry
+                .get("content_base64")
+                .and_then(|value| value.as_str())
+                .context("export file entry missing content_base64")?;
+            let bytes = BASE64_STANDARD
+                .decode(content_base64)
+                .context("decoding exported file")?;
+            Ok((path, bytes))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let app_hash = build_app_collection_from_files(store, files).await?;
+
+    let doc_response = handle_doc_request(
+        store,
+        endpoint,
+        docs,
+        gossip,
+        presence_peers,
+        provider,
+        &format!("name={session_id}"),
+    )
+    .await
+    .context("creating chassis document for generated app")?;
+    let doc: DocResponse =
+        serde_json::from_slice(&doc_response).context("parsing chassis document response")?;
+    let namespace =
+        iroh_docs::NamespaceId::from_str(&doc.namespace).context("parsing new app namespace")?;
+    let app_doc = docs
+        .open(namespace)
+        .await?
+        .context("newly created document is not local")?;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+    set_collection_hash(store, &app_doc, author, "app.collection", app_hash).await?;
+
+    update_create_app_session(session, |s| {
+        s.status = if final_harness_status == "budget_exhausted" {
+            CreateAppStatus::BudgetExhausted
+        } else {
+            CreateAppStatus::Published
+        };
+        s.namespace = Some(doc.namespace.clone());
+        s.name = Some(doc.name.clone());
+    });
+
+    Ok(())
+}
+
+const CREATE_APP_PAGE: &str = r#"<!doctype html>
+<title>Create app</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 3rem auto; padding: 0 1rem; }
+  #status-line { color: #666; font-size: 14px; margin-top: 1rem; }
+  #preview { width: 100%; height: 70vh; border: 1px solid #ccc; margin-top: 1rem; }
+  button { padding: 8px 16px; }
+</style>
+<h1>Create app</h1>
+<div id="form">
+  <label><input type="checkbox" id="agree"> I pay $1</label>
+  <p><button id="start">Start</button></p>
+</div>
+<div id="working" hidden>
+  <div id="status-line">status: <span id="status">launching</span></div>
+  <iframe id="preview" hidden></iframe>
+</div>
+<script>
+const startBtn = document.getElementById('start');
+startBtn.addEventListener('click', async () => {
+  if (!document.getElementById('agree').checked) {
+    alert('Check the box first.');
+    return;
+  }
+  startBtn.disabled = true;
+  try {
+    const r = await fetch('/create-app', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({agree_to_pay: true}),
+    });
+    if (!r.ok) {
+      alert(await r.text());
+      startBtn.disabled = false;
+      return;
+    }
+    const j = await r.json();
+    document.getElementById('form').hidden = true;
+    document.getElementById('working').hidden = false;
+    poll(j.session_id);
+  } catch (err) {
+    alert(String(err));
+    startBtn.disabled = false;
+  }
+});
+
+async function poll(id) {
+  let statusText, j = null;
+  try {
+    const r = await fetch('/create-app/' + id + '/status');
+    if (!r.ok) {
+      statusText = 'error: ' + await r.text();
+    } else {
+      j = await r.json();
+      statusText = j.status + (j.error ? (' - ' + j.error) : '');
+    }
+  } catch (err) {
+    statusText = 'error checking status: ' + err;
+  }
+  document.getElementById('status').textContent = statusText;
+  const preview = document.getElementById('preview');
+  if (j && j.preview_url && preview.hidden) {
+    preview.src = j.preview_url;
+    preview.hidden = false;
+  }
+  if (j && (j.status === 'published' || j.status === 'budget_exhausted')) {
+    document.getElementById('status').textContent = statusText + ' - reload the home page to see it under Imported';
+    return;
+  }
+  if (j && j.status === 'failed') {
+    return;
+  }
+  setTimeout(() => poll(id), 3000);
+}
+</script>
+"#;
+
 async fn handle_empty_host_request(
     store: FsStore,
     provider: SharedProviderInfo,
@@ -4354,17 +5020,70 @@ async fn handle_empty_host_request(
         .await;
     }
 
-    // Placeholder for the eventual from-scratch app creation flow (as
-    // opposed to importing an existing app's ticket, which the landing
-    // page's "import app" button already handles).
+    // The from-scratch app creation flow (as opposed to importing an
+    // existing app's ticket, which the landing page's "import app" button
+    // already handles) - see the design plan for the full Tenki sandbox
+    // architecture this drives.
     if (method == "GET" || method == "HEAD") && path == "/create-app" {
         return write_async_http_response(
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
-            b"<!doctype html><title>Create app</title><p>Coming soon!</p>",
+            CREATE_APP_PAGE.as_bytes(),
         )
         .await;
+    }
+
+    if method == "POST" && path == "/create-app" {
+        let response = handle_start_create_app(
+            store.clone(),
+            endpoint.clone(),
+            docs.clone(),
+            gossip.clone(),
+            presence_peers.clone(),
+            provider.clone(),
+            &body,
+        )
+        .await;
+        return match response {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+
+    if (method == "GET" || method == "HEAD") && path.starts_with("/create-app/") {
+        if let Some(session_id) = path
+            .strip_prefix("/create-app/")
+            .and_then(|rest| rest.strip_suffix("/status"))
+        {
+            return match create_app_status_json(session_id) {
+                Ok(body) => {
+                    write_async_http_response(&mut stream, "200 OK", "application/json", &body)
+                        .await
+                }
+                Err(error) => {
+                    let body = format!("{}\n", error);
+                    write_async_http_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "text/plain; charset=utf-8",
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+            };
+        }
     }
 
     if (method == "GET" || method == "HEAD") && path == "/" {
@@ -5635,7 +6354,7 @@ fn resolve_document_name(provider: &ProviderInfo, name: &str) -> Result<String> 
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct DocResponse {
     /// Together with the fields below, this is a self-contained "app
     /// ticket" - the same shape `GET /ticket` returns later for anything
