@@ -5283,6 +5283,28 @@ async fn handle_empty_host_request(
                 }
             };
         }
+        if let Some(namespace) = path
+            .strip_prefix("/imports/")
+            .and_then(|rest| rest.strip_suffix("/delete"))
+        {
+            let response = handle_forget_import(&provider, namespace);
+            return match response {
+                Ok(body) => {
+                    write_async_http_response(&mut stream, "200 OK", "application/json", &body)
+                        .await
+                }
+                Err(error) => {
+                    let body = format!("{}\n", error);
+                    write_async_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain; charset=utf-8",
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+            };
+        }
     }
 
     let info = provider_snapshot(&provider);
@@ -6218,6 +6240,36 @@ async fn handle_delete_app(
     .context("encoding delete-app response")
 }
 
+#[derive(Serialize)]
+struct ForgetImportResponse {
+    namespace: String,
+    forgotten: bool,
+}
+
+/// Removes an Imported (not-published) namespace from this sidecar's own
+/// `ProviderInfo` - the landing page's "Imported" list is driven entirely by
+/// `provider.doc_namespace`, so this is what actually makes an entry
+/// disappear from it. Deliberately local-only, same posture as unpublish
+/// ("delete" never destroys shared data, only this sidecar's own knowledge
+/// of it - see RESTART_CHECKLIST.md's "Write-capability leaks are not
+/// revocable" section): the underlying document is untouched and anyone
+/// still holding its ticket (including this same sidecar, later) can
+/// re-import it. Unlike `handle_delete_app`, this has no author gate - it
+/// doesn't need one, since it can't affect any other sidecar's state, only
+/// this process's own bookkeeping.
+fn handle_forget_import(provider: &SharedProviderInfo, namespace: &str) -> Result<Vec<u8>> {
+    if namespace.is_empty() {
+        anyhow::bail!("namespace must not be empty");
+    }
+    sync_registry().abort_task(namespace);
+    let forgotten = update_provider(provider, |p| p.doc_namespace.remove(namespace).is_some());
+    serde_json::to_vec(&ForgetImportResponse {
+        namespace: namespace.to_string(),
+        forgotten,
+    })
+    .context("encoding forget-import response")
+}
+
 async fn handle_generic_doc_list(
     store: &FsStore,
     endpoint: &Endpoint,
@@ -7052,7 +7104,7 @@ async fn landing_page(
                 r#"<li data-name="{name}">
 <p>{name_line}</p>
 <p><code>{ns}</code></p>
-<p>{ticket_buttons}</p>
+<p>{ticket_buttons} <button class="forget-btn" data-name="{name}" data-namespace="{ns}">Delete</button></p>
 <pre class="ticket-out" hidden></pre></li>"#
             ));
         }
@@ -7084,7 +7136,7 @@ async fn landing_page(
   </style>
 </head>
 <body>
-  <h1>apps</h1>
+  <h1>Apps</h1>
   <ul>{app_rows}</ul>
   <h2>Imported</h2>
   <ul>{imported_rows}</ul>
@@ -7160,6 +7212,20 @@ async fn landing_page(
         if (!confirm('Delete ' + name + ' from the apps registry?')) return;
         const response = await fetch(
           '{prefix}/apps/' + encodeURIComponent(name) + '/delete',
+          {{ method: 'POST' }}
+        );
+        if (!response.ok) {{
+          alert('Delete failed: ' + (await response.text()));
+          return;
+        }}
+        window.location.reload();
+        return;
+      }}
+      if (btn.classList.contains('forget-btn')) {{
+        const namespace = btn.dataset.namespace;
+        if (!confirm('Remove ' + name + ' from this sidecar\'s Imported list? (Its data is untouched - anyone with its ticket, including this sidecar later, can re-import it.)')) return;
+        const response = await fetch(
+          '{prefix}/imports/' + encodeURIComponent(namespace) + '/delete',
           {{ method: 'POST' }}
         );
         if (!response.ok) {{
