@@ -68,15 +68,20 @@ const IDLE_SYNC_TIMEOUT_ENV: &str = "BOTTOM_UP_IDLE_SYNC_TIMEOUT";
 // that one, aren't per-sidecar-provisioned.
 const TENKI_API_KEY_FILE_ENV: &str = "BOTTOM_UP_TENKI_API_KEY_FILE";
 const TENKI_ANTHROPIC_KEY_FILE_ENV: &str = "BOTTOM_UP_TENKI_ANTHROPIC_KEY_FILE";
-const TENKI_GITHUB_TOKEN_FILE_ENV: &str = "BOTTOM_UP_TENKI_GITHUB_TOKEN_FILE";
 const TENKI_BUDGET_USD_ENV: &str = "BOTTOM_UP_TENKI_BUDGET_USD";
 const TENKI_MODEL_ENV: &str = "BOTTOM_UP_TENKI_MODEL";
 const TENKI_POLL_INTERVAL_SECS_ENV: &str = "BOTTOM_UP_TENKI_POLL_INTERVAL_SECS";
-const TENKI_HARNESS_REPO_URL_ENV: &str = "BOTTOM_UP_TENKI_HARNESS_REPO_URL";
+// The harness now ships as a prebuilt Tenki Template (git-context checkout +
+// `pip install` baked into the snapshot at build time, `ready_when` on port
+// 8080) rather than being cloned fresh every session - confirmed live
+// 2026-09-18 to cut session boot from ~60s to ~11s. Updating harness.py
+// requires rebuilding this template (BuildTemplate) before a new commit
+// takes effect - it's no longer picked up automatically per session.
+const TENKI_TEMPLATE_ID_ENV: &str = "BOTTOM_UP_TENKI_TEMPLATE_ID";
 const TENKI_DEFAULT_BUDGET_USD: f64 = 1.00;
 const TENKI_DEFAULT_MODEL: &str = "claude-sonnet-5";
 const TENKI_DEFAULT_POLL_INTERVAL_SECS: u64 = 3;
-const TENKI_DEFAULT_HARNESS_REPO_URL: &str = "https://github.com/brianebert/app_creator.git";
+const TENKI_DEFAULT_TEMPLATE_ID: &str = "01a0b20e-ebff-7af0-add4-b7227316f9a3";
 const TENKI_API_BASE: &str = "https://api.tenki.cloud/tenki.sandbox.v1.SandboxService";
 // Hard safety-net cap against runaway billing if chassis itself crashes
 // mid-session - enforced cooperatively inside run_create_app_session_inner's
@@ -4353,18 +4358,16 @@ fn read_tenki_secret_file(env_var: &str) -> Result<String> {
 struct TenkiConfig {
     api_key: String,
     anthropic_key: String,
-    github_token: String,
     budget_usd: f64,
     model: String,
     poll_interval: Duration,
-    harness_repo_url: String,
+    template_id: String,
 }
 
 fn load_tenki_config() -> Result<TenkiConfig> {
     Ok(TenkiConfig {
         api_key: read_tenki_secret_file(TENKI_API_KEY_FILE_ENV)?,
         anthropic_key: read_tenki_secret_file(TENKI_ANTHROPIC_KEY_FILE_ENV)?,
-        github_token: read_tenki_secret_file(TENKI_GITHUB_TOKEN_FILE_ENV)?,
         budget_usd: std::env::var(TENKI_BUDGET_USD_ENV)
             .ok()
             .and_then(|value| value.parse().ok())
@@ -4375,20 +4378,20 @@ fn load_tenki_config() -> Result<TenkiConfig> {
             .and_then(|value| value.parse().ok())
             .map(Duration::from_secs)
             .unwrap_or(Duration::from_secs(TENKI_DEFAULT_POLL_INTERVAL_SECS)),
-        harness_repo_url: std::env::var(TENKI_HARNESS_REPO_URL_ENV)
-            .unwrap_or_else(|_| TENKI_DEFAULT_HARNESS_REPO_URL.to_string()),
+        template_id: std::env::var(TENKI_TEMPLATE_ID_ENV)
+            .unwrap_or_else(|_| TENKI_DEFAULT_TEMPLATE_ID.to_string()),
     })
 }
 
 /// Posts plain Connect-JSON to one Tenki `SandboxService` method - confirmed
 /// live this session as sufficient for every call this feature needs
-/// (`WhoAmI`, `CreateSession` including `clone_repo_url` + `runtime.start` +
-/// `env`, `GetSession`, `ExposePort`, `CreatePreviewUrl`, `DeletePreviewUrl`,
-/// `TerminateSession`). Deliberately `serde_json::Value` in/out rather than
-/// strict structs: Tenki's responses are `camelCase` while request fields
-/// were confirmed working in `snake_case` (protojson's unmarshaler accepts
-/// both), so strict structs would need per-direction renaming for little
-/// benefit at this scale.
+/// (`WhoAmI`, `CreateSession` including `template_spec_id`, `GetSession`,
+/// `ExposePort`, `CreatePreviewUrl`, `DeletePreviewUrl`, `TerminateSession`).
+/// Deliberately `serde_json::Value` in/out rather than strict structs:
+/// Tenki's responses are `camelCase` while request fields were confirmed
+/// working in `snake_case` (protojson's unmarshaler accepts both), so strict
+/// structs would need per-direction renaming for little benefit at this
+/// scale.
 async fn tenki_call(
     http: &reqwest::Client,
     api_key: &str,
@@ -4656,30 +4659,12 @@ async fn run_create_app_session(
         "memory_mb": 1024,
         "allow_inbound": true,
         "allow_outbound": true,
-        "clone_repo_url": config.harness_repo_url,
+        "template_spec_id": config.template_id,
         "env": {
             "ANTHROPIC_API_KEY": config.anthropic_key,
             "BUDGET_USD": config.budget_usd.to_string(),
             "MODEL": config.model,
             "PORT": "8080",
-            // Replicates what the Python SDK's github_token convenience
-            // parameter does internally - github_token itself is not a
-            // real CreateSessionRequest field (confirmed by reading the
-            // SDK's request builder). Unverified: whether this actually
-            // authenticates the clone against a private repo.
-            "GH_TOKEN": config.github_token,
-            "GIT_TOKEN": config.github_token,
-        },
-        "runtime": {
-            "start": {
-                // A clone lands in ~/repo (never a directory named after
-                // the source repo) while the command's own cwd stays
-                // ~ - confirmed live - hence the "cd repo". pip
-                // availability in the base image is assumed, not yet
-                // confirmed.
-                "command": "cd repo && python3 -m pip install -r requirements.txt -q && python3 harness.py",
-                "run_at": "boot",
-            }
         },
     });
     let created = tenki_call(&http, &config.api_key, "CreateSession", &create_body).await?;
