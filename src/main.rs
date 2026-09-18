@@ -4429,6 +4429,7 @@ enum CreateAppStatus {
     Publishing,
     Published,
     BudgetExhausted,
+    Stopped,
     Failed,
 }
 
@@ -4453,6 +4454,37 @@ fn update_create_app_session(
     f: impl FnOnce(&mut CreateAppSession),
 ) {
     f(&mut session.lock().expect("create-app session lock poisoned"));
+}
+
+/// Lets `POST /create-app/<id>/stop` interrupt a running session's own
+/// background task early - e.g. when the browser tab is closed, via
+/// `navigator.sendBeacon` on `pagehide` (see `CREATE_APP_PAGE`'s script).
+/// A separate registry from `CREATE_APP_SESSIONS`, same rationale as
+/// `NAMESPACE_ACTIVITY` being kept apart from `SyncRegistry`: this tracks
+/// *whether a task can still be told to stop*, not the session's own
+/// user-visible status.
+static CREATE_APP_STOP_SIGNALS: OnceLock<StdMutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>> =
+    OnceLock::new();
+
+fn create_app_stop_signals() -> &'static StdMutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>
+{
+    CREATE_APP_STOP_SIGNALS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Fires (and forgets) the stop signal for a session, if one is still
+/// registered - a session that already reached a terminal state has none
+/// left, so this is a harmless no-op for it. Always returns success: this
+/// is called from `navigator.sendBeacon`, which has no way to see a
+/// response anyway, and "already finished" isn't an error from the
+/// caller's point of view.
+fn request_create_app_stop(session_id: &str) {
+    if let Some(sender) = create_app_stop_signals()
+        .lock()
+        .expect("create-app stop-signal registry lock poisoned")
+        .remove(session_id)
+    {
+        let _ = sender.send(());
+    }
 }
 
 static CREATE_APP_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -4508,6 +4540,12 @@ async fn handle_start_create_app(
         .expect("create-app session registry lock poisoned")
         .insert(session_id.clone(), session.clone());
 
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    create_app_stop_signals()
+        .lock()
+        .expect("create-app stop-signal registry lock poisoned")
+        .insert(session_id.clone(), stop_tx);
+
     tokio::spawn(supervise_create_app_session(
         store,
         endpoint,
@@ -4518,6 +4556,7 @@ async fn handle_start_create_app(
         config,
         session_id.clone(),
         session,
+        stop_rx,
     ));
 
     serde_json::to_vec(&CreateAppStartResponse { session_id })
@@ -4548,6 +4587,7 @@ async fn supervise_create_app_session(
     config: TenkiConfig,
     session_id: String,
     session: Arc<StdMutex<CreateAppSession>>,
+    stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     if let Err(error) = run_create_app_session(
         &store,
@@ -4559,15 +4599,29 @@ async fn supervise_create_app_session(
         &config,
         &session_id,
         &session,
+        stop_rx,
     )
     .await
     {
         eprintln!("create-app session {session_id} failed: {error:?}");
         update_create_app_session(&session, |s| {
-            s.status = CreateAppStatus::Failed;
-            s.error = Some(format!("{error:?}"));
+            // A user-initiated stop already set this to `Stopped` at the
+            // point of detection (see run_create_app_session_inner) - don't
+            // clobber that with a generic `Failed` just because bailing out
+            // of the loop also produces an Err like any other exit path.
+            if s.status != CreateAppStatus::Stopped {
+                s.status = CreateAppStatus::Failed;
+                s.error = Some(format!("{error:?}"));
+            }
         });
     }
+    // Whether this ran to completion or was stopped, the sender (if still
+    // registered) is now useless - drop it so CREATE_APP_STOP_SIGNALS
+    // doesn't grow forever with entries for finished sessions.
+    create_app_stop_signals()
+        .lock()
+        .expect("create-app stop-signal registry lock poisoned")
+        .remove(&session_id);
 }
 
 async fn run_create_app_session(
@@ -4580,6 +4634,7 @@ async fn run_create_app_session(
     config: &TenkiConfig,
     session_id: &str,
     session: &Arc<StdMutex<CreateAppSession>>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     let http = reqwest::Client::new();
     let deadline = Instant::now() + TENKI_SESSION_MAX_LIFETIME;
@@ -4648,6 +4703,7 @@ async fn run_create_app_session(
         session,
         &tenki_session_id,
         deadline,
+        &mut stop_rx,
     )
     .await;
 
@@ -4689,6 +4745,7 @@ async fn run_create_app_session_inner(
     session: &Arc<StdMutex<CreateAppSession>>,
     tenki_session_id: &str,
     deadline: Instant,
+    stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     // Wait for the runtime to actually be ready before exposing its port -
     // calling ExposePort any earlier silently registers a route that 404s
@@ -4713,7 +4770,13 @@ async fn run_create_app_session_inner(
         if runtime_state == "TEMPLATE_RUNTIME_STATE_READY" {
             break;
         }
-        tokio::time::sleep(config.poll_interval).await;
+        tokio::select! {
+            _ = &mut *stop_rx => {
+                update_create_app_session(session, |s| s.status = CreateAppStatus::Stopped);
+                anyhow::bail!("stopped by user");
+            }
+            _ = tokio::time::sleep(config.poll_interval) => {}
+        }
     }
 
     let exposed = tenki_call(
@@ -4749,7 +4812,13 @@ async fn run_create_app_session_inner(
         if Instant::now() >= deadline {
             anyhow::bail!("session exceeded its max lifetime while building");
         }
-        tokio::time::sleep(config.poll_interval).await;
+        tokio::select! {
+            _ = &mut *stop_rx => {
+                update_create_app_session(session, |s| s.status = CreateAppStatus::Stopped);
+                anyhow::bail!("stopped by user");
+            }
+            _ = tokio::time::sleep(config.poll_interval) => {}
+        }
 
         let response = match http.get(format!("{preview_url}/status")).send().await {
             Ok(response) => response,
@@ -4889,6 +4958,12 @@ const CREATE_APP_PAGE: &str = r#"<!doctype html>
   <iframe id="preview" hidden></iframe>
 </div>
 <script>
+// The session id of a sandbox this tab is responsible for, if any - used
+// to stop it on pagehide (see below). Cleared once the session reaches a
+// terminal state on its own, since chassis has already closed the Tenki
+// session by then and there is nothing left to stop.
+let activeSessionId = null;
+
 const startBtn = document.getElementById('start');
 startBtn.addEventListener('click', async () => {
   if (!document.getElementById('agree').checked) {
@@ -4908,12 +4983,25 @@ startBtn.addEventListener('click', async () => {
       return;
     }
     const j = await r.json();
+    activeSessionId = j.session_id;
     document.getElementById('form').hidden = true;
     document.getElementById('working').hidden = false;
     poll(j.session_id);
   } catch (err) {
     alert(String(err));
     startBtn.disabled = false;
+  }
+});
+
+// Stops the sandbox (and tells the harness, running in the iframe below,
+// to close any preview window it opened) when this tab is closed,
+// reloaded, or navigated away from. sendBeacon is used rather than fetch
+// because a regular request started during pagehide/unload is not
+// reliably delivered - the page may finish tearing down before it goes
+// out - while sendBeacon is specifically designed to survive that.
+window.addEventListener('pagehide', () => {
+  if (activeSessionId) {
+    navigator.sendBeacon('/create-app/' + activeSessionId + '/stop');
   }
 });
 
@@ -4950,10 +5038,12 @@ async function poll(id) {
     previewLoadAttempts++;
   }
   if (j && (j.status === 'published' || j.status === 'budget_exhausted')) {
+    activeSessionId = null;
     document.getElementById('status').textContent = statusText + ' - reload the home page to see it under Imported';
     return;
   }
-  if (j && j.status === 'failed') {
+  if (j && (j.status === 'failed' || j.status === 'stopped')) {
+    activeSessionId = null;
     return;
   }
   setTimeout(() => poll(id), 3000);
@@ -5103,6 +5193,21 @@ async fn handle_empty_host_request(
                     .await
                 }
             };
+        }
+    }
+
+    if method == "POST" && path.starts_with("/create-app/") {
+        if let Some(session_id) = path
+            .strip_prefix("/create-app/")
+            .and_then(|rest| rest.strip_suffix("/stop"))
+        {
+            // navigator.sendBeacon (see CREATE_APP_PAGE, fired on the
+            // browser tab's pagehide) has no way to see a response and no
+            // need for one - stopping an already-finished session is not
+            // an error, so this always just returns 200.
+            request_create_app_stop(session_id);
+            return write_async_http_response(&mut stream, "200 OK", "application/json", b"{}")
+                .await;
         }
     }
 
