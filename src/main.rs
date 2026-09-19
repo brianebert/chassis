@@ -4961,6 +4961,18 @@ async fn run_create_app_session_inner(
         .await
         .context("getting default author")?;
     set_collection_hash(store, &app_doc, author, "app.collection", app_hash).await?;
+    // Set unconditionally, same posture as ProviderInfo persistence: it's
+    // free for an app that never creates a topic (other sidecars just find
+    // an empty topics/ prefix once, per TOPICS_WATCH_KEY's own discovery
+    // design), and it means CHASSIS_REFERENCE's multi-room pattern - which
+    // this generated app may or may not actually use - works fleet-wide the
+    // moment the user publishes, with no separate step. This only takes
+    // effect once the app is published via the landing page's own Publish
+    // button (apps/ directory discovery is what reads this key on other
+    // sidecars); create-app itself only ever lands the result in Imported.
+    let topics_watch_hash =
+        add_raw_blob(store, Bytes::from_static(b"true"), TOPICS_WATCH_KEY).await?;
+    set_collection_hash(store, &app_doc, author, TOPICS_WATCH_KEY, topics_watch_hash).await?;
     println!(
         "create-app session {session_id}: published as {} ({}) - closing Tenki session {tenki_session_id}",
         doc.name, doc.namespace
