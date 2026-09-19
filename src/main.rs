@@ -3589,32 +3589,82 @@ async fn run_apps_directory_watch_once(
         .subscribe()
         .await
         .context("subscribing to apps directory doc")?;
+    // Belt-and-suspenders against `doc.subscribe()` silently missing a live
+    // event - confirmed to actually happen (2026-09-19: apps/hi.boo synced
+    // into the root document's local replica on two other sidecars, visible
+    // to a direct get_many, but neither one's live event stream ever
+    // delivered the InsertRemote for it, so ProviderInfo/the landing page
+    // never saw it, on both sidecars, indefinitely). Rather than one more
+    // instance of the sleep/wake/gossip-neighbor class of bug already
+    // tracked elsewhere, just re-run the same query this task already does
+    // at startup on a short timer - cheap (a local read of a doc that's
+    // already kept open and syncing), idempotent via the shared `seen` map,
+    // and self-healing within one interval regardless of what actually
+    // caused the miss.
+    let mut rescan = tokio::time::interval(Duration::from_secs(60));
+    rescan.tick().await; // first tick fires immediately; the scan just above already covers it
     loop {
-        let event = events
-            .next()
-            .await
-            .context("apps directory event stream ended")?
-            .context("reading apps directory live event")?;
-        let entry = match event {
-            LiveEvent::InsertLocal { entry } => entry,
-            LiveEvent::InsertRemote { entry, .. } => entry,
-            _ => continue,
-        };
-        if !entry.key().starts_with(APPS_KEY_PREFIX.as_bytes()) {
-            continue;
+        tokio::select! {
+            event = events.next() => {
+                let event = event
+                    .context("apps directory event stream ended")?
+                    .context("reading apps directory live event")?;
+                let entry = match event {
+                    LiveEvent::InsertLocal { entry } => entry,
+                    LiveEvent::InsertRemote { entry, .. } => entry,
+                    _ => continue,
+                };
+                if !entry.key().starts_with(APPS_KEY_PREFIX.as_bytes()) {
+                    continue;
+                }
+                handle_apps_directory_entry(
+                    &store,
+                    &endpoint,
+                    &docs,
+                    &presence_peers,
+                    &provider,
+                    &topics_watch,
+                    &provider_ids,
+                    &entry,
+                    &mut seen,
+                )
+                .await;
+            }
+            _ = rescan.tick() => {
+                let entries = match doc
+                    .get_many(Query::single_latest_per_key().key_prefix(APPS_KEY_PREFIX))
+                    .await
+                {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        eprintln!("apps directory rescan: listing entries failed: {error:?}");
+                        continue;
+                    }
+                };
+                tokio::pin!(entries);
+                while let Some(entry) = entries.next().await {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            eprintln!("apps directory rescan: reading entry failed: {error:?}");
+                            continue;
+                        }
+                    };
+                    handle_apps_directory_entry(
+                        &store,
+                        &endpoint,
+                        &docs,
+                        &presence_peers,
+                        &provider,
+                        &topics_watch,
+                        &provider_ids,
+                        &entry,
+                        &mut seen,
+                    )
+                    .await;
+                }
+            }
         }
-        handle_apps_directory_entry(
-            &store,
-            &endpoint,
-            &docs,
-            &presence_peers,
-            &provider,
-            &topics_watch,
-            &provider_ids,
-            &entry,
-            &mut seen,
-        )
-        .await;
     }
 }
 
