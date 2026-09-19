@@ -3689,17 +3689,34 @@ async fn handle_apps_directory_entry(
         let Some((_, namespace)) = seen.remove(&key) else {
             return;
         };
-        // Deliberately leave the ProviderInfo entry and its live-sync
-        // lifecycle alone here: unpublishing an app should demote it to
-        // "Imported" on the landing page (see landing_page/
-        // published_apps_by_namespace), not erase this sidecar's own
-        // knowledge of it. Its sync task, if any, reverts to the same
-        // navigate-triggered/idle-swept lifecycle every other locally-known
-        // document already uses.
-        println!(
-            "apps directory: unpublished {namespace} ({:?})",
-            String::from_utf8_lossy(&key)
-        );
+        // Demoting to "Imported" on unpublish should only happen on the
+        // sidecar that actually published this app (i.e. holds write
+        // access to it, checked the same way the landing page's own
+        // can_write gate does) - every other sidecar only ever knew about
+        // this namespace because it discovered the apps/ entry, never
+        // because anyone there deliberately imported it, so it should
+        // disappear from that sidecar's landing page entirely instead of
+        // silently reappearing under Imported. Confirmed requirement
+        // 2026-09-19: an app must not auto-propagate into other sidecars'
+        // Imported lists just by having been published at some point.
+        let is_origin = provider_snapshot(provider)
+            .doc_namespace
+            .get(&namespace)
+            .is_some_and(|doc| doc.write_ticket.is_some());
+        if is_origin {
+            println!(
+                "apps directory: unpublished {namespace} ({:?}) - demoted to Imported (write access held)",
+                String::from_utf8_lossy(&key)
+            );
+        } else {
+            update_provider(provider, |p| {
+                p.doc_namespace.remove(&namespace);
+            });
+            println!(
+                "apps directory: unpublished {namespace} ({:?}) - removed (no write access)",
+                String::from_utf8_lossy(&key)
+            );
+        }
         return;
     }
     let hash = entry.content_hash();
