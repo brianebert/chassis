@@ -5310,11 +5310,20 @@ async fn handle_empty_host_request(
     }
 
     if method == "POST" {
-        if let Some(name) = path
+        if let Some(raw_name) = path
             .strip_prefix("/apps/")
             .and_then(|rest| rest.strip_suffix("/delete"))
         {
-            let response = handle_delete_app(&docs, root_namespace, name).await;
+            // Same percent-decode need as the named-route resolution above:
+            // the JS client `encodeURIComponent`s the name into this URL,
+            // and a create-app-assigned name can contain characters (a
+            // space, an `&`) that make the raw path segment not
+            // byte-for-byte equal to the plain `apps/<name>` key `/apps`
+            // originally published under.
+            let response = match percent_decode_form(raw_name) {
+                Ok(name) => handle_delete_app(&docs, root_namespace, &name).await,
+                Err(error) => Err(error).context("decoding app name"),
+            };
             return match response {
                 Ok(body) => {
                     write_async_http_response(&mut stream, "200 OK", "application/json", &body)
@@ -5371,7 +5380,19 @@ async fn handle_empty_host_request(
         .map(|(namespace, suffix)| (namespace.to_string(), suffix))
         .or_else(|| {
             let (name, suffix) = top_level_named_path(&path)?;
-            let namespace = resolve_document_name(&info, name).ok()?;
+            // The raw request path is still percent-encoded here (e.g. a
+            // space in a create-app-assigned name becomes %20) while
+            // registered names in `ProviderInfo` are plain decoded text -
+            // decode before matching, or any name with a space or other
+            // reserved character (previously impossible; now routine since
+            // create-app lets a user type an arbitrary name) 404s even
+            // though the app exists and its own href already points here.
+            // `percent_decode_form`'s `+`-means-space rule is technically
+            // form/query semantics, not path semantics, but no browser
+            // encodes a literal `+` in a path as bare `+`, so this is safe
+            // in practice without a separate path-decoder.
+            let name = percent_decode_form(name).ok()?;
+            let namespace = resolve_document_name(&info, &name).ok()?;
             Some((namespace, suffix))
         });
     let Some((route_namespace, document_path)) = resolved else {
