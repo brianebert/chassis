@@ -5261,7 +5261,7 @@ async fn handle_empty_host_request(
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
             }
             Err(error) => {
-                let body = format!("{}\n", error);
+                let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
                     "400 Bad Request",
@@ -5284,7 +5284,7 @@ async fn handle_empty_host_request(
                         .await
                 }
                 Err(error) => {
-                    let body = format!("{}\n", error);
+                    let body = format!("{:?}\n", error);
                     write_async_http_response(
                         &mut stream,
                         "404 Not Found",
@@ -5340,7 +5340,7 @@ async fn handle_empty_host_request(
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
             }
             Err(error) => {
-                let body = format!("{}\n", error);
+                let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
                     "500 Internal Server Error",
@@ -5359,7 +5359,7 @@ async fn handle_empty_host_request(
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
             }
             Err(error) => {
-                let body = format!("{}\n", error);
+                let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
                     "500 Internal Server Error",
@@ -5397,7 +5397,7 @@ async fn handle_empty_host_request(
                     } else {
                         "500 Internal Server Error"
                     };
-                    let body = format!("{}\n", error);
+                    let body = format!("{:?}\n", error);
                     write_async_http_response(
                         &mut stream,
                         status,
@@ -5419,7 +5419,7 @@ async fn handle_empty_host_request(
                         .await
                 }
                 Err(error) => {
-                    let body = format!("{}\n", error);
+                    let body = format!("{:?}\n", error);
                     write_async_http_response(
                         &mut stream,
                         "400 Bad Request",
@@ -5496,7 +5496,7 @@ async fn handle_empty_host_request(
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
             }
             Err(error) => {
-                let body = format!("{}\n", error);
+                let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
                     "500 Internal Server Error",
@@ -5514,7 +5514,7 @@ async fn handle_empty_host_request(
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
             }
             Err(error) => {
-                let body = format!("{}\n", error);
+                let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
                     "500 Internal Server Error",
@@ -5545,7 +5545,7 @@ async fn handle_empty_host_request(
                     } else {
                         "500 Internal Server Error"
                     };
-                    let body = format!("{}\n", error);
+                    let body = format!("{:?}\n", error);
                     write_async_http_response(
                         &mut stream,
                         status,
@@ -5567,7 +5567,7 @@ async fn handle_empty_host_request(
                         .await
                 }
                 Err(error) => {
-                    let body = format!("{}\n", error);
+                    let body = format!("{:?}\n", error);
                     write_async_http_response(
                         &mut stream,
                         "500 Internal Server Error",
@@ -5586,7 +5586,7 @@ async fn handle_empty_host_request(
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
             }
             Err(error) => {
-                let body = format!("{}\n", error);
+                let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
                     "500 Internal Server Error",
@@ -5604,7 +5604,7 @@ async fn handle_empty_host_request(
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
             }
             Err(error) => {
-                let body = format!("{}\n", error);
+                let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
                     "500 Internal Server Error",
@@ -5639,7 +5639,7 @@ async fn handle_empty_host_request(
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
             }
             Err(error) => {
-                let body = format!("{}\n", error);
+                let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
                     "500 Internal Server Error",
@@ -5658,7 +5658,7 @@ async fn handle_empty_host_request(
                 write_async_http_response(&mut stream, status, content_type, &body).await
             }
             Err(error) => {
-                let body = format!("{}\n", error);
+                let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
                     "404 Not Found",
@@ -5677,7 +5677,7 @@ async fn handle_empty_host_request(
                 write_async_http_response(&mut stream, status, content_type, &body).await
             }
             Err(error) => {
-                let body = format!("{}\n", error);
+                let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
                     "404 Not Found",
@@ -5702,7 +5702,7 @@ async fn handle_empty_host_request(
                     write_async_http_response(&mut stream, status, content_type, &body).await
                 }
                 Err(error) => {
-                    let body = format!("{}\n", error);
+                    let body = format!("{:?}\n", error);
                     write_async_http_response(
                         &mut stream,
                         "404 Not Found",
@@ -7601,7 +7601,7 @@ async fn handle_presenter_request(
             write_http_response(&mut stream, status, content_type, &body)
         }
         Err(error) => {
-            let body = format!("{}\n", error);
+            let body = format!("{:?}\n", error);
             write_http_response(
                 &mut stream,
                 "500 Internal Server Error",
@@ -7704,9 +7704,19 @@ async fn app_collection_entry(
     name: &str,
 ) -> Result<(&'static str, &'static str, Vec<u8>)> {
     ensure_local(store, endpoint, provider_ids, app_hash).await?;
-    let collection = load_collection(store, app_hash, "app")
-        .await
-        .context("loading app collection")?;
+    // Not load_collection: that's a purely local read, and on a sidecar
+    // that hasn't fetched this app's content before, the collection's
+    // metadata blob (referenced by app_hash's hash sequence but not fetched
+    // by the ensure_local call above, which only ensures app_hash itself)
+    // may not be local yet - confirmed live 2026-09-19 as a real "loading
+    // app collection" 500 on a sidecar's first visit to a just-discovered
+    // app. load_downloaded_collection explicitly fetches the metadata blob
+    // first, matching hydrate_app_collection_hash's already-working pattern.
+    let downloader = store.downloader(endpoint);
+    let collection =
+        load_downloaded_collection(store, endpoint, &downloader, provider_ids, "app", app_hash)
+            .await
+            .context("loading app collection")?;
     let hash = collection_hash_by_name(&collection, name)?;
     ensure_local(store, endpoint, provider_ids, hash).await?;
     let bytes = store
