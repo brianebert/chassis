@@ -285,25 +285,59 @@ fn sync_registry() -> &'static SyncRegistry {
     SYNC_REGISTRY.get_or_init(SyncRegistry::new)
 }
 
-/// In-memory replacement for the host's use of `ProviderInfo`. The struct
-/// itself is unchanged and still doubles as the on-disk format for the
-/// standalone receiver CLI tools (`import_doc_index`,
-/// `watch_namespace_directory_command`) - those remain file-backed via
-/// `load_provider_info`/`persist_provider_info`, since they're one-shot
-/// processes with their own store, not the long-running host's request
-/// path. The host itself no longer touches disk for this at all: its
-/// registry is populated reactively (by `/doc`, by the existing chat
-/// topics/ directory watch, and by the apps/ root-document watch) and read
-/// fresh per request from this shared handle instead of being reloaded from
-/// a JSON file on every request.
+/// Read fresh per request from this shared handle rather than reloaded from
+/// a JSON file on every request - a request-path read never touches disk.
+/// The struct itself also doubles as the on-disk format for the standalone
+/// receiver CLI tools (`import_doc_index`, `watch_namespace_directory_command`),
+/// which stay file-backed via `load_provider_info`/`persist_provider_info`
+/// on their own separate schedule (load at start, persist at shutdown),
+/// since they're one-shot processes with their own store, not the
+/// long-running host's request path.
+///
+/// The host itself persists too as of 2026-09-18 (see `update_provider`) -
+/// every mutation is immediately written to `PROVIDER_INFO_PATH`, and it's
+/// loaded back at startup (`serve_document_host`). Before this, a locally
+/// `/doc`-imported-but-never-published namespace was pure in-memory state:
+/// invisible to any persistence, and silently forgotten (vanishing from the
+/// landing page's Imported list) on every restart, with no way to tell
+/// "unpublished but still known" apart from "never seen." A published app's
+/// entry doesn't strictly need this - the apps/ root-document watch already
+/// rebuilds it from scratch on every restart - but persisting unconditionally
+/// is simpler than tracking which entries came from where, and costs nothing
+/// extra on the read path either way.
 type SharedProviderInfo = Arc<std::sync::RwLock<ProviderInfo>>;
 
 fn provider_snapshot(provider: &SharedProviderInfo) -> ProviderInfo {
     provider.read().expect("provider lock poisoned").clone()
 }
 
+/// Where the host persists `ProviderInfo` - set once in `serve_document_host`
+/// right after loading it, `None` for the standalone receiver CLI tools
+/// (which manage their own separate file via `load_provider_info`/
+/// `persist_provider_info` and never set this).
+static PROVIDER_INFO_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Mutates `ProviderInfo` and, for the host (see `PROVIDER_INFO_PATH`),
+/// immediately persists the result - so an import or a delete survives the
+/// next restart instead of only ever living in memory. A blocking
+/// `std::fs::write` here, not an async one: `update_provider` is called from
+/// many places, both sync and async, and this file is tiny (a handful of
+/// names/tickets/namespaces) and only written on a structural change
+/// (import, publish-discovery, delete) - never per request - so a brief
+/// blocking write is a non-issue in practice and far simpler than plumbing
+/// an async write through every call site.
 fn update_provider<R>(provider: &SharedProviderInfo, f: impl FnOnce(&mut ProviderInfo) -> R) -> R {
-    f(&mut provider.write().expect("provider lock poisoned"))
+    let result = {
+        let mut guard = provider.write().expect("provider lock poisoned");
+        f(&mut guard)
+    };
+    if let Some(path) = PROVIDER_INFO_PATH.get() {
+        let snapshot = provider_snapshot(provider);
+        if let Err(error) = persist_provider_info_sync(path, &snapshot) {
+            eprintln!("failed to persist provider info to {}: {error:?}", path.display());
+        }
+    }
+    result
 }
 
 /// EndpointIds of other sidecars seen in the root document's `presence/`
@@ -801,7 +835,12 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(DOCS_ALPN, docs.clone())
         .spawn();
-    let provider: SharedProviderInfo = Arc::new(std::sync::RwLock::new(ProviderInfo::default()));
+    let provider_info_path = bottom_up_dir.join(PROVIDER_INFO_FILE);
+    let persisted_provider_info = load_provider_info(&provider_info_path)
+        .await
+        .context("loading persisted provider info")?;
+    let _ = PROVIDER_INFO_PATH.set(provider_info_path);
+    let provider: SharedProviderInfo = Arc::new(std::sync::RwLock::new(persisted_provider_info));
     let info = provider_snapshot(&provider);
     // Empty until (and unless) BOTTOM_UP_ROOT_TICKET is set and
     // spawn_presence below starts populating it - purely additive, doesn't
@@ -6971,6 +7010,14 @@ async fn persist_provider_info(path: &Path, provider: &ProviderInfo) -> Result<(
     tokio::fs::write(path, bytes)
         .await
         .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Blocking sibling of `persist_provider_info`, used by `update_provider`
+/// (a sync fn called from both sync and async call sites - see its own
+/// doc comment for why a blocking write here is fine).
+fn persist_provider_info_sync(path: &Path, provider: &ProviderInfo) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(provider).context("encoding provider info")?;
+    std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Scans the root document's `apps/` prefix for every currently-published
