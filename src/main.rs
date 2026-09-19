@@ -4832,7 +4832,7 @@ async fn run_create_app_session_inner(
     // in a row, not on the first one.
     const MAX_CONSECUTIVE_POLL_FAILURES: u32 = 20;
     let mut consecutive_poll_failures = 0u32;
-    let final_harness_status = loop {
+    let (final_harness_status, harness_app_name) = loop {
         if Instant::now() >= deadline {
             anyhow::bail!("session exceeded its max lifetime while building");
         }
@@ -4882,7 +4882,16 @@ async fn run_create_app_session_inner(
             .unwrap_or_default()
             .to_string();
         if harness_status == "published" || harness_status == "budget_exhausted" {
-            break harness_status;
+            // The harness only ever sets a name via /publish - a session
+            // that hits budget_exhausted without the user ever clicking
+            // Import (the button disables itself once status leaves
+            // "building") reaches here with no name at all, hence the
+            // fallback to session_id below rather than requiring one here.
+            let harness_app_name = status
+                .get("name")
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            break (harness_status, harness_app_name);
         }
     };
 
@@ -4922,6 +4931,12 @@ async fn run_create_app_session_inner(
 
     let app_hash = build_app_collection_from_files(store, files).await?;
 
+    // Prefer the name the user actually typed into the harness's Import
+    // row; only fall back to the opaque session id for the
+    // budget-exhausted-before-ever-publishing case, where none exists.
+    let app_name = harness_app_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| session_id.to_string());
     let doc_response = handle_doc_request(
         store,
         endpoint,
@@ -4929,7 +4944,7 @@ async fn run_create_app_session_inner(
         gossip,
         presence_peers,
         provider,
-        &format!("name={session_id}"),
+        &format!("name={}", percent_encode_form(&app_name)),
     )
     .await
     .context("creating chassis document for generated app")?;
@@ -6849,6 +6864,24 @@ fn form_value(body: &[u8], key: &str) -> Result<String> {
         }
     }
     anyhow::bail!("form field {key:?} not found")
+}
+
+/// Inverse of `percent_decode_form` - used to safely embed arbitrary text
+/// (e.g. a user-typed app name, which may contain spaces, `&`, `=`, `%`,
+/// or non-ASCII characters) into an internally-constructed query string
+/// destined for `form_value`/`query_value`. Percent-encodes everything but
+/// unreserved characters, matching the decode side byte-for-byte.
+fn percent_encode_form(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn percent_decode_form(value: &str) -> Result<String> {
