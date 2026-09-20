@@ -55,6 +55,10 @@ const PROVIDER_INFO_FILE: &str = ".iroh-doc-index-provider.json";
 /// `iroh-docs` store from whatever import originally granted it.
 const ROOT_NAMESPACE_FILE: &str = ".iroh-root-namespace";
 const IROH_SERVICES_API_KEY_FILE: &str = "iroh_api_key.txt";
+// Authenticated relay for iroh-services: the auth token minted from this
+// sidecar's own iroh_api_key.txt is attached to this one relay URL (see
+// bind_endpoint_with_services), not layered onto the default n0 relay map.
+const IROH_SERVICES_RELAY_URL: &str = "https://ervr76tpngmrs5erx.usw1.relay.iroh-svc.com";
 const DATA_DIR_ENV: &str = "DATA_DIR";
 const LISTEN_ENV: &str = "BOTTOM_UP_LISTEN";
 const PATH_PREFIX_ENV: &str = "BOTTOM_UP_PATH_PREFIX";
@@ -780,11 +784,19 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
     // key as its EndpointId (see the author_import/author_set_default call
     // further down).
     let endpoint_secret_bytes = endpoint_secret.to_bytes();
-    let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(endpoint_secret)
-        .bind()
-        .await
-        .context("binding Iroh endpoint")?;
+    // Distinguished by listen address, not a fixed literal: iroh-services
+    // doesn't enforce name uniqueness server-side, so every sidecar that had
+    // telemetry enabled under the old "bottom-up-host" constant would
+    // register as the same logical endpoint, collapsing to one entry on the
+    // metrics dashboard regardless of how many processes were actually
+    // reporting.
+    let (endpoint, _services_client) = bind_endpoint_with_services(
+        &bottom_up_dir,
+        endpoint_secret,
+        &format!("bottom-up-host-{listen}"),
+    )
+    .await
+    .context("binding Iroh endpoint")?;
     println!("document host endpoint id: {}", endpoint.id());
     let app_stats = Arc::new(AppStats::with_endpoint(endpoint.clone()));
     spawn_transport_sampler(Arc::clone(&app_stats));
@@ -797,15 +809,6 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         println!("external mount prefix: {prefix}");
     }
     let _ = PATH_PREFIX.set(configured_prefix.unwrap_or_default());
-    // Distinguished by listen address, not a fixed literal: iroh-services
-    // doesn't enforce name uniqueness server-side, so every sidecar that had
-    // telemetry enabled under the old "bottom-up-host" constant would
-    // register as the same logical endpoint, collapsing to one entry on the
-    // metrics dashboard regardless of how many processes were actually
-    // reporting.
-    let _services_client =
-        start_iroh_services_client(&bottom_up_dir, &endpoint, &format!("bottom-up-host-{listen}"))
-            .await?;
     let gossip = Gossip::builder().spawn(endpoint.clone());
     let docs = Docs::persistent(docs_dir)
         .spawn(endpoint.clone(), store.as_ref().clone(), gossip.clone())
@@ -7829,20 +7832,24 @@ fn runtime_dir(repo_root: &Path) -> PathBuf {
         .unwrap_or_else(|| repo_root.join("bottom_up"))
 }
 
-async fn start_iroh_services_client(
-    runtime_dir: &Path,
-    endpoint: &Endpoint,
-    endpoint_name: &str,
-) -> Result<Option<iroh_services::Client>> {
+async fn read_iroh_services_key(runtime_dir: &Path) -> Result<Option<String>> {
     let key_path = runtime_dir.join(IROH_SERVICES_API_KEY_FILE);
     let key = match tokio::fs::read_to_string(&key_path).await {
         Ok(key) => key.trim().to_string(),
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", key_path.display())),
     };
-    if key.is_empty() {
+    Ok((!key.is_empty()).then_some(key))
+}
+
+async fn start_iroh_services_client(
+    runtime_dir: &Path,
+    endpoint: &Endpoint,
+    endpoint_name: &str,
+) -> Result<Option<iroh_services::Client>> {
+    let Some(key) = read_iroh_services_key(runtime_dir).await? else {
         return Ok(None);
-    }
+    };
 
     println!("waiting for Iroh endpoint to report online before starting iroh-services client");
     endpoint.online().await;
@@ -7859,6 +7866,53 @@ async fn start_iroh_services_client(
         .context("pinging iroh-services after client startup")?;
     println!("iroh-services metrics client started as {endpoint_name}");
     Ok(Some(client))
+}
+
+/// Binds this sidecar's Iroh endpoint. When iroh_api_key.txt is present,
+/// uses an iroh-services relay preset - the same persisted endpoint_secret
+/// carried over explicitly (so this sidecar's EndpointId never changes),
+/// plus an authenticated relay and a ready-made telemetry client sharing
+/// the preset's own api_secret. Falls back to the plain N0 preset with no
+/// telemetry when the key file is absent - exactly as optional as
+/// telemetry was before this, just wired in at bind time instead of
+/// tacked on after via a separate start_iroh_services_client call.
+async fn bind_endpoint_with_services(
+    runtime_dir: &Path,
+    endpoint_secret: SecretKey,
+    endpoint_name: &str,
+) -> Result<(Endpoint, Option<iroh_services::Client>)> {
+    let Some(key) = read_iroh_services_key(runtime_dir).await? else {
+        let endpoint = Endpoint::builder(presets::N0)
+            .secret_key(endpoint_secret)
+            .bind()
+            .await
+            .context("binding Iroh endpoint")?;
+        return Ok((endpoint, None));
+    };
+
+    let preset = iroh_services::preset()
+        .secret_key(endpoint_secret)
+        .relays([IROH_SERVICES_RELAY_URL])?
+        .api_secret_from_str(&key)?
+        .build()?;
+    let endpoint = Endpoint::bind(preset.clone())
+        .await
+        .context("binding Iroh endpoint with iroh-services preset")?;
+
+    println!("waiting for Iroh endpoint to report online before starting iroh-services client");
+    endpoint.online().await;
+    let client = preset
+        .client_builder(&endpoint)
+        .name(endpoint_name)?
+        .build()
+        .await
+        .context("starting iroh-services client")?;
+    client
+        .ping()
+        .await
+        .context("pinging iroh-services after client startup")?;
+    println!("iroh-services metrics client started as {endpoint_name}");
+    Ok((endpoint, Some(client)))
 }
 
 #[derive(Serialize)]
