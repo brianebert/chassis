@@ -790,7 +790,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
     // register as the same logical endpoint, collapsing to one entry on the
     // metrics dashboard regardless of how many processes were actually
     // reporting.
-    let (endpoint, _services_client) = bind_endpoint_with_services(
+    let (endpoint, services) = bind_endpoint_with_services(
         &bottom_up_dir,
         endpoint_secret,
         &format!("bottom-up-host-{listen}"),
@@ -798,6 +798,9 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
     .await
     .context("binding Iroh endpoint")?;
     println!("document host endpoint id: {}", endpoint.id());
+    setup_net_diagnostics(services.as_ref())
+        .await
+        .context("setting up iroh-services net diagnostics")?;
     let app_stats = Arc::new(AppStats::with_endpoint(endpoint.clone()));
     spawn_transport_sampler(Arc::clone(&app_stats));
     let _ = APP_STATS.set(app_stats);
@@ -837,6 +840,15 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .accept(BLOBS_ALPN, BlobsProtocol::new(&store, None))
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(DOCS_ALPN, docs.clone())
+        // Registered unconditionally, same as the other three handlers -
+        // harmless when telemetry isn't configured for this sidecar, since
+        // ClientHost's own auth (verify_rcan) rejects any dial-in that
+        // doesn't carry a capability this sidecar actually granted (see
+        // setup_net_diagnostics, only reachable when it is configured).
+        .accept(
+            iroh_services::CLIENT_HOST_ALPN,
+            iroh_services::ClientHost::new(&endpoint),
+        )
         .spawn();
     let provider_info_path = bottom_up_dir.join(PROVIDER_INFO_FILE);
     let persisted_provider_info = load_provider_info(&provider_info_path)
@@ -7876,11 +7888,17 @@ async fn start_iroh_services_client(
 /// telemetry when the key file is absent - exactly as optional as
 /// telemetry was before this, just wired in at bind time instead of
 /// tacked on after via a separate start_iroh_services_client call.
+/// The client and the preset it was built from - kept together since
+/// setting up net-diagnostics (`setup_net_diagnostics`) needs both: the
+/// client to grant the capability, the preset to know who to grant it to
+/// (`preset.api_secret().addr().id`).
+type IrohServicesHandle = (iroh_services::Client, iroh_services::IrohServicesPreset);
+
 async fn bind_endpoint_with_services(
     runtime_dir: &Path,
     endpoint_secret: SecretKey,
     endpoint_name: &str,
-) -> Result<(Endpoint, Option<iroh_services::Client>)> {
+) -> Result<(Endpoint, Option<IrohServicesHandle>)> {
     let Some(key) = read_iroh_services_key(runtime_dir).await? else {
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(endpoint_secret)
@@ -7912,7 +7930,35 @@ async fn bind_endpoint_with_services(
         .await
         .context("pinging iroh-services after client startup")?;
     println!("iroh-services metrics client started as {endpoint_name}");
-    Ok((endpoint, Some(client)))
+    Ok((endpoint, Some((client, preset))))
+}
+
+/// Grants iroh-services' own platform endpoint (derived from the API
+/// secret's own address) permission to request a network diagnostics
+/// report from this endpoint on demand, and registers the ClientHost
+/// protocol handler so the platform can actually dial back in to ask for
+/// one. Reuses the already-built telemetry client rather than starting a
+/// second one - a no-op (returns Ok(()) immediately) when telemetry isn't
+/// configured for this sidecar, matching every other iroh-services piece's
+/// optionality.
+async fn setup_net_diagnostics(services: Option<&IrohServicesHandle>) -> Result<()> {
+    let Some((client, preset)) = services else {
+        return Ok(());
+    };
+    let remote_id = preset.api_secret().addr().id;
+    let client = client.clone();
+    tokio::spawn(async move {
+        match client
+            .grant_capability(remote_id, vec![iroh_services::caps::NetDiagnosticsCap::GetAny])
+            .await
+        {
+            Ok(()) => println!("granted net-diagnostics capability to iroh-services ({remote_id})"),
+            Err(error) => {
+                eprintln!("failed to grant net-diagnostics capability to iroh-services: {error:?}")
+            }
+        }
+    });
+    Ok(())
 }
 
 #[derive(Serialize)]
