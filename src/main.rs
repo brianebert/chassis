@@ -3381,10 +3381,21 @@ async fn handle_directory_entry(
         "namespace directory: discovered {} at {}",
         discovered.namespace, discovered.ticket
     );
-    let name = String::from_utf8_lossy(&key)
+    // "topic-" prefixed, not the bare directory-key suffix: this function is
+    // only ever used for topics.watch today (see spawn_topics_watch_once),
+    // and chat.js's own openTopic already learned the hard way that a bare
+    // topic name can collide with a real published app of the same name -
+    // it always re-imports under "topic-<name>" for exactly that reason.
+    // This watcher used to register the bare name instead, which meant any
+    // topic sharing a name with a published app made both permanently
+    // unresolvable by name (resolve_document_name refuses an ambiguous
+    // match) - confirmed live 2026-09-21 publishing an app named
+    // "nobody.news" alongside a chat topic of the same name.
+    let bare_name = String::from_utf8_lossy(&key)
         .strip_prefix(key_prefix)
         .unwrap_or(&String::from_utf8_lossy(&key))
         .to_string();
+    let name = format!("topic-{bare_name}");
     let parsed_ticket = DocTicket::from_str(&discovered.ticket).ok();
     let is_write_ticket = parsed_ticket
         .as_ref()
