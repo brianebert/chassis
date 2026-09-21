@@ -85,7 +85,14 @@ const TENKI_TEMPLATE_ID_ENV: &str = "BOTTOM_UP_TENKI_TEMPLATE_ID";
 const TENKI_DEFAULT_BUDGET_USD: f64 = 1.00;
 const TENKI_DEFAULT_MODEL: &str = "claude-sonnet-5";
 const TENKI_DEFAULT_POLL_INTERVAL_SECS: u64 = 3;
-const TENKI_DEFAULT_TEMPLATE_ID: &str = "01a0b20e-ebff-7af0-add4-b7227316f9a3";
+// Memory-snapshot template (runAt: build, snapshotMode: memory) - built with
+// ANTHROPIC_API_KEY/BUDGET_USD/MODEL already baked in (see run_create_app_session,
+// which launches it via registry_ref rather than this id directly). Boots in
+// ~1-3s versus the filesystem-snapshot template's ~11-14s. The old filesystem
+// template (01a0b20e-ebff-7af0-add4-b7227316f9a3, still launchable via
+// template_spec_id/registry_ref alike) is kept as a documented rollback: set
+// BOTTOM_UP_TENKI_TEMPLATE_ID to it if this one misbehaves.
+const TENKI_DEFAULT_TEMPLATE_ID: &str = "01a0c14e-4497-79c8-ab9a-3969f3b48d4a";
 const TENKI_API_BASE: &str = "https://api.tenki.cloud/tenki.sandbox.v1.SandboxService";
 // Hard safety-net cap against runaway billing if chassis itself crashes
 // mid-session - enforced cooperatively inside run_create_app_session_inner's
@@ -4770,9 +4777,39 @@ async fn run_create_app_session(
         .context("Tenki WhoAmI response missing ownerId")?
         .to_string();
 
+    // Resolved fresh on every session rather than cached: the digest ref
+    // changes on every template rebuild, and CreateSession rejects
+    // template_spec_id outright for a memory-snapshot template ("direct
+    // template spec launch does not support build-time memory snapshots",
+    // confirmed live 2026-09-20) - registry_ref is the only way to launch
+    // one, and works equally well for a non-memory-snapshot template, so
+    // this is now the one launch path for either kind.
+    let template = tenki_call(
+        &http,
+        &config.api_key,
+        "GetTemplate",
+        &serde_json::json!({"template_id": config.template_id}),
+    )
+    .await?;
+    let registry_ref = template
+        .get("template")
+        .and_then(|value| value.get("latestBuild"))
+        .and_then(|value| value.get("imageDigestRef"))
+        .and_then(|value| value.as_str())
+        .context("Tenki GetTemplate response missing latestBuild.imageDigestRef")?
+        .to_string();
+
     // owner_type "WORKSPACE" (what WhoAmI itself reports) is rejected by
     // CreateSession - "USER"/"SERVICE" are the only accepted values, even
     // when the id supplied is actually a workspace id. Confirmed live.
+    //
+    // env is still sent for backward compatibility with the old
+    // filesystem-snapshot template (BOTTOM_UP_TENKI_TEMPLATE_ID rollback) -
+    // it's a confirmed no-op for the current memory-snapshot template,
+    // which already has ANTHROPIC_API_KEY/BUDGET_USD/MODEL baked in at
+    // build time (see quiet-harbor-lantern.md's successor: the tuple was
+    // bound via BuildTemplate's build_secrets, never persisted in the
+    // template/build objects - confirmed absent from both live).
     let create_body = serde_json::json!({
         "owner_id": owner_id,
         "owner_type": "USER",
@@ -4780,7 +4817,7 @@ async fn run_create_app_session(
         "memory_mb": 1024,
         "allow_inbound": true,
         "allow_outbound": true,
-        "template_spec_id": config.template_id,
+        "registry_ref": registry_ref,
         "env": {
             "ANTHROPIC_API_KEY": config.anthropic_key,
             "BUDGET_USD": config.budget_usd.to_string(),
