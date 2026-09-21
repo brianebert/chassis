@@ -88,11 +88,28 @@ const TENKI_DEFAULT_POLL_INTERVAL_SECS: u64 = 3;
 // Memory-snapshot template (runAt: build, snapshotMode: memory) - built with
 // ANTHROPIC_API_KEY/BUDGET_USD/MODEL already baked in (see run_create_app_session,
 // which launches it via registry_ref rather than this id directly). Boots in
-// ~1-3s versus the filesystem-snapshot template's ~11-14s. The old filesystem
-// template (01a0b20e-ebff-7af0-add4-b7227316f9a3, still launchable via
-// template_spec_id/registry_ref alike) is kept as a documented rollback: set
-// BOTTOM_UP_TENKI_TEMPLATE_ID to it if this one misbehaves.
-const TENKI_DEFAULT_TEMPLATE_ID: &str = "01a0c14e-4497-79c8-ab9a-3969f3b48d4a";
+// ~1-3s versus the filesystem-snapshot template's ~11-14s.
+//
+// 2026-09-21: switched from the 1 CPU/1024MB build
+// (01a0c14e-4497-79c8-ab9a-3969f3b48d4a, "app-creator-harness-bound-test")
+// to a 1 CPU/4096MB one of the same spec ("app-creator-harness-bound-4gb")
+// - the harness kept hitting memory pressure on real multi-turn sessions.
+// A memory-snapshot session's resources can never be reduced below the
+// shape captured at build time (confirmed via a real failed_precondition
+// error), so CREATE_SESSION_MEMORY_MB below must be bumped in lockstep
+// with whichever template this points at, not left at the old default.
+//
+// Rollback chain, oldest first: the original filesystem-snapshot template
+// (01a0b20e-ebff-7af0-add4-b7227316f9a3, no captured-shape restriction,
+// still launchable via template_spec_id/registry_ref alike) and the first
+// 1024MB memory-snapshot build (01a0c14e-4497-79c8-ab9a-3969f3b48d4a) are
+// both kept as documented fallbacks: set BOTTOM_UP_TENKI_TEMPLATE_ID to
+// either if this one misbehaves (and CREATE_SESSION_MEMORY_MB back to
+// 1024 for the memory-snapshot one specifically).
+const TENKI_DEFAULT_TEMPLATE_ID: &str = "01a0c663-9b8c-78e1-a515-f19b94f5c075";
+// Must be >= whatever memoryMb the current TENKI_DEFAULT_TEMPLATE_ID build
+// captured - see the comment above.
+const CREATE_SESSION_MEMORY_MB: u32 = 4096;
 const TENKI_API_BASE: &str = "https://api.tenki.cloud/tenki.sandbox.v1.SandboxService";
 // Hard safety-net cap against runaway billing if chassis itself crashes
 // mid-session - enforced cooperatively inside run_create_app_session_inner's
@@ -4825,7 +4842,7 @@ async fn run_create_app_session(
         "owner_id": owner_id,
         "owner_type": "USER",
         "cpu_cores": 1,
-        "memory_mb": 1024,
+        "memory_mb": CREATE_SESSION_MEMORY_MB,
         "allow_inbound": true,
         "allow_outbound": true,
         "registry_ref": registry_ref,
