@@ -72,6 +72,31 @@ const IDLE_SYNC_TIMEOUT_ENV: &str = "BOTTOM_UP_IDLE_SYNC_TIMEOUT";
 // that one, aren't per-sidecar-provisioned.
 const TENKI_API_KEY_FILE_ENV: &str = "BOTTOM_UP_TENKI_API_KEY_FILE";
 const TENKI_ANTHROPIC_KEY_FILE_ENV: &str = "BOTTOM_UP_TENKI_ANTHROPIC_KEY_FILE";
+// Reverse-proxy mode: when set, this sidecar never holds the real Tenki API
+// key at all - it signs every Tenki call with its own iroh identity key
+// (which it already has unconditionally) and sends it to another chassis
+// instance's /tenki-proxy/<method> route instead of api.tenki.cloud
+// directly. That instance (e.g. nobody.news) holds the real key, checks the
+// caller's EndpointId against TENKI_PROXY_WHITELIST_FILE_ENV, verifies the
+// signature, then forwards to the real Tenki API on the caller's behalf.
+// Mutually exclusive with TENKI_API_KEY_FILE_ENV in practice - if both are
+// set, proxied mode wins (see load_tenki_config).
+const TENKI_PROXY_URL_ENV: &str = "BOTTOM_UP_TENKI_PROXY_URL";
+// Only meaningful on the sidecar acting as the proxy (holds the real key).
+// Plain newline-delimited file, one hex EndpointId per line, '#' comments -
+// deliberately not a chassis doc: every other piece of shared state in this
+// project (presence/, topics/, apps/) is meant to replicate to peers, but a
+// proxy whitelist is node-local security config that should NOT be more
+// widely readable/writable than the one process enforcing it. Maintained by
+// hand for now, no dynamic provisioning.
+const TENKI_PROXY_WHITELIST_FILE_ENV: &str = "BOTTOM_UP_TENKI_PROXY_WHITELIST_FILE";
+// Replay-protection window for a proxied request's signature: timestamp_ms
+// must be within this many ms of the proxy's own clock, and (endpoint_id,
+// nonce) must not have been seen before within the same window - tracked
+// in-memory only (see TENKI_PROXY_SEEN_NONCES), not persisted. A proxy
+// restart has a brief window where a very recent nonce could theoretically
+// replay - accepted as proportionate for a first pass.
+const TENKI_PROXY_SIGNATURE_WINDOW_MS: u64 = 60_000;
 const TENKI_BUDGET_USD_ENV: &str = "BOTTOM_UP_TENKI_BUDGET_USD";
 const TENKI_MODEL_ENV: &str = "BOTTOM_UP_TENKI_MODEL";
 const TENKI_POLL_INTERVAL_SECS_ENV: &str = "BOTTOM_UP_TENKI_POLL_INTERVAL_SECS";
@@ -4511,8 +4536,25 @@ fn read_tenki_secret_file(env_var: &str) -> Result<String> {
     Ok(trimmed)
 }
 
+/// How a session authenticates to Tenki's API. `Direct` is today's original
+/// behavior (this process holds the real key). `Proxied` is the new mode: no
+/// real Tenki key held locally at all - every call is signed with this
+/// sidecar's own iroh identity and sent to another chassis instance's
+/// /tenki-proxy/<method> route, which holds the real key and forwards on
+/// this caller's behalf once it verifies the signature and whitelist.
+enum TenkiAuth {
+    Direct {
+        api_key: String,
+    },
+    Proxied {
+        proxy_url: String,
+        endpoint_id: EndpointId,
+        endpoint_secret: SecretKey,
+    },
+}
+
 struct TenkiConfig {
-    api_key: String,
+    auth: TenkiAuth,
     anthropic_key: String,
     budget_usd: f64,
     model: String,
@@ -4520,9 +4562,24 @@ struct TenkiConfig {
     template_id: String,
 }
 
-fn load_tenki_config() -> Result<TenkiConfig> {
+/// `endpoint` supplies the iroh identity used to sign proxied requests -
+/// this sidecar always has one regardless of whether it holds any Tenki
+/// secret at all, which is exactly what makes proxied mode possible without
+/// a new credential to provision.
+fn load_tenki_config(endpoint: &Endpoint) -> Result<TenkiConfig> {
+    let auth = if let Ok(proxy_url) = std::env::var(TENKI_PROXY_URL_ENV) {
+        TenkiAuth::Proxied {
+            proxy_url,
+            endpoint_id: endpoint.id(),
+            endpoint_secret: endpoint.secret_key().clone(),
+        }
+    } else {
+        TenkiAuth::Direct {
+            api_key: read_tenki_secret_file(TENKI_API_KEY_FILE_ENV)?,
+        }
+    };
     Ok(TenkiConfig {
-        api_key: read_tenki_secret_file(TENKI_API_KEY_FILE_ENV)?,
+        auth,
         anthropic_key: read_tenki_secret_file(TENKI_ANTHROPIC_KEY_FILE_ENV)?,
         budget_usd: std::env::var(TENKI_BUDGET_USD_ENV)
             .ok()
@@ -4550,16 +4607,42 @@ fn load_tenki_config() -> Result<TenkiConfig> {
 /// scale.
 async fn tenki_call(
     http: &reqwest::Client,
-    api_key: &str,
+    auth: &TenkiAuth,
     method: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value> {
-    let url = format!("{TENKI_API_BASE}/{method}");
-    let response = http
-        .post(&url)
-        .bearer_auth(api_key)
-        .header("Connect-Protocol-Version", "1")
-        .json(body)
+    let request = match auth {
+        TenkiAuth::Direct { api_key } => {
+            let url = format!("{TENKI_API_BASE}/{method}");
+            http.post(&url)
+                .bearer_auth(api_key)
+                .header("Connect-Protocol-Version", "1")
+                .json(body)
+        }
+        TenkiAuth::Proxied {
+            proxy_url,
+            endpoint_id,
+            endpoint_secret,
+        } => {
+            let body_text =
+                serde_json::to_string(body).context("serializing tenki proxy request body")?;
+            let timestamp_ms = unix_now_ms();
+            let nonce = mint_tenki_proxy_nonce();
+            let message =
+                tenki_proxy_signed_message(endpoint_id, method, &body_text, timestamp_ms, &nonce);
+            let signature = endpoint_secret.sign(&message);
+            let envelope = TenkiProxyEnvelope {
+                endpoint_id: endpoint_id.to_string(),
+                timestamp_ms,
+                nonce: hex::encode(nonce),
+                signature: hex::encode(signature.to_bytes()),
+                body: body_text,
+            };
+            let url = format!("{}/{method}", proxy_url.trim_end_matches('/'));
+            http.post(&url).json(&envelope)
+        }
+    };
+    let response = request
         .send()
         .await
         .with_context(|| format!("calling Tenki {method}"))?;
@@ -4578,6 +4661,179 @@ async fn tenki_call(
         anyhow::bail!("Tenki {method} failed ({status}): {message}");
     }
     Ok(value)
+}
+
+/// Wire format for a proxied Tenki call (see `TenkiAuth::Proxied`). `body`
+/// is carried as a raw JSON string, not a nested `serde_json::Value` field -
+/// deliberately, so the signature covers the exact bytes the caller hashed,
+/// with no risk of a parse/reserialize round-trip silently changing key
+/// order or whitespace between what was signed and what gets verified.
+#[derive(Serialize, Deserialize)]
+struct TenkiProxyEnvelope {
+    endpoint_id: String,
+    timestamp_ms: u64,
+    nonce: String,
+    signature: String,
+    body: String,
+}
+
+/// The exact bytes a proxied call signs and the proxy verifies - single
+/// source of truth for both sides so they can never drift apart. Binds the
+/// caller's own identity, which Tenki method is being invoked (so a captured
+/// signature can't be replayed against a different method via the URL
+/// path), the literal request body, and a timestamp+nonce for replay
+/// protection.
+fn tenki_proxy_signed_message(
+    endpoint_id: &EndpointId,
+    method: &str,
+    body: &str,
+    timestamp_ms: u64,
+    nonce: &[u8; 16],
+) -> Vec<u8> {
+    let mut message =
+        Vec::with_capacity(32 + method.len() + body.len() + 8 + nonce.len());
+    message.extend_from_slice(endpoint_id.as_bytes());
+    message.extend_from_slice(method.as_bytes());
+    message.extend_from_slice(body.as_bytes());
+    message.extend_from_slice(&timestamp_ms.to_be_bytes());
+    message.extend_from_slice(nonce);
+    message
+}
+
+static TENKI_PROXY_NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Not cryptographically random - doesn't need to be. It only needs to not
+/// repeat from this same process within `TENKI_PROXY_SIGNATURE_WINDOW_MS`,
+/// which a nanosecond timestamp plus a monotonic counter already guarantees,
+/// matching the existing `mint_create_app_session_id` convention rather than
+/// adding a `rand` dependency for this narrow purpose.
+fn mint_tenki_proxy_nonce() -> [u8; 16] {
+    let counter = TENKI_PROXY_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let mut nonce = [0u8; 16];
+    nonce[..8].copy_from_slice(&nanos.to_be_bytes());
+    nonce[8..].copy_from_slice(&counter.to_be_bytes());
+    nonce
+}
+
+/// In-memory only, deliberately not persisted - see
+/// `TENKI_PROXY_SIGNATURE_WINDOW_MS`'s doc comment for the accepted
+/// restart-window gap this implies. Keyed on the raw nonce bytes plus the
+/// claimed endpoint id, since two different callers could otherwise
+/// coincidentally mint the same nonce value with no security consequence,
+/// but should not falsely collide with each other.
+static TENKI_PROXY_SEEN_NONCES: OnceLock<StdMutex<HashMap<(EndpointId, [u8; 16]), u64>>> =
+    OnceLock::new();
+
+fn load_tenki_proxy_whitelist(path: &Path) -> Result<HashSet<EndpointId>> {
+    let contents = std::fs::read_to_string(path)
+        .with_context(|| format!("reading tenki proxy whitelist ({})", path.display()))?;
+    let mut whitelist = HashSet::new();
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let endpoint_id = EndpointId::from_str(line)
+            .with_context(|| format!("parsing whitelisted endpoint id {line:?}"))?;
+        whitelist.insert(endpoint_id);
+    }
+    Ok(whitelist)
+}
+
+/// Verifies a proxied Tenki request end to end: the claimed endpoint is on
+/// the whitelist, the timestamp is fresh, the nonce hasn't been seen before
+/// within the replay window, and the signature actually matches what
+/// `tenki_proxy_signed_message` would have produced. Returns the verified
+/// endpoint id (the caller's real identity, not just what it claimed) on
+/// success - the whitelist check already confirmed it's an id this proxy
+/// trusts, and the signature check confirms the caller genuinely controls
+/// that id's private key, not just that it typed the right hex string.
+fn verify_tenki_proxy_request(
+    envelope: &TenkiProxyEnvelope,
+    method: &str,
+    whitelist: &HashSet<EndpointId>,
+) -> Result<EndpointId> {
+    let endpoint_id = EndpointId::from_str(&envelope.endpoint_id)
+        .context("parsing claimed endpoint id")?;
+    if !whitelist.contains(&endpoint_id) {
+        anyhow::bail!("endpoint {endpoint_id} is not whitelisted for the tenki proxy");
+    }
+    let now = unix_now_ms();
+    let age_ms = now.abs_diff(envelope.timestamp_ms);
+    if age_ms > TENKI_PROXY_SIGNATURE_WINDOW_MS {
+        anyhow::bail!("stale tenki proxy signature ({age_ms}ms old)");
+    }
+    let nonce_bytes = hex::decode(&envelope.nonce).context("decoding nonce")?;
+    let nonce: [u8; 16] = nonce_bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("nonce must be 16 bytes"))?;
+    {
+        let mut seen = TENKI_PROXY_SEEN_NONCES
+            .get_or_init(|| StdMutex::new(HashMap::new()))
+            .lock()
+            .expect("tenki proxy nonce registry lock poisoned");
+        seen.retain(|_, seen_at_ms| now.saturating_sub(*seen_at_ms) <= TENKI_PROXY_SIGNATURE_WINDOW_MS);
+        let key = (endpoint_id, nonce);
+        if seen.contains_key(&key) {
+            anyhow::bail!("replayed tenki proxy nonce");
+        }
+        seen.insert(key, now);
+    }
+    let message = tenki_proxy_signed_message(
+        &endpoint_id,
+        method,
+        &envelope.body,
+        envelope.timestamp_ms,
+        &nonce,
+    );
+    let signature_bytes = hex::decode(&envelope.signature).context("decoding signature")?;
+    let signature_array: [u8; 64] = signature_bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("signature must be 64 bytes"))?;
+    let signature = Signature::from_bytes(&signature_array);
+    endpoint_id
+        .verify(&message, &signature)
+        .context("tenki proxy signature verification failed")?;
+    Ok(endpoint_id)
+}
+
+/// Serves `POST /tenki-proxy/<method>` - the resource-server half of the
+/// design in [[project_ios_chassis_architecture]]. Only useful on whichever
+/// sidecar actually holds the real Tenki key (today, that would be
+/// nobody.news once reconfigured; the route itself has no hardcoded
+/// awareness of which host it's running on, it just naturally does nothing
+/// useful anywhere `load_tenki_config` resolves to `TenkiAuth::Proxied`
+/// rather than `TenkiAuth::Direct`, and fails closed if the whitelist file
+/// itself is missing/unreadable rather than defaulting to an empty,
+/// silently-permissive list).
+async fn handle_tenki_proxy_request(
+    endpoint: &Endpoint,
+    method: &str,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    let config = load_tenki_config(endpoint)?;
+    let TenkiAuth::Direct { api_key } = &config.auth else {
+        anyhow::bail!("this sidecar is itself in proxied mode - it has no real Tenki key to forward with");
+    };
+    let whitelist_path = std::env::var_os(TENKI_PROXY_WHITELIST_FILE_ENV)
+        .context("BOTTOM_UP_TENKI_PROXY_WHITELIST_FILE not set; tenki proxy is disabled")?;
+    let whitelist = load_tenki_proxy_whitelist(Path::new(&whitelist_path))?;
+    let envelope: TenkiProxyEnvelope =
+        serde_json::from_slice(body).context("parsing tenki proxy envelope")?;
+    let caller = verify_tenki_proxy_request(&envelope, method, &whitelist)?;
+    println!("{} tenki proxy: forwarding {method} for {caller}", unix_now_ms());
+    let inner_body: serde_json::Value =
+        serde_json::from_str(&envelope.body).context("parsing tenki proxy inner body")?;
+    let http = reqwest::Client::new();
+    let auth = TenkiAuth::Direct {
+        api_key: api_key.clone(),
+    };
+    let result = tenki_call(&http, &auth, method, &inner_body).await?;
+    serde_json::to_vec(&result).context("encoding tenki proxy response")
 }
 
 #[derive(Clone, Copy, Serialize, PartialEq, Eq)]
@@ -4684,7 +4940,7 @@ async fn handle_start_create_app(
     if !request.agree_to_pay {
         anyhow::bail!("payment checkbox must be checked");
     }
-    let config = load_tenki_config()?;
+    let config = load_tenki_config(&endpoint)?;
 
     let session_id = mint_create_app_session_id();
     let session = Arc::new(StdMutex::new(CreateAppSession {
@@ -4798,7 +5054,7 @@ async fn run_create_app_session(
     let http = reqwest::Client::new();
     let deadline = Instant::now() + TENKI_SESSION_MAX_LIFETIME;
 
-    let who = tenki_call(&http, &config.api_key, "WhoAmI", &serde_json::json!({})).await?;
+    let who = tenki_call(&http, &config.auth, "WhoAmI", &serde_json::json!({})).await?;
     let owner_id = who
         .get("ownerId")
         .and_then(|value| value.as_str())
@@ -4814,7 +5070,7 @@ async fn run_create_app_session(
     // this is now the one launch path for either kind.
     let template = tenki_call(
         &http,
-        &config.api_key,
+        &config.auth,
         "GetTemplate",
         &serde_json::json!({"template_id": config.template_id}),
     )
@@ -4853,7 +5109,7 @@ async fn run_create_app_session(
             "PORT": "8080",
         },
     });
-    let created = tenki_call(&http, &config.api_key, "CreateSession", &create_body).await?;
+    let created = tenki_call(&http, &config.auth, "CreateSession", &create_body).await?;
     let tenki_session_id = created
         .get("session")
         .and_then(|value| value.get("id"))
@@ -4885,7 +5141,7 @@ async fn run_create_app_session(
     // precisely so this cleanup still runs on expiry).
     match tenki_call(
         &http,
-        &config.api_key,
+        &config.auth,
         "TerminateSession",
         &serde_json::json!({"session_id": tenki_session_id}),
     )
@@ -4928,7 +5184,7 @@ async fn run_create_app_session_inner(
         }
         let snapshot = tenki_call(
             http,
-            &config.api_key,
+            &config.auth,
             "GetSession",
             &serde_json::json!({"session_id": tenki_session_id}),
         )
@@ -4952,7 +5208,7 @@ async fn run_create_app_session_inner(
 
     let exposed = tenki_call(
         http,
-        &config.api_key,
+        &config.auth,
         "ExposePort",
         &serde_json::json!({"session_id": tenki_session_id, "port": 8080}),
     )
@@ -5353,6 +5609,31 @@ async fn handle_empty_host_request(
             &body,
         )
         .await;
+        return match response {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{:?}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+
+    // Resource-server half of the Tenki-proxy design (see
+    // [[project_ios_chassis_architecture]]): only ever does anything useful
+    // on whichever sidecar holds the real Tenki key and a configured
+    // whitelist file - everywhere else this 400s the same way create-app
+    // itself does when unconfigured, no special-casing by hostname needed.
+    if method == "POST" && path.starts_with("/tenki-proxy/") {
+        let tenki_method = path.strip_prefix("/tenki-proxy/").unwrap_or("");
+        let response = handle_tenki_proxy_request(&endpoint, tenki_method, &body).await;
         return match response {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
