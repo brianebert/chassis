@@ -82,6 +82,20 @@ const TENKI_ANTHROPIC_KEY_FILE_ENV: &str = "BOTTOM_UP_TENKI_ANTHROPIC_KEY_FILE";
 // Mutually exclusive with TENKI_API_KEY_FILE_ENV in practice - if both are
 // set, proxied mode wins (see load_tenki_config).
 const TENKI_PROXY_URL_ENV: &str = "BOTTOM_UP_TENKI_PROXY_URL";
+// Set on whichever sidecar holds the real Tenki key purely to serve
+// /tenki-proxy/<method> on other, whitelisted sidecars' behalf (nobody.news)
+// - NOT to imply that host's own local /create-app should also work. Direct
+// mode's whole point is "this process can call Tenki with its own key," and
+// nothing about that check involves the whitelist at all (the whitelist only
+// ever gated the proxy route) - so a Direct-mode host's own /create-app
+// silently bypassed the whitelist entirely, letting anyone who can reach its
+// public web UI spend real money with no check whatsoever. Confirmed live
+// 2026-09-26 on nobody.news, whose own EndpointId is deliberately excluded
+// from the whitelist precisely because it's not supposed to be a caller of
+// its own key this way. Set this to disable the local /create-app UI/POST
+// entirely on such a host, independent of whether Tenki secrets are
+// otherwise configured for the proxy route's own forwarding use.
+const TENKI_PROXY_ONLY_ENV: &str = "BOTTOM_UP_TENKI_PROXY_ONLY";
 // Only meaningful on the sidecar acting as the proxy (holds the real key).
 // Plain newline-delimited file, one hex EndpointId per line, '#' comments -
 // deliberately not a chassis doc: every other piece of shared state in this
@@ -4871,6 +4885,19 @@ async fn handle_tenki_proxy_request(
 /// would make the status check fail for an unrelated reason.
 async fn handle_whitelist_status_request(endpoint: &Endpoint) -> Result<Vec<u8>> {
     let endpoint_id = endpoint.id();
+    // A proxy-only host's real Tenki key exists purely to forward already-
+    // verified, whitelisted callers' requests - its own local /create-app is
+    // hard-disabled (see handle_start_create_app) regardless of this env
+    // var, so report the same "disabled" the UI already knows how to render
+    // rather than teaching it a fifth mode for one host's special case.
+    if std::env::var_os(TENKI_PROXY_ONLY_ENV).is_some() {
+        return serde_json::to_vec(&serde_json::json!({
+            "mode": "disabled",
+            "endpoint_id": endpoint_id.to_string(),
+            "whitelisted": serde_json::Value::Null,
+        }))
+        .context("encoding whitelist status response");
+    }
     if let Ok(proxy_url) = std::env::var(TENKI_PROXY_URL_ENV) {
         let auth = TenkiAuth::Proxied {
             proxy_url,
@@ -4999,6 +5026,12 @@ async fn handle_start_create_app(
     provider: SharedProviderInfo,
     body: &[u8],
 ) -> Result<Vec<u8>> {
+    if std::env::var_os(TENKI_PROXY_ONLY_ENV).is_some() {
+        anyhow::bail!(
+            "create-app is not available directly on this host - it only proxies \
+             Tenki access for other, whitelisted chassis instances"
+        );
+    }
     let request: CreateAppRequest =
         serde_json::from_slice(body).context("parsing create-app request")?;
     // This one check *is* the stub payment gate - the future real-payment
