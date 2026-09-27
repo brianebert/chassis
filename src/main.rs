@@ -5481,12 +5481,25 @@ const CREATE_APP_PAGE: &str = r#"<!doctype html>
   <iframe id="preview" hidden></iframe>
 </div>
 <script>
+// This page is served unchanged regardless of which sidecar or reverse-
+// proxy prefix loaded it (e.g. nobody.news fronts chassis at /apps/...),
+// so a hardcoded absolute path like '/create-app' silently breaks under
+// any such prefix - exactly the bug that already broke chat's Send button
+// on nobody.news once (see chat.js's own pathPrefix()). This page is always
+// mounted at a fixed, known trailing segment ('/create-app'), so the prefix
+// is just whatever comes before that in the current URL.
+function pathPrefix() {
+  const path = window.location.pathname;
+  const idx = path.indexOf('/create-app');
+  return idx > 0 ? path.slice(0, idx) : '';
+}
+
 // Checked once on load, not polled - whitelist status doesn't change while
 // this tab is open, and an admin adding this endpoint id happens entirely
 // out of band (see [[project_ios_chassis_architecture]]).
 (async () => {
   try {
-    const r = await fetch('/create-app/whitelist-status');
+    const r = await fetch(pathPrefix() + '/create-app/whitelist-status');
     const j = await r.json();
     const el = document.getElementById('whitelist-status');
     if (j.mode === 'disabled') {
@@ -5523,7 +5536,7 @@ startBtn.addEventListener('click', async () => {
   }
   startBtn.disabled = true;
   try {
-    const r = await fetch('/create-app', {
+    const r = await fetch(pathPrefix() + '/create-app', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({agree_to_pay: true}),
@@ -5552,7 +5565,7 @@ startBtn.addEventListener('click', async () => {
 // out - while sendBeacon is specifically designed to survive that.
 window.addEventListener('pagehide', () => {
   if (activeSessionId) {
-    navigator.sendBeacon('/create-app/' + activeSessionId + '/stop');
+    navigator.sendBeacon(pathPrefix() + '/create-app/' + activeSessionId + '/stop');
   }
 });
 
@@ -5571,7 +5584,7 @@ const MAX_PREVIEW_LOAD_ATTEMPTS = 10;
 async function poll(id) {
   let statusText, j = null;
   try {
-    const r = await fetch('/create-app/' + id + '/status');
+    const r = await fetch(pathPrefix() + '/create-app/' + id + '/status');
     if (!r.ok) {
       statusText = 'error: ' + await r.text();
     } else {
@@ -7802,7 +7815,7 @@ async fn landing_page(
       <label for="ticket">App ticket (paste an "appaaa..." string from a "Read ticket"/"Write ticket" button above)</label><br>
       <textarea id="ticket" name="ticket" rows="6" style="box-sizing:border-box;width:100%;"></textarea>
     </p>
-    <p><a class="btn-link" href="{prefix}/create-app">Create app</a></p>
+    <p><a class="btn-link" id="createAppLink" href="{prefix}/create-app">Create app</a> <span id="createAppStatus"></span></p>
   </form>
   <script>
     const ticketField = document.getElementById('ticketField');
@@ -7922,6 +7935,31 @@ async fn landing_page(
         window.location.reload();
         return;
       }}
+    }});
+
+    // Check whitelist status as soon as "Create app" is clicked, rather
+    // than waiting for the create-app page's own on-load check (which
+    // still runs too, for anyone who lands there directly) - lets someone
+    // who isn't whitelisted see why right here, without a page navigation
+    // that just leads to the same message anyway. Fails open: any error
+    // checking status just lets the click through normally rather than
+    // blocking real usage over a broken check.
+    document.getElementById('createAppLink').addEventListener('click', async (event) => {{
+      const link = event.currentTarget;
+      event.preventDefault();
+      const statusEl = document.getElementById('createAppStatus');
+      try {{
+        const response = await fetch('{prefix}/create-app/whitelist-status');
+        const status = await response.json();
+        if (status.mode === 'proxied' && status.whitelisted === false) {{
+          statusEl.innerHTML = 'Not yet whitelisted. Post this ID on the <b>chassis</b> '
+            + 'chat topic to request access: <code>' + status.endpoint_id + '</code>';
+          return;
+        }}
+      }} catch (err) {{
+        // fall through to navigating normally
+      }}
+      window.location.href = link.href;
     }});
   </script>
 </body>
