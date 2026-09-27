@@ -97,6 +97,11 @@ const TENKI_PROXY_WHITELIST_FILE_ENV: &str = "BOTTOM_UP_TENKI_PROXY_WHITELIST_FI
 // restart has a brief window where a very recent nonce could theoretically
 // replay - accepted as proportionate for a first pass.
 const TENKI_PROXY_SIGNATURE_WINDOW_MS: u64 = 60_000;
+// A pseudo-method on the same /tenki-proxy/<method> route - never forwarded
+// to Tenki, answered locally instead. Deliberately kebab-case, unlike every
+// real Tenki method (WhoAmI, CreateSession, ...), so it can never collide
+// with or be mistaken for a real upstream RPC name.
+const TENKI_CHECK_WHITELIST_METHOD: &str = "chassis-check-whitelist";
 const TENKI_BUDGET_USD_ENV: &str = "BOTTOM_UP_TENKI_BUDGET_USD";
 const TENKI_MODEL_ENV: &str = "BOTTOM_UP_TENKI_MODEL";
 const TENKI_POLL_INTERVAL_SECS_ENV: &str = "BOTTOM_UP_TENKI_POLL_INTERVAL_SECS";
@@ -4744,24 +4749,16 @@ fn load_tenki_proxy_whitelist(path: &Path) -> Result<HashSet<EndpointId>> {
     Ok(whitelist)
 }
 
-/// Verifies a proxied Tenki request end to end: the claimed endpoint is on
-/// the whitelist, the timestamp is fresh, the nonce hasn't been seen before
-/// within the replay window, and the signature actually matches what
-/// `tenki_proxy_signed_message` would have produced. Returns the verified
-/// endpoint id (the caller's real identity, not just what it claimed) on
-/// success - the whitelist check already confirmed it's an id this proxy
-/// trusts, and the signature check confirms the caller genuinely controls
-/// that id's private key, not just that it typed the right hex string.
-fn verify_tenki_proxy_request(
-    envelope: &TenkiProxyEnvelope,
-    method: &str,
-    whitelist: &HashSet<EndpointId>,
-) -> Result<EndpointId> {
+/// Verifies the freshness/replay-protection/signature on a proxy envelope -
+/// deliberately NOT whitelist membership, so the check-whitelist pseudo-
+/// method can give an unlisted caller a definitive, non-error answer rather
+/// than a rejection. Returns the verified endpoint id (the caller's real
+/// identity, not just what it claimed) on success - a genuinely fresh,
+/// correctly-signed request proves the caller controls that id's private
+/// key, independent of whether it happens to be on any particular list.
+fn verify_tenki_proxy_signature(envelope: &TenkiProxyEnvelope, method: &str) -> Result<EndpointId> {
     let endpoint_id = EndpointId::from_str(&envelope.endpoint_id)
         .context("parsing claimed endpoint id")?;
-    if !whitelist.contains(&endpoint_id) {
-        anyhow::bail!("endpoint {endpoint_id} is not whitelisted for the tenki proxy");
-    }
     let now = unix_now_ms();
     let age_ms = now.abs_diff(envelope.timestamp_ms);
     if age_ms > TENKI_PROXY_SIGNATURE_WINDOW_MS {
@@ -4801,6 +4798,21 @@ fn verify_tenki_proxy_request(
     Ok(endpoint_id)
 }
 
+/// Adds the whitelist requirement on top of `verify_tenki_proxy_signature` -
+/// used for real Tenki-method forwarding, where an unlisted caller must be
+/// rejected outright rather than given a plain answer.
+fn verify_tenki_proxy_request(
+    envelope: &TenkiProxyEnvelope,
+    method: &str,
+    whitelist: &HashSet<EndpointId>,
+) -> Result<EndpointId> {
+    let endpoint_id = verify_tenki_proxy_signature(envelope, method)?;
+    if !whitelist.contains(&endpoint_id) {
+        anyhow::bail!("endpoint {endpoint_id} is not whitelisted for the tenki proxy");
+    }
+    Ok(endpoint_id)
+}
+
 /// Serves `POST /tenki-proxy/<method>` - the resource-server half of the
 /// design in [[project_ios_chassis_architecture]]. Only useful on whichever
 /// sidecar actually holds the real Tenki key (today, that would be
@@ -4809,21 +4821,32 @@ fn verify_tenki_proxy_request(
 /// useful anywhere `load_tenki_config` resolves to `TenkiAuth::Proxied`
 /// rather than `TenkiAuth::Direct`, and fails closed if the whitelist file
 /// itself is missing/unreadable rather than defaulting to an empty,
-/// silently-permissive list).
+/// silently-permissive list). `TENKI_CHECK_WHITELIST_METHOD` is answered
+/// straight from the whitelist file, before any of that - it needs no real
+/// Tenki key at all, only the signature check and the list itself.
 async fn handle_tenki_proxy_request(
     endpoint: &Endpoint,
     method: &str,
     body: &[u8],
 ) -> Result<Vec<u8>> {
-    let config = load_tenki_config(endpoint)?;
-    let TenkiAuth::Direct { api_key } = &config.auth else {
-        anyhow::bail!("this sidecar is itself in proxied mode - it has no real Tenki key to forward with");
-    };
     let whitelist_path = std::env::var_os(TENKI_PROXY_WHITELIST_FILE_ENV)
         .context("BOTTOM_UP_TENKI_PROXY_WHITELIST_FILE not set; tenki proxy is disabled")?;
     let whitelist = load_tenki_proxy_whitelist(Path::new(&whitelist_path))?;
     let envelope: TenkiProxyEnvelope =
         serde_json::from_slice(body).context("parsing tenki proxy envelope")?;
+
+    if method == TENKI_CHECK_WHITELIST_METHOD {
+        let caller = verify_tenki_proxy_signature(&envelope, method)?;
+        let whitelisted = whitelist.contains(&caller);
+        println!("{} tenki proxy: whitelist check for {caller} -> {whitelisted}", unix_now_ms());
+        return serde_json::to_vec(&serde_json::json!({ "whitelisted": whitelisted }))
+            .context("encoding tenki proxy whitelist-check response");
+    }
+
+    let config = load_tenki_config(endpoint)?;
+    let TenkiAuth::Direct { api_key } = &config.auth else {
+        anyhow::bail!("this sidecar is itself in proxied mode - it has no real Tenki key to forward with");
+    };
     let caller = verify_tenki_proxy_request(&envelope, method, &whitelist)?;
     println!("{} tenki proxy: forwarding {method} for {caller}", unix_now_ms());
     let inner_body: serde_json::Value =
@@ -4834,6 +4857,49 @@ async fn handle_tenki_proxy_request(
     };
     let result = tenki_call(&http, &auth, method, &inner_body).await?;
     serde_json::to_vec(&result).context("encoding tenki proxy response")
+}
+
+/// Serves `GET /create-app/whitelist-status` - lets a sidecar (and the
+/// create-app page's own JS) find out whether it's currently able to use
+/// create-app at all: `mode` is `"direct"` (holds its own real Tenki key,
+/// no whitelist question applies), `"proxied"` (relies on another chassis
+/// instance's /tenki-proxy - `whitelisted` then reports the real answer, or
+/// `null` if the proxy couldn't be reached to ask), or `"disabled"` (no
+/// Tenki config at all). Deliberately does not go through
+/// `load_tenki_config` - that requires an Anthropic key file too, which has
+/// nothing to do with whether this sidecar can reach the proxy at all and
+/// would make the status check fail for an unrelated reason.
+async fn handle_whitelist_status_request(endpoint: &Endpoint) -> Result<Vec<u8>> {
+    let endpoint_id = endpoint.id();
+    if let Ok(proxy_url) = std::env::var(TENKI_PROXY_URL_ENV) {
+        let auth = TenkiAuth::Proxied {
+            proxy_url,
+            endpoint_id,
+            endpoint_secret: endpoint.secret_key().clone(),
+        };
+        let http = reqwest::Client::new();
+        let whitelisted = tenki_call(&http, &auth, TENKI_CHECK_WHITELIST_METHOD, &serde_json::json!({}))
+            .await
+            .ok()
+            .and_then(|value| value.get("whitelisted").and_then(|v| v.as_bool()));
+        return serde_json::to_vec(&serde_json::json!({
+            "mode": "proxied",
+            "endpoint_id": endpoint_id.to_string(),
+            "whitelisted": whitelisted,
+        }))
+        .context("encoding whitelist status response");
+    }
+    let mode = if std::env::var_os(TENKI_API_KEY_FILE_ENV).is_some() {
+        "direct"
+    } else {
+        "disabled"
+    };
+    serde_json::to_vec(&serde_json::json!({
+        "mode": mode,
+        "endpoint_id": endpoint_id.to_string(),
+        "whitelisted": serde_json::Value::Null,
+    }))
+    .context("encoding whitelist status response")
 }
 
 #[derive(Clone, Copy, Serialize, PartialEq, Eq)]
@@ -5401,8 +5467,11 @@ const CREATE_APP_PAGE: &str = r#"<!doctype html>
   #status-line { color: #666; font-size: 14px; margin-top: 1rem; }
   #preview { width: 100%; height: 70vh; border: 1px solid #ccc; margin-top: 1rem; }
   button { padding: 8px 16px; }
+  #whitelist-status { background: #fff3cd; border: 1px solid #e0c46c; padding: 0.75rem 1rem; border-radius: 4px; margin-top: 1rem; }
+  #whitelist-status code { user-select: all; }
 </style>
 <h1>Create app</h1>
+<div id="whitelist-status" hidden></div>
 <div id="form">
   <label><input type="checkbox" id="agree"> I pay $1</label>
   <p><button id="start">Start</button></p>
@@ -5412,6 +5481,34 @@ const CREATE_APP_PAGE: &str = r#"<!doctype html>
   <iframe id="preview" hidden></iframe>
 </div>
 <script>
+// Checked once on load, not polled - whitelist status doesn't change while
+// this tab is open, and an admin adding this endpoint id happens entirely
+// out of band (see [[project_ios_chassis_architecture]]).
+(async () => {
+  try {
+    const r = await fetch('/create-app/whitelist-status');
+    const j = await r.json();
+    const el = document.getElementById('whitelist-status');
+    if (j.mode === 'disabled') {
+      el.hidden = false;
+      el.textContent = 'App creation is not configured on this sidecar.';
+      document.getElementById('form').hidden = true;
+    } else if (j.mode === 'proxied' && j.whitelisted === false) {
+      el.hidden = false;
+      el.innerHTML = 'Not yet whitelisted for app creation. Post this ID on the '
+        + '<b>chassis</b> chat topic to request access: <code>' + j.endpoint_id + '</code>';
+      document.getElementById('form').hidden = true;
+    } else if (j.mode === 'proxied' && j.whitelisted === null) {
+      el.hidden = false;
+      el.textContent = 'Could not reach the app-creation proxy to check whitelist status - try again shortly.';
+    }
+    // mode === 'direct', or mode === 'proxied' with whitelisted === true:
+    // no message needed, the form stays visible as normal.
+  } catch (err) {
+    // Fail open - a broken status check shouldn't block the form itself.
+  }
+})();
+
 // The session id of a sandbox this tab is responsible for, if any - used
 // to stop it on pagehide (see below). Cleared once the session reaches a
 // terminal state on its own, since chassis has already closed the Tenki
@@ -5643,6 +5740,24 @@ async fn handle_empty_host_request(
                 write_async_http_response(
                     &mut stream,
                     "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+
+    if (method == "GET" || method == "HEAD") && path == "/create-app/whitelist-status" {
+        return match handle_whitelist_status_request(&endpoint).await {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{:?}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
                     "text/plain; charset=utf-8",
                     body.as_bytes(),
                 )
