@@ -82,6 +82,16 @@ const TENKI_ANTHROPIC_KEY_FILE_ENV: &str = "BOTTOM_UP_TENKI_ANTHROPIC_KEY_FILE";
 // Mutually exclusive with TENKI_API_KEY_FILE_ENV in practice - if both are
 // set, proxied mode wins (see load_tenki_config).
 const TENKI_PROXY_URL_ENV: &str = "BOTTOM_UP_TENKI_PROXY_URL";
+// Overrides the message /create-app's page shows in "disabled" mode (see
+// handle_whitelist_status_request) in place of the default "App creation
+// is not configured on this sidecar." - set only on nobody.news, where
+// create-app is permanently disabled (BOTTOM_UP_TENKI_PROXY_ONLY) and
+// visitors should be told to self-host their own chassis instead. Every
+// other sidecar keeps the default, unset. Rendered via the page's own
+// `textContent` assignment, so this is always plain text - deliberately
+// not turned into a real link yet, since there is no installer download to
+// point it at.
+const CREATE_APP_DISABLED_MESSAGE_ENV: &str = "BOTTOM_UP_CREATE_APP_DISABLED_MESSAGE";
 // Set on whichever sidecar holds the real Tenki key purely to serve
 // /tenki-proxy/<method> on other, whitelisted sidecars' behalf (nobody.news)
 // - NOT to imply that host's own local /create-app should also work. Direct
@@ -4891,10 +4901,12 @@ async fn handle_whitelist_status_request(endpoint: &Endpoint) -> Result<Vec<u8>>
     // var, so report the same "disabled" the UI already knows how to render
     // rather than teaching it a fifth mode for one host's special case.
     if std::env::var_os(TENKI_PROXY_ONLY_ENV).is_some() {
+        let message = std::env::var(CREATE_APP_DISABLED_MESSAGE_ENV).ok();
         return serde_json::to_vec(&serde_json::json!({
             "mode": "disabled",
             "endpoint_id": endpoint_id.to_string(),
             "whitelisted": serde_json::Value::Null,
+            "message": message,
         }))
         .context("encoding whitelist status response");
     }
@@ -5706,19 +5718,26 @@ struct PaymentTokenResponse {
 }
 
 /// Submits a user-signed Stellar payment transaction to Horizon and, only
-/// once Horizon confirms it actually succeeded, independently checks
+/// once Horizon itself confirms it actually succeeded, independently checks
 /// Horizon's own decoded operation list (not the client's claim) for a
-/// `payment` operation of at least `CREATE_APP_PRICE_USD_WHOLE` USDC to
-/// `STELLAR_PAYMENT_DESTINATION`, from the configured testnet issuer.
-async fn handle_stellar_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>> {
-    let request: StellarPaymentRequest =
-        serde_json::from_slice(body).context("parsing stellar payment request")?;
+/// `payment` operation of at least `min_amount` of `asset_code`/
+/// `asset_issuer` to `destination`. Returns the confirmed transaction hash.
+/// Shared by /create-app's fixed-destination flow below and the generic
+/// payment-widget flow further down, which supplies its own destination/
+/// amount instead of `STELLAR_PAYMENT_DESTINATION`/`CREATE_APP_PRICE_USD_WHOLE`.
+async fn verify_stellar_payment(
+    destination: &str,
+    asset_code: &str,
+    asset_issuer: &str,
+    min_amount: f64,
+    xdr: &str,
+) -> Result<String> {
     let http = reqwest::Client::new();
 
     let submit_url = format!("{}/transactions", STELLAR_TESTNET.horizon_base);
     let response = http
         .post(&submit_url)
-        .form(&[("tx", request.xdr.as_str())])
+        .form(&[("tx", xdr)])
         .send()
         .await
         .context("submitting transaction to Horizon")?;
@@ -5759,22 +5778,35 @@ async fn handle_stellar_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<
 
     let paid_enough = records.iter().any(|op| {
         op.get("type").and_then(|v| v.as_str()) == Some("payment")
-            && op.get("to").and_then(|v| v.as_str()) == Some(STELLAR_PAYMENT_DESTINATION)
-            && op.get("asset_code").and_then(|v| v.as_str()) == Some("USDC")
-            && op.get("asset_issuer").and_then(|v| v.as_str()) == Some(STELLAR_TESTNET.usdc_issuer)
+            && op.get("to").and_then(|v| v.as_str()) == Some(destination)
+            && op.get("asset_code").and_then(|v| v.as_str()) == Some(asset_code)
+            && op.get("asset_issuer").and_then(|v| v.as_str()) == Some(asset_issuer)
             && op
                 .get("amount")
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.parse::<f64>().ok())
-                .map(|amount| amount >= CREATE_APP_PRICE_USD_WHOLE as f64)
+                .map(|amount| amount >= min_amount)
                 .unwrap_or(false)
     });
     if !paid_enough {
         anyhow::bail!(
-            "confirmed transaction {hash} does not include a payment of at least {} USDC to {STELLAR_PAYMENT_DESTINATION}",
-            CREATE_APP_PRICE_USD_WHOLE
+            "confirmed transaction {hash} does not include a payment of at least {min_amount} {asset_code} to {destination}"
         );
     }
+    Ok(hash)
+}
+
+async fn handle_stellar_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>> {
+    let request: StellarPaymentRequest =
+        serde_json::from_slice(body).context("parsing stellar payment request")?;
+    let hash = verify_stellar_payment(
+        STELLAR_PAYMENT_DESTINATION,
+        "USDC",
+        STELLAR_TESTNET.usdc_issuer,
+        CREATE_APP_PRICE_USD_WHOLE as f64,
+        &request.xdr,
+    )
+    .await?;
 
     let source = format!("stellar:{hash}");
     if !claim_payment_source(&source) {
@@ -5790,16 +5822,19 @@ async fn handle_stellar_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<
 /// Polls the given EVM network's own RPC for `tx_hash`'s receipt until it's
 /// mined (or this call times out), then independently decodes the actual
 /// transaction's own calldata (not the client's claim) to confirm it's a
-/// `transfer(address,uint256)` call paying at least
-/// `CREATE_APP_PRICE_USD_WHOLE` USDC to `EVM_PAYMENT_DESTINATION` on that
-/// network's official USDC contract.
-async fn handle_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>> {
-    let request: EvmPaymentRequest =
-        serde_json::from_slice(body).context("parsing evm payment request")?;
-    let network = EVM_NETWORKS
-        .iter()
-        .find(|n| n.key == request.network)
-        .with_context(|| format!("unknown network {:?}", request.network))?;
+/// `transfer(address,uint256)` call paying at least `min_units` to
+/// `destination` on `contract`. Returns the confirmed amount, in the
+/// token's smallest unit. Shared by /create-app's fixed-destination flow
+/// below and the generic payment-widget flow further down, which supplies
+/// its own destination/amount instead of `EVM_PAYMENT_DESTINATION`/
+/// `CREATE_APP_PRICE_USD_WHOLE`.
+async fn verify_evm_payment(
+    network: &EvmNetworkConfig,
+    contract: &str,
+    destination: &str,
+    min_units: u128,
+    tx_hash: &str,
+) -> Result<u128> {
     let http = reqwest::Client::new();
 
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -5810,7 +5845,7 @@ async fn handle_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>>
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "eth_getTransactionReceipt",
-                "params": [request.tx_hash],
+                "params": [tx_hash],
             }))
             .send()
             .await
@@ -5822,10 +5857,7 @@ async fn handle_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>>
             Some(result) if !result.is_null() => break result.clone(),
             _ => {
                 if Instant::now() >= deadline {
-                    anyhow::bail!(
-                        "timed out waiting for transaction {} to be mined",
-                        request.tx_hash
-                    );
+                    anyhow::bail!("timed out waiting for transaction {tx_hash} to be mined");
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
@@ -5835,8 +5867,7 @@ async fn handle_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>>
     let receipt_status = receipt.get("status").and_then(|v| v.as_str());
     if receipt_status != Some("0x1") {
         anyhow::bail!(
-            "transaction {} did not succeed on-chain (status {:?})",
-            request.tx_hash,
+            "transaction {tx_hash} did not succeed on-chain (status {:?})",
             receipt_status
         );
     }
@@ -5844,11 +5875,8 @@ async fn handle_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>>
         .get("to")
         .and_then(|v| v.as_str())
         .context("receipt missing 'to' field")?;
-    if !receipt_to.eq_ignore_ascii_case(network.usdc_contract) {
-        anyhow::bail!(
-            "transaction {} was not sent to the USDC contract",
-            request.tx_hash
-        );
+    if !receipt_to.eq_ignore_ascii_case(contract) {
+        anyhow::bail!("transaction {tx_hash} was not sent to the USDC contract");
     }
 
     let tx_response: serde_json::Value = http
@@ -5857,7 +5885,7 @@ async fn handle_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>>
             "jsonrpc": "2.0",
             "id": 1,
             "method": "eth_getTransactionByHash",
-            "params": [request.tx_hash],
+            "params": [tx_hash],
         }))
         .send()
         .await
@@ -5875,27 +5903,38 @@ async fn handle_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>>
     // char) words - the address is right-aligned in its word, so only its
     // last 40 hex chars (20 bytes) are the actual address.
     if input.len() < 8 + 64 + 64 || &input[0..8] != "a9059cbb" {
-        anyhow::bail!(
-            "transaction {} is not an ERC-20 transfer() call",
-            request.tx_hash
-        );
+        anyhow::bail!("transaction {tx_hash} is not an ERC-20 transfer() call");
     }
     let recipient = format!("0x{}", &input[8 + 24..8 + 64]);
-    if !recipient.eq_ignore_ascii_case(EVM_PAYMENT_DESTINATION) {
-        anyhow::bail!(
-            "transaction {} does not pay {EVM_PAYMENT_DESTINATION}",
-            request.tx_hash
-        );
+    if !recipient.eq_ignore_ascii_case(destination) {
+        anyhow::bail!("transaction {tx_hash} does not pay {destination}");
     }
     let amount_hex = &input[8 + 64..8 + 128];
     let amount = u128::from_str_radix(amount_hex, 16).context("parsing transfer amount")?;
-    let required = 10u128.pow(USDC_DECIMALS) * CREATE_APP_PRICE_USD_WHOLE as u128;
-    if amount < required {
+    if amount < min_units {
         anyhow::bail!(
-            "transaction {} pays {amount} units, less than the required {required}",
-            request.tx_hash
+            "transaction {tx_hash} pays {amount} units, less than the required {min_units}"
         );
     }
+    Ok(amount)
+}
+
+async fn handle_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>> {
+    let request: EvmPaymentRequest =
+        serde_json::from_slice(body).context("parsing evm payment request")?;
+    let network = EVM_NETWORKS
+        .iter()
+        .find(|n| n.key == request.network)
+        .with_context(|| format!("unknown network {:?}", request.network))?;
+    let required = 10u128.pow(USDC_DECIMALS) * CREATE_APP_PRICE_USD_WHOLE as u128;
+    verify_evm_payment(
+        network,
+        network.usdc_contract,
+        EVM_PAYMENT_DESTINATION,
+        required,
+        &request.tx_hash,
+    )
+    .await?;
 
     let source = format!("evm:{}:{}", network.key, request.tx_hash);
     if !claim_payment_source(&source) {
@@ -5909,6 +5948,201 @@ async fn handle_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>>
         payment_token: token,
     })
     .context("encoding payment token response")
+}
+
+// --- Generic payment-acceptance component (for the app creator) ---
+//
+// Everything above is /create-app's own fixed-price, fixed-destination
+// flow. These generic siblings power `payment-widget.js` in the
+// app-creator harness so a *generated* app (e.g. a shop) can accept
+// payments to its own wallet for a flexible amount, reusing
+// verify_stellar_payment/verify_evm_payment above so the on-chain
+// verification logic is identical, proven code - only the destination and
+// USD amount are caller-supplied. The token/network/asset list stays
+// scoped to the same configured testnet USDC contracts as /create-app,
+// not an arbitrary asset a generated app could name.
+
+#[derive(Serialize)]
+struct GenericPaymentNetworkOption {
+    key: &'static str,
+    chain: &'static str,
+    label: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chain_id_hex: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usdc_issuer: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usdc_contract: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    horizon_base: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rpc_url: Option<&'static str>,
+    tokens: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+struct GenericPaymentNetworksResponse {
+    networks: Vec<GenericPaymentNetworkOption>,
+}
+
+/// `GET /payment/networks` - like `GET /create-app/payment-options` but
+/// with no destination or price baked in (those are the caller's own, per
+/// use), so any generated app's `payment-widget.js` can build a transaction
+/// without hardcoding a chain, issuer, or contract address.
+fn handle_payment_networks() -> Result<Vec<u8>> {
+    let mut networks = vec![GenericPaymentNetworkOption {
+        key: "stellar-testnet",
+        chain: "stellar",
+        label: "Stellar Testnet",
+        chain_id_hex: None,
+        usdc_issuer: Some(STELLAR_TESTNET.usdc_issuer),
+        usdc_contract: None,
+        horizon_base: Some(STELLAR_TESTNET.horizon_base),
+        rpc_url: None,
+        tokens: &["USDC"],
+    }];
+    for network in EVM_NETWORKS {
+        networks.push(GenericPaymentNetworkOption {
+            key: network.key,
+            chain: "evm",
+            label: network.label,
+            chain_id_hex: Some(network.chain_id_hex),
+            usdc_issuer: None,
+            usdc_contract: Some(network.usdc_contract),
+            horizon_base: None,
+            rpc_url: Some(network.rpc_url),
+            tokens: &["USDC"],
+        });
+    }
+    serde_json::to_vec(&GenericPaymentNetworksResponse { networks })
+        .context("encoding payment networks")
+}
+
+/// Signs proof that `context` (a specific, already-independently-verified
+/// on-chain payment) really happened - a bearer receipt for a generated
+/// app's own client-side code to act on or store, unlike
+/// `mint_payment_token`/`consume_payment_token` above this has no registry
+/// and nothing to later consume anywhere in chassis. Deliberately its own
+/// function rather than reusing `mint_payment_token`: that one inserts into
+/// the same map `consume_payment_token` checks for `/create-app` itself, so
+/// sharing it would let a generic payment receipt be replayed to start a
+/// free create-app session.
+fn sign_payment_receipt(endpoint: &Endpoint, context: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let message = format!("payment-receipt|{context}|{nanos}");
+    let signature = endpoint.secret_key().sign(message.as_bytes());
+    hex::encode(signature.to_bytes())
+}
+
+#[derive(Deserialize)]
+struct GenericStellarPaymentRequest {
+    xdr: String,
+    destination: String,
+    min_amount: f64,
+}
+
+#[derive(Deserialize)]
+struct GenericEvmPaymentRequest {
+    network: String,
+    tx_hash: String,
+    destination: String,
+    min_amount: f64,
+}
+
+#[derive(Serialize)]
+struct PaymentReceiptResponse {
+    verified: bool,
+    chain: &'static str,
+    network: String,
+    destination: String,
+    asset: &'static str,
+    amount_usd: f64,
+    tx_hash: String,
+    receipt: String,
+}
+
+/// `POST /payment/verify/stellar` - the generic counterpart to
+/// `handle_stellar_payment`, for a caller-supplied `destination`/
+/// `min_amount` instead of /create-app's own fixed constants.
+async fn handle_generic_stellar_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>> {
+    let request: GenericStellarPaymentRequest =
+        serde_json::from_slice(body).context("parsing stellar payment request")?;
+    if request.min_amount <= 0.0 {
+        anyhow::bail!("min_amount must be positive");
+    }
+    let hash = verify_stellar_payment(
+        &request.destination,
+        "USDC",
+        STELLAR_TESTNET.usdc_issuer,
+        request.min_amount,
+        &request.xdr,
+    )
+    .await?;
+
+    let source = format!("stellar:{hash}");
+    if !claim_payment_source(&source) {
+        anyhow::bail!("transaction {hash} has already been redeemed elsewhere");
+    }
+    let receipt = sign_payment_receipt(endpoint, &source);
+    serde_json::to_vec(&PaymentReceiptResponse {
+        verified: true,
+        chain: "stellar",
+        network: "stellar-testnet".to_string(),
+        destination: request.destination,
+        asset: "USDC",
+        amount_usd: request.min_amount,
+        tx_hash: hash,
+        receipt,
+    })
+    .context("encoding payment receipt response")
+}
+
+/// `POST /payment/verify/evm` - the generic counterpart to
+/// `handle_evm_payment`, for a caller-supplied `destination`/`min_amount`
+/// instead of /create-app's own fixed constants.
+async fn handle_generic_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>> {
+    let request: GenericEvmPaymentRequest =
+        serde_json::from_slice(body).context("parsing evm payment request")?;
+    if request.min_amount <= 0.0 {
+        anyhow::bail!("min_amount must be positive");
+    }
+    let network = EVM_NETWORKS
+        .iter()
+        .find(|n| n.key == request.network)
+        .with_context(|| format!("unknown network {:?}", request.network))?;
+    let min_units = (request.min_amount * 10f64.powi(USDC_DECIMALS as i32)).round() as u128;
+    let amount = verify_evm_payment(
+        network,
+        network.usdc_contract,
+        &request.destination,
+        min_units,
+        &request.tx_hash,
+    )
+    .await?;
+
+    let source = format!("evm:{}:{}", network.key, request.tx_hash);
+    if !claim_payment_source(&source) {
+        anyhow::bail!(
+            "transaction {} has already been redeemed elsewhere",
+            request.tx_hash
+        );
+    }
+    let receipt = sign_payment_receipt(endpoint, &source);
+    let amount_usd = amount as f64 / 10f64.powi(USDC_DECIMALS as i32);
+    serde_json::to_vec(&PaymentReceiptResponse {
+        verified: true,
+        chain: "evm",
+        network: network.key.to_string(),
+        destination: request.destination,
+        asset: "USDC",
+        amount_usd,
+        tx_hash: request.tx_hash,
+        receipt,
+    })
+    .context("encoding payment receipt response")
 }
 
 const CREATE_APP_PAGE: &str = r#"<!doctype html>
@@ -5965,7 +6199,7 @@ function pathPrefix() {
     const el = document.getElementById('whitelist-status');
     if (j.mode === 'disabled') {
       el.hidden = false;
-      el.textContent = 'App creation is not configured on this sidecar.';
+      el.textContent = j.message || 'App creation is not configured on this sidecar.';
       document.getElementById('form').hidden = true;
     } else if (j.mode === 'proxied' && j.whitelisted === false) {
       el.hidden = false;
@@ -6416,6 +6650,67 @@ async fn handle_empty_host_request(
 
     if method == "POST" && path == "/create-app/pay/evm" {
         return match handle_evm_payment(&endpoint, &body).await {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{:?}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+
+    // Generic payment-acceptance component for the app creator (see the
+    // "Generic payment-acceptance component" block above /create-app's
+    // page) - available on every sidecar, unlike /create-app itself, since
+    // any generated app anywhere can embed payment-widget.js and pay to its
+    // own wallet. Bare top-level paths, not under any /documents/<ns>/ or
+    // /<name>/ prefix, so a generated app's own pathPrefix()-relative fetch
+    // reaches this regardless of which app is currently mounted.
+    if (method == "GET" || method == "HEAD") && path == "/payment/networks" {
+        return match handle_payment_networks() {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{:?}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+
+    if method == "POST" && path == "/payment/verify/stellar" {
+        return match handle_generic_stellar_payment(&endpoint, &body).await {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{:?}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+
+    if method == "POST" && path == "/payment/verify/evm" {
+        return match handle_generic_evm_payment(&endpoint, &body).await {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
             }
