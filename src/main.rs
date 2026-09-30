@@ -5009,7 +5009,7 @@ fn mint_create_app_session_id() -> String {
 #[derive(Deserialize)]
 struct CreateAppRequest {
     #[serde(default)]
-    agree_to_pay: bool,
+    payment_token: String,
 }
 
 #[derive(Serialize)]
@@ -5034,10 +5034,13 @@ async fn handle_start_create_app(
     }
     let request: CreateAppRequest =
         serde_json::from_slice(body).context("parsing create-app request")?;
-    // This one check *is* the stub payment gate - the future real-payment
-    // integration point.
-    if !request.agree_to_pay {
-        anyhow::bail!("payment checkbox must be checked");
+    // Real payment gate: payment_token is only minted by handle_stellar_payment
+    // /handle_evm_payment after independently verifying a real on-chain
+    // payment (see those functions, and mint_payment_token/
+    // consume_payment_token below) - single-use, so a token can't be
+    // replayed to start a second session.
+    if request.payment_token.is_empty() || !consume_payment_token(&request.payment_token) {
+        anyhow::bail!("missing or invalid payment token - complete payment first");
     }
     let config = load_tenki_config(&endpoint)?;
 
@@ -5493,21 +5496,446 @@ async fn run_create_app_session_inner(
     Ok(())
 }
 
+// --- create-app payment: pay with USDC on Stellar or an EVM chain --------
+//
+// Users pay their own network fee on every chain (no sponsorship yet - see
+// [[project_create_app_wallet_payments]]). The UI is entirely data-driven
+// off GET /create-app/payment-options, so adding a token or network later
+// is a change to the constants below only - CREATE_APP_PAGE's markup/JS
+// never names a specific chain or token.
+//
+// Stellar: the wallet only signs (Stellar Wallets Kit's signTransaction
+// does not submit) - chassis itself submits the signed XDR to Horizon and,
+// since Horizon's submit call blocks until ledger inclusion or failure,
+// already has a real result by the time it answers the browser.
+//
+// EVM (Ethereum/Polygon): MetaMask both signs and submits in one call
+// (eth_sendTransaction) - there is no way to get a signed-but-unbroadcast
+// raw transaction out of MetaMask's dapp-facing provider. So the browser
+// gets a tx hash back immediately and chassis's job is just to poll
+// eth_getTransactionReceipt until it is mined.
+//
+// Both paths independently verify the actual on-chain effect (destination,
+// asset, amount) from the chain's own data (Horizon's decoded operation
+// list; the EVM transaction's own calldata) rather than trusting the
+// client's claim of having paid - a client only ever gets a payment_token
+// once chassis itself has confirmed a qualifying payment.
+
+const CREATE_APP_PRICE_USD_WHOLE: u64 = 1;
+const USDC_DECIMALS: u32 = 6;
+
+struct StellarNetworkConfig {
+    horizon_base: &'static str,
+    usdc_issuer: &'static str,
+}
+
+const STELLAR_TESTNET: StellarNetworkConfig = StellarNetworkConfig {
+    horizon_base: "https://horizon-testnet.stellar.org",
+    usdc_issuer: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+};
+// Where to be paid. Deliberately a plain constant, not a secrets file -
+// these are public receiving addresses, not credentials.
+const STELLAR_PAYMENT_DESTINATION: &str = "GCLYEKS37OTHS3LIOZOUR2SNQBZVFBP6UEAEKTX6VWD6FVIQK6YZSLV3";
+
+struct EvmNetworkConfig {
+    key: &'static str,
+    label: &'static str,
+    chain_id_hex: &'static str,
+    rpc_url: &'static str,
+    usdc_contract: &'static str,
+}
+
+const EVM_NETWORKS: &[EvmNetworkConfig] = &[
+    EvmNetworkConfig {
+        key: "sepolia",
+        label: "Ethereum Sepolia",
+        chain_id_hex: "0xaa36a7",
+        rpc_url: "https://ethereum-sepolia-rpc.publicnode.com",
+        usdc_contract: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+    },
+    EvmNetworkConfig {
+        key: "amoy",
+        label: "Polygon Amoy",
+        chain_id_hex: "0x13882",
+        rpc_url: "https://polygon-amoy-bor-rpc.publicnode.com",
+        usdc_contract: "0x41E94Eb019C0762f9Bfcf9Fb1E58725BfB0e7582",
+    },
+];
+const EVM_PAYMENT_DESTINATION: &str = "0xDA4F8bed3c0BD6a18Fe7Da8b22b3664C7f2ccfa1";
+
+#[derive(Serialize)]
+struct PaymentNetworkOption {
+    key: &'static str,
+    chain: &'static str,
+    label: &'static str,
+    // Where the client sends the payment - public receiving addresses, not
+    // secrets, so safe to hand out here. The client needs these to build
+    // (Stellar) or encode (EVM) the payment itself.
+    destination: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chain_id_hex: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usdc_issuer: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usdc_contract: Option<&'static str>,
+    tokens: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+struct PaymentOptionsResponse {
+    price_usd: u64,
+    networks: Vec<PaymentNetworkOption>,
+}
+
+fn handle_payment_options() -> Result<Vec<u8>> {
+    let mut networks = vec![PaymentNetworkOption {
+        key: "stellar-testnet",
+        chain: "stellar",
+        label: "Stellar Testnet",
+        destination: STELLAR_PAYMENT_DESTINATION,
+        chain_id_hex: None,
+        usdc_issuer: Some(STELLAR_TESTNET.usdc_issuer),
+        usdc_contract: None,
+        tokens: &["USDC"],
+    }];
+    for network in EVM_NETWORKS {
+        networks.push(PaymentNetworkOption {
+            key: network.key,
+            chain: "evm",
+            label: network.label,
+            destination: EVM_PAYMENT_DESTINATION,
+            chain_id_hex: Some(network.chain_id_hex),
+            usdc_issuer: None,
+            usdc_contract: Some(network.usdc_contract),
+            tokens: &["USDC"],
+        });
+    }
+    serde_json::to_vec(&PaymentOptionsResponse {
+        price_usd: CREATE_APP_PRICE_USD_WHOLE,
+        networks,
+    })
+    .context("encoding payment options")
+}
+
+static PAYMENT_TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
+const PAYMENT_TOKEN_TTL: Duration = Duration::from_secs(600);
+
+fn payment_tokens() -> &'static StdMutex<HashMap<String, Instant>> {
+    static REGISTRY: OnceLock<StdMutex<HashMap<String, Instant>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Every on-chain payment `context` (e.g. `stellar:<hash>` or
+/// `evm:<network>:<tx_hash>`) that has ever been turned into a payment
+/// token - kept for the process's lifetime, not TTL'd like the tokens
+/// themselves, since a real transaction hash is unique forever and the
+/// whole point is to make sure it's only ever redeemed once. Confirmed
+/// live this was actually necessary, not just defensive: verifying the
+/// same already-paid transaction a second time (nothing stops a client
+/// from POSTing the same tx_hash/xdr twice) minted a second, independently
+/// spendable token before this existed - one real $1 payment could launch
+/// two sandbox sessions.
+fn payment_sources() -> &'static StdMutex<HashSet<String>> {
+    static REGISTRY: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+/// Atomically checks whether `context` has already been redeemed and, if
+/// not, claims it - true means this is the first time, false means it was
+/// already spent (by an earlier call, whether or not that call's token was
+/// ever itself consumed).
+fn claim_payment_source(context: &str) -> bool {
+    payment_sources()
+        .lock()
+        .expect("payment source registry lock poisoned")
+        .insert(context.to_string())
+}
+
+/// Mints a single-use token proving `context` (a description of the
+/// specific verified payment, folded into the signed message only for
+/// traceability in logs/debugging - the token itself is opaque to callers)
+/// has been independently confirmed. Signed with this sidecar's own
+/// endpoint secret so it's unguessable without ever needing a new RNG
+/// dependency - the same technique already used for the Tenki-proxy nonce
+/// scheme. Callers must have already called claim_payment_source(context)
+/// successfully - this function only mints, it doesn't itself guard
+/// against redeeming the same payment twice.
+fn mint_payment_token(endpoint: &Endpoint, context: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let counter = PAYMENT_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let message = format!("payment|{context}|{nanos}|{counter}");
+    let signature = endpoint.secret_key().sign(message.as_bytes());
+    let token = hex::encode(signature.to_bytes());
+    let mut map = payment_tokens()
+        .lock()
+        .expect("payment token registry lock poisoned");
+    let now = Instant::now();
+    map.retain(|_, minted_at| now.duration_since(*minted_at) < PAYMENT_TOKEN_TTL);
+    map.insert(token.clone(), now);
+    token
+}
+
+/// Removes and returns whether `token` was a live, unconsumed payment
+/// token - single-use by construction, so the same payment can't start two
+/// sessions.
+fn consume_payment_token(token: &str) -> bool {
+    payment_tokens()
+        .lock()
+        .expect("payment token registry lock poisoned")
+        .remove(token)
+        .is_some()
+}
+
+#[derive(Deserialize)]
+struct StellarPaymentRequest {
+    xdr: String,
+}
+
+#[derive(Deserialize)]
+struct EvmPaymentRequest {
+    network: String,
+    tx_hash: String,
+}
+
+#[derive(Serialize)]
+struct PaymentTokenResponse {
+    payment_token: String,
+}
+
+/// Submits a user-signed Stellar payment transaction to Horizon and, only
+/// once Horizon confirms it actually succeeded, independently checks
+/// Horizon's own decoded operation list (not the client's claim) for a
+/// `payment` operation of at least `CREATE_APP_PRICE_USD_WHOLE` USDC to
+/// `STELLAR_PAYMENT_DESTINATION`, from the configured testnet issuer.
+async fn handle_stellar_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>> {
+    let request: StellarPaymentRequest =
+        serde_json::from_slice(body).context("parsing stellar payment request")?;
+    let http = reqwest::Client::new();
+
+    let submit_url = format!("{}/transactions", STELLAR_TESTNET.horizon_base);
+    let response = http
+        .post(&submit_url)
+        .form(&[("tx", request.xdr.as_str())])
+        .send()
+        .await
+        .context("submitting transaction to Horizon")?;
+    let body_text = response
+        .text()
+        .await
+        .context("reading Horizon submit response")?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&body_text).context("parsing Horizon submit response as JSON")?;
+    if parsed.get("successful").and_then(|v| v.as_bool()) != Some(true) {
+        anyhow::bail!("Stellar transaction did not succeed: {body_text}");
+    }
+    let hash = parsed
+        .get("hash")
+        .and_then(|v| v.as_str())
+        .context("Horizon response missing transaction hash")?
+        .to_string();
+
+    let ops_url = format!(
+        "{}/transactions/{hash}/operations",
+        STELLAR_TESTNET.horizon_base
+    );
+    let ops_response: serde_json::Value = http
+        .get(&ops_url)
+        .send()
+        .await
+        .context("fetching transaction operations from Horizon")?
+        .error_for_status()
+        .context("Horizon operations request failed")?
+        .json()
+        .await
+        .context("parsing Horizon operations response")?;
+    let records = ops_response
+        .get("_embedded")
+        .and_then(|v| v.get("records"))
+        .and_then(|v| v.as_array())
+        .context("Horizon operations response missing records")?;
+
+    let paid_enough = records.iter().any(|op| {
+        op.get("type").and_then(|v| v.as_str()) == Some("payment")
+            && op.get("to").and_then(|v| v.as_str()) == Some(STELLAR_PAYMENT_DESTINATION)
+            && op.get("asset_code").and_then(|v| v.as_str()) == Some("USDC")
+            && op.get("asset_issuer").and_then(|v| v.as_str()) == Some(STELLAR_TESTNET.usdc_issuer)
+            && op
+                .get("amount")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|amount| amount >= CREATE_APP_PRICE_USD_WHOLE as f64)
+                .unwrap_or(false)
+    });
+    if !paid_enough {
+        anyhow::bail!(
+            "confirmed transaction {hash} does not include a payment of at least {} USDC to {STELLAR_PAYMENT_DESTINATION}",
+            CREATE_APP_PRICE_USD_WHOLE
+        );
+    }
+
+    let source = format!("stellar:{hash}");
+    if !claim_payment_source(&source) {
+        anyhow::bail!("transaction {hash} has already been redeemed for a create-app session");
+    }
+    let token = mint_payment_token(endpoint, &source);
+    serde_json::to_vec(&PaymentTokenResponse {
+        payment_token: token,
+    })
+    .context("encoding payment token response")
+}
+
+/// Polls the given EVM network's own RPC for `tx_hash`'s receipt until it's
+/// mined (or this call times out), then independently decodes the actual
+/// transaction's own calldata (not the client's claim) to confirm it's a
+/// `transfer(address,uint256)` call paying at least
+/// `CREATE_APP_PRICE_USD_WHOLE` USDC to `EVM_PAYMENT_DESTINATION` on that
+/// network's official USDC contract.
+async fn handle_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>> {
+    let request: EvmPaymentRequest =
+        serde_json::from_slice(body).context("parsing evm payment request")?;
+    let network = EVM_NETWORKS
+        .iter()
+        .find(|n| n.key == request.network)
+        .with_context(|| format!("unknown network {:?}", request.network))?;
+    let http = reqwest::Client::new();
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let receipt = loop {
+        let rpc_response: serde_json::Value = http
+            .post(network.rpc_url)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "eth_getTransactionReceipt",
+                "params": [request.tx_hash],
+            }))
+            .send()
+            .await
+            .context("calling eth_getTransactionReceipt")?
+            .json()
+            .await
+            .context("parsing eth_getTransactionReceipt response")?;
+        match rpc_response.get("result") {
+            Some(result) if !result.is_null() => break result.clone(),
+            _ => {
+                if Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "timed out waiting for transaction {} to be mined",
+                        request.tx_hash
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+    };
+
+    let receipt_status = receipt.get("status").and_then(|v| v.as_str());
+    if receipt_status != Some("0x1") {
+        anyhow::bail!(
+            "transaction {} did not succeed on-chain (status {:?})",
+            request.tx_hash,
+            receipt_status
+        );
+    }
+    let receipt_to = receipt
+        .get("to")
+        .and_then(|v| v.as_str())
+        .context("receipt missing 'to' field")?;
+    if !receipt_to.eq_ignore_ascii_case(network.usdc_contract) {
+        anyhow::bail!(
+            "transaction {} was not sent to the USDC contract",
+            request.tx_hash
+        );
+    }
+
+    let tx_response: serde_json::Value = http
+        .post(network.rpc_url)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_getTransactionByHash",
+            "params": [request.tx_hash],
+        }))
+        .send()
+        .await
+        .context("calling eth_getTransactionByHash")?
+        .json()
+        .await
+        .context("parsing eth_getTransactionByHash response")?;
+    let input = tx_response
+        .get("result")
+        .and_then(|v| v.get("input"))
+        .and_then(|v| v.as_str())
+        .context("transaction response missing input data")?;
+    let input = input.strip_prefix("0x").unwrap_or(input);
+    // transfer(address,uint256): 4-byte selector + two 32-byte (64 hex
+    // char) words - the address is right-aligned in its word, so only its
+    // last 40 hex chars (20 bytes) are the actual address.
+    if input.len() < 8 + 64 + 64 || &input[0..8] != "a9059cbb" {
+        anyhow::bail!(
+            "transaction {} is not an ERC-20 transfer() call",
+            request.tx_hash
+        );
+    }
+    let recipient = format!("0x{}", &input[8 + 24..8 + 64]);
+    if !recipient.eq_ignore_ascii_case(EVM_PAYMENT_DESTINATION) {
+        anyhow::bail!(
+            "transaction {} does not pay {EVM_PAYMENT_DESTINATION}",
+            request.tx_hash
+        );
+    }
+    let amount_hex = &input[8 + 64..8 + 128];
+    let amount = u128::from_str_radix(amount_hex, 16).context("parsing transfer amount")?;
+    let required = 10u128.pow(USDC_DECIMALS) * CREATE_APP_PRICE_USD_WHOLE as u128;
+    if amount < required {
+        anyhow::bail!(
+            "transaction {} pays {amount} units, less than the required {required}",
+            request.tx_hash
+        );
+    }
+
+    let source = format!("evm:{}:{}", network.key, request.tx_hash);
+    if !claim_payment_source(&source) {
+        anyhow::bail!(
+            "transaction {} has already been redeemed for a create-app session",
+            request.tx_hash
+        );
+    }
+    let token = mint_payment_token(endpoint, &source);
+    serde_json::to_vec(&PaymentTokenResponse {
+        payment_token: token,
+    })
+    .context("encoding payment token response")
+}
+
 const CREATE_APP_PAGE: &str = r#"<!doctype html>
-<title>Create app</title>
+<title>Create Yours</title>
 <style>
   body { font-family: system-ui, sans-serif; max-width: 640px; margin: 3rem auto; padding: 0 1rem; }
+  .subtext { color: #555; margin-top: -0.5rem; }
   #status-line { color: #666; font-size: 14px; margin-top: 1rem; }
   #preview { width: 100%; height: 70vh; border: 1px solid #ccc; margin-top: 1rem; }
   button { padding: 8px 16px; }
   #whitelist-status { background: #fff3cd; border: 1px solid #e0c46c; padding: 0.75rem 1rem; border-radius: 4px; margin-top: 1rem; }
   #whitelist-status code { user-select: all; }
+  #pay label { display: block; margin: 0.75rem 0 0.25rem; font-weight: 600; font-size: 14px; }
+  #pay select { padding: 6px; font: inherit; }
+  #pay-status { color: #666; font-size: 14px; min-height: 1.2em; margin-top: 0.75rem; }
 </style>
-<h1>Create app</h1>
+<h1>Create Yours</h1>
+<p class="subtext">Spend a half hour and a dollar to build your commerce capable chat channel with a variety of wallets.</p>
 <div id="whitelist-status" hidden></div>
 <div id="form">
-  <label><input type="checkbox" id="agree"> I pay $1</label>
-  <p><button id="start">Start</button></p>
+  <div id="pay">
+    <label for="network">Pay with</label>
+    <select id="network"></select>
+    <select id="token"></select>
+    <p><button id="pay-button" disabled>Loading payment options...</button></p>
+    <p id="pay-status"></p>
+  </div>
 </div>
 <div id="working" hidden>
   <div id="status-line">status: <span id="status">launching</span></div>
@@ -5561,32 +5989,188 @@ function pathPrefix() {
 // session by then and there is nothing left to stop.
 let activeSessionId = null;
 
-const startBtn = document.getElementById('start');
-startBtn.addEventListener('click', async () => {
-  if (!document.getElementById('agree').checked) {
-    alert('Check the box first.');
-    return;
+// Pay-with-crypto: entirely data-driven off GET /create-app/payment-options
+// so a new token or network is a server-side constants change only -
+// nothing here names a specific chain or token, everything is populated
+// from whatever the server advertises. Users pay their own network fee on
+// every chain for now (no sponsorship yet).
+let paymentOptions = null;
+
+const networkSelect = document.getElementById('network');
+const tokenSelect = document.getElementById('token');
+const payButton = document.getElementById('pay-button');
+const payStatusEl = document.getElementById('pay-status');
+
+function setPayStatus(message) {
+  payStatusEl.textContent = message || '';
+}
+
+function currentNetwork() {
+  return paymentOptions.networks.find((n) => n.key === networkSelect.value);
+}
+
+function populateTokens() {
+  const network = currentNetwork();
+  tokenSelect.innerHTML = '';
+  for (const token of network.tokens) {
+    const opt = document.createElement('option');
+    opt.value = token;
+    opt.textContent = token;
+    tokenSelect.appendChild(opt);
   }
-  startBtn.disabled = true;
+}
+
+(async () => {
   try {
-    const r = await fetch(pathPrefix() + '/create-app', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({agree_to_pay: true}),
-    });
-    if (!r.ok) {
-      alert(await r.text());
-      startBtn.disabled = false;
-      return;
+    const r = await fetch(pathPrefix() + '/create-app/payment-options');
+    paymentOptions = await r.json();
+    networkSelect.innerHTML = '';
+    for (const network of paymentOptions.networks) {
+      const opt = document.createElement('option');
+      opt.value = network.key;
+      opt.textContent = network.label;
+      networkSelect.appendChild(opt);
     }
-    const j = await r.json();
-    activeSessionId = j.session_id;
-    document.getElementById('form').hidden = true;
-    document.getElementById('working').hidden = false;
-    poll(j.session_id);
+    populateTokens();
+    payButton.textContent = 'Connect wallet and pay $' + paymentOptions.price_usd;
+    payButton.disabled = false;
   } catch (err) {
-    alert(String(err));
-    startBtn.disabled = false;
+    setPayStatus('Could not load payment options - reload the page to try again.');
+  }
+})();
+networkSelect.addEventListener('change', populateTokens);
+
+// Loaded from a CDN as real ES modules, not bundled - this page is a plain
+// static string with no build step. Stellar Wallets Kit (the multi-wallet
+// abstraction) was tried first and rejected: its own published package
+// currently fails to load through every CDN ES-module resolver tested
+// (jsdelivr, esm.sh) because its per-wallet submodules (e.g. the Freighter
+// one) were built against an older @stellar/freighter-api export shape
+// than what those resolvers pull in as "latest" - a real, reproducible
+// upstream version-compatibility bug, not a guess. Freighter's own package
+// loads cleanly on its own, so this talks to it directly for now; revisit
+// Stellar Wallets Kit once that's fixed upstream or this is vendored
+// properly instead of CDN-resolved.
+async function payOnStellar(network) {
+  setPayStatus('Loading Stellar libraries...');
+  const [sdk, freighterModule] = await Promise.all([
+    import('https://cdn.jsdelivr.net/npm/@stellar/stellar-sdk@latest/+esm'),
+    import('https://cdn.jsdelivr.net/npm/@stellar/freighter-api@latest/+esm'),
+  ]);
+  const { TransactionBuilder, Account, Asset, Operation, Networks, BASE_FEE } = sdk;
+  const freighter = freighterModule.default;
+
+  setPayStatus('Connecting to Freighter...');
+  const access = await freighter.requestAccess();
+  if (access.error) throw new Error(access.error.message || String(access.error));
+  const address = access.address;
+
+  setPayStatus('Building the payment transaction...');
+  const horizonBase = 'https://horizon-testnet.stellar.org';
+  const accountResp = await fetch(horizonBase + '/accounts/' + address);
+  if (!accountResp.ok) {
+    throw new Error('could not load your Stellar testnet account - does it have a balance and a USDC trustline?');
+  }
+  const accountJson = await accountResp.json();
+  const account = new Account(address, accountJson.sequence);
+  const usdcAsset = new Asset('USDC', network.usdc_issuer);
+  const tx = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(Operation.payment({
+      destination: network.destination,
+      asset: usdcAsset,
+      amount: String(paymentOptions.price_usd),
+    }))
+    .setTimeout(180)
+    .build();
+
+  setPayStatus('Approve the payment in Freighter...');
+  const signed = await freighter.signTransaction(tx.toXDR(), {
+    networkPassphrase: Networks.TESTNET,
+    address,
+  });
+  if (signed.error) throw new Error(signed.error.message || String(signed.error));
+
+  setPayStatus('Submitting payment...');
+  const payResp = await fetch(pathPrefix() + '/create-app/pay/stellar', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({xdr: signed.signedTxXdr}),
+  });
+  if (!payResp.ok) throw new Error(await payResp.text());
+  const paid = await payResp.json();
+  return paid.payment_token;
+}
+
+async function payOnEvm(network) {
+  if (!window.ethereum) throw new Error('MetaMask is not available');
+  setPayStatus('Connecting to MetaMask...');
+  const [account] = await window.ethereum.request({ method: 'eth_requestAccounts' });
+
+  setPayStatus('Switching network...');
+  try {
+    await window.ethereum.request({
+      method: 'wallet_switchEthereumChain',
+      params: [{ chainId: network.chain_id_hex }],
+    });
+  } catch (switchError) {
+    if (switchError && switchError.code === 4902) {
+      throw new Error('Add ' + network.label + ' to MetaMask first, then try again.');
+    }
+    throw switchError;
+  }
+
+  // ERC-20 transfer(address,uint256), encoded by hand - one fixed call
+  // shape doesn't need a whole ABI-encoding library.
+  const selector = 'a9059cbb';
+  const destinationWord = network.destination.replace(/^0x/, '').toLowerCase().padStart(64, '0');
+  const amountUnits = BigInt(paymentOptions.price_usd) * 1000000n; // USDC: 6 decimals
+  const amountWord = amountUnits.toString(16).padStart(64, '0');
+  const data = '0x' + selector + destinationWord + amountWord;
+
+  setPayStatus('Approve the payment in MetaMask...');
+  const txHash = await window.ethereum.request({
+    method: 'eth_sendTransaction',
+    params: [{ from: account, to: network.usdc_contract, data, value: '0x0' }],
+  });
+
+  setPayStatus('Waiting for the transaction to be mined - this can take a minute...');
+  const payResp = await fetch(pathPrefix() + '/create-app/pay/evm', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ network: network.key, tx_hash: txHash }),
+  });
+  if (!payResp.ok) throw new Error(await payResp.text());
+  const paid = await payResp.json();
+  return paid.payment_token;
+}
+
+async function startSandbox(paymentToken) {
+  const r = await fetch(pathPrefix() + '/create-app', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ payment_token: paymentToken }),
+  });
+  if (!r.ok) throw new Error(await r.text());
+  const j = await r.json();
+  activeSessionId = j.session_id;
+  document.getElementById('form').hidden = true;
+  document.getElementById('working').hidden = false;
+  poll(j.session_id);
+}
+
+payButton.addEventListener('click', async () => {
+  payButton.disabled = true;
+  try {
+    const network = currentNetwork();
+    const paymentToken = network.chain === 'stellar' ? await payOnStellar(network) : await payOnEvm(network);
+    setPayStatus('Payment confirmed - starting your sandbox...');
+    await startSandbox(paymentToken);
+  } catch (err) {
+    setPayStatus('Payment failed: ' + (err && err.message ? err.message : String(err)));
+    payButton.disabled = false;
   }
 });
 
@@ -5778,6 +6362,60 @@ async fn handle_empty_host_request(
         let tenki_method = path.strip_prefix("/tenki-proxy/").unwrap_or("");
         let response = handle_tenki_proxy_request(&endpoint, tenki_method, &body).await;
         return match response {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{:?}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+
+    if (method == "GET" || method == "HEAD") && path == "/create-app/payment-options" {
+        return match handle_payment_options() {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{:?}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+
+    if method == "POST" && path == "/create-app/pay/stellar" {
+        return match handle_stellar_payment(&endpoint, &body).await {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{:?}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+
+    if method == "POST" && path == "/create-app/pay/evm" {
+        return match handle_evm_payment(&endpoint, &body).await {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
             }
