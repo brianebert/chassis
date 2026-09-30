@@ -5333,10 +5333,20 @@ async fn run_create_app_session_inner(
         .context("Tenki ExposePort response missing previewUrl")?
         .to_string();
 
-    update_create_app_session(session, |s| {
-        s.status = CreateAppStatus::Ready;
-        s.preview_url = Some(preview_url.clone());
-    });
+    // Deliberately NOT exposed to the client yet (session.preview_url stays
+    // None, status stays Launching) - see the first-successful-poll branch
+    // below, where it's set instead. Publishing it here, immediately after
+    // ExposePort, used to hand the browser a URL before Tenki's edge route
+    // had actually finished propagating (a confirmed few-second gap even
+    // after ExposePort succeeds - see [[reference-tenki-api-gotchas]]).
+    // The browser's own iframe had no way to detect a bad load (cross-
+    // origin), so it blindly reloaded the iframe on a fixed schedule for
+    // the first ~30s as a workaround - which also nuked the input field's
+    // focus/typed text every time it fired, confirmed live as the cause of
+    // "requires many clicks before typing sticks." Waiting here until this
+    // function's own retry-tolerant poll loop below has already confirmed
+    // the URL is live means the browser only ever sees a URL once, and
+    // never needs to touch the iframe's src a second time.
 
     // Poll the harness's OWN /status endpoint - never a Tenki call - until
     // the user publishes or the budget runs out. Tolerates a bounded run of
@@ -5349,6 +5359,7 @@ async fn run_create_app_session_inner(
     // in a row, not on the first one.
     const MAX_CONSECUTIVE_POLL_FAILURES: u32 = 20;
     let mut consecutive_poll_failures = 0u32;
+    let mut preview_confirmed = false;
     let (final_harness_status, harness_app_name) = loop {
         if Instant::now() >= deadline {
             anyhow::bail!("session exceeded its max lifetime while building");
@@ -5392,6 +5403,13 @@ async fn run_create_app_session_inner(
             }
         };
         consecutive_poll_failures = 0;
+        if !preview_confirmed {
+            preview_confirmed = true;
+            update_create_app_session(session, |s| {
+                s.status = CreateAppStatus::Ready;
+                s.preview_url = Some(preview_url.clone());
+            });
+        }
 
         let harness_status = status
             .get("status")
@@ -6420,17 +6438,17 @@ window.addEventListener('pagehide', () => {
   }
 });
 
-// Tenki's preview URL can briefly 502/404 right after it first appears -
-// GetSession/ExposePort succeeding doesn't guarantee the edge route has
-// finished propagating yet (confirmed live during design; the server-side
-// status poll already tolerates this, but the very first iframe load here
-// does not unless retried). Cross-origin restrictions mean this page can't
-// tell whether the iframe actually rendered the app or an error page, so
-// instead of detecting success, just keep reloading it (with a cache-bust
-// param, since setting .src to an unchanged string is a no-op) for the
-// first several ticks after the preview URL appears, then leave it alone.
-let previewLoadAttempts = 0;
-const MAX_PREVIEW_LOAD_ATTEMPTS = 10;
+// Chassis itself now withholds preview_url from this status response until
+// its own server-side poll of the harness has already confirmed the URL is
+// live (see supervise_create_app_session's preview_confirmed guard) - so by
+// the time this ever sees a non-null preview_url, it's already safe to load
+// exactly once. Previously this reloaded the iframe on a fixed schedule
+// (with a changing cache-bust param) for the first several ticks as a
+// blind workaround for Tenki's edge-route propagation delay - confirmed
+// live to be the cause of a real bug: each reload wiped the input field's
+// focus and any text the user had already typed, requiring several clicks
+// before typing would actually stick.
+let previewUrlSet = null;
 
 async function poll(id) {
   let statusText, j = null;
@@ -6447,10 +6465,10 @@ async function poll(id) {
   }
   document.getElementById('status').textContent = statusText;
   const preview = document.getElementById('preview');
-  if (j && j.preview_url && previewLoadAttempts < MAX_PREVIEW_LOAD_ATTEMPTS) {
+  if (j && j.preview_url && j.preview_url !== previewUrlSet) {
     preview.hidden = false;
-    preview.src = j.preview_url + '?retry=' + previewLoadAttempts;
-    previewLoadAttempts++;
+    preview.src = j.preview_url;
+    previewUrlSet = j.preview_url;
   }
   if (j && (j.status === 'published' || j.status === 'budget_exhausted')) {
     activeSessionId = null;
