@@ -4897,7 +4897,7 @@ async fn handle_whitelist_status_request(endpoint: &Endpoint) -> Result<Vec<u8>>
     let endpoint_id = endpoint.id();
     // A proxy-only host's real Tenki key exists purely to forward already-
     // verified, whitelisted callers' requests - its own local /create-app is
-    // hard-disabled (see handle_start_create_app) regardless of this env
+    // hard-disabled (see start_create_app_session) regardless of this env
     // var, so report the same "disabled" the UI already knows how to render
     // rather than teaching it a fifth mode for one host's special case.
     if std::env::var_os(TENKI_PROXY_ONLY_ENV).is_some() {
@@ -5018,41 +5018,30 @@ fn mint_create_app_session_id() -> String {
     format!("{nanos:x}-{counter:x}")
 }
 
-#[derive(Deserialize)]
-struct CreateAppRequest {
-    #[serde(default)]
-    payment_token: String,
-}
-
 #[derive(Serialize)]
 struct CreateAppStartResponse {
     session_id: String,
 }
 
-async fn handle_start_create_app(
+/// Mints a new create-app session and spawns its supervisor task
+/// immediately - no payment check here. Both payment handlers below
+/// (`handle_stellar_payment`/`handle_evm_payment`) call this the instant a
+/// payment is *submitted*, before it's confirmed, then verify in the
+/// background and kill the session (`kill_unpaid_create_app_session`) if
+/// that verification doesn't pan out.
+fn start_create_app_session(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
     gossip: Gossip,
     presence_peers: SharedPresencePeers,
     provider: SharedProviderInfo,
-    body: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<String> {
     if std::env::var_os(TENKI_PROXY_ONLY_ENV).is_some() {
         anyhow::bail!(
             "create-app is not available directly on this host - it only proxies \
              Tenki access for other, whitelisted chassis instances"
         );
-    }
-    let request: CreateAppRequest =
-        serde_json::from_slice(body).context("parsing create-app request")?;
-    // Real payment gate: payment_token is only minted by handle_stellar_payment
-    // /handle_evm_payment after independently verifying a real on-chain
-    // payment (see those functions, and mint_payment_token/
-    // consume_payment_token below) - single-use, so a token can't be
-    // replayed to start a second session.
-    if request.payment_token.is_empty() || !consume_payment_token(&request.payment_token) {
-        anyhow::bail!("missing or invalid payment token - complete payment first");
     }
     let config = load_tenki_config(&endpoint)?;
 
@@ -5088,8 +5077,25 @@ async fn handle_start_create_app(
         stop_rx,
     ));
 
-    serde_json::to_vec(&CreateAppStartResponse { session_id })
-        .context("encoding create-app response")
+    Ok(session_id)
+}
+
+/// Kills an eagerly-started create-app session because the payment that
+/// triggered it ultimately failed to verify - records a human-readable
+/// reason on the session (surfaced by the client's poll() as "stopped -
+/// <reason>", same display path a user-initiated stop uses) before firing
+/// the same stop signal `/create-app/<id>/stop` does, which tears down the
+/// real Tenki sandbox exactly as that path does.
+fn kill_unpaid_create_app_session(session_id: &str, reason: String) {
+    if let Some(session) = create_app_sessions()
+        .lock()
+        .expect("create-app session registry lock poisoned")
+        .get(session_id)
+        .cloned()
+    {
+        update_create_app_session(&session, |s| s.error = Some(reason));
+    }
+    request_create_app_stop(session_id);
 }
 
 fn create_app_status_json(session_id: &str) -> Result<Vec<u8>> {
@@ -5535,21 +5541,26 @@ async fn run_create_app_session_inner(
 // never names a specific chain or token.
 //
 // Stellar: the wallet only signs (Stellar Wallets Kit's signTransaction
-// does not submit) - chassis itself submits the signed XDR to Horizon and,
-// since Horizon's submit call blocks until ledger inclusion or failure,
-// already has a real result by the time it answers the browser.
+// does not submit) - chassis itself submits the signed XDR to Horizon.
 //
 // EVM (Ethereum/Polygon): MetaMask both signs and submits in one call
 // (eth_sendTransaction) - there is no way to get a signed-but-unbroadcast
 // raw transaction out of MetaMask's dapp-facing provider. So the browser
-// gets a tx hash back immediately and chassis's job is just to poll
-// eth_getTransactionReceipt until it is mined.
+// gets a tx hash back immediately, and mining can take the better part of
+// a minute.
 //
-// Both paths independently verify the actual on-chain effect (destination,
-// asset, amount) from the chain's own data (Horizon's decoded operation
-// list; the EVM transaction's own calldata) rather than trusting the
-// client's claim of having paid - a client only ever gets a payment_token
-// once chassis itself has confirmed a qualifying payment.
+// Both handlers below start the Tenki sandbox the moment a payment is
+// *submitted* - not once it's confirmed - then independently verify the
+// actual on-chain effect (destination, asset, amount) from the chain's own
+// data (Horizon's decoded operation list; the EVM transaction's own
+// calldata) in the background, rather than trusting the client's claim of
+// having paid. If that verification doesn't pan out - the transaction
+// fails, never mines, or has already been redeemed - the session just
+// started is killed the same way a user-initiated stop is
+// (kill_unpaid_create_app_session). This trades a small window of free
+// compute (the time it takes verification to fail) for not making a
+// paying user wait out Horizon/RPC latency before they can start working -
+// a deliberate choice, not an oversight.
 
 const CREATE_APP_PRICE_USD_WHOLE: u64 = 1;
 const USDC_DECIMALS: u32 = 6;
@@ -5647,24 +5658,15 @@ fn handle_payment_options() -> Result<Vec<u8>> {
     .context("encoding payment options")
 }
 
-static PAYMENT_TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
-const PAYMENT_TOKEN_TTL: Duration = Duration::from_secs(600);
-
-fn payment_tokens() -> &'static StdMutex<HashMap<String, Instant>> {
-    static REGISTRY: OnceLock<StdMutex<HashMap<String, Instant>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-/// Every on-chain payment `context` (e.g. `stellar:<hash>` or
-/// `evm:<network>:<tx_hash>`) that has ever been turned into a payment
-/// token - kept for the process's lifetime, not TTL'd like the tokens
-/// themselves, since a real transaction hash is unique forever and the
-/// whole point is to make sure it's only ever redeemed once. Confirmed
-/// live this was actually necessary, not just defensive: verifying the
-/// same already-paid transaction a second time (nothing stops a client
-/// from POSTing the same tx_hash/xdr twice) minted a second, independently
-/// spendable token before this existed - one real $1 payment could launch
-/// two sandbox sessions.
+/// Every on-chain payment `context` (e.g. `stellar:<hash>`,
+/// `stellar-xdr:<xdr>`, or `evm:<network>:<tx_hash>`) that has ever been
+/// claimed - kept for the process's lifetime, since a real transaction
+/// hash (or signed blob) is unique forever and the whole point is to make
+/// sure it's only ever redeemed once. Confirmed live this was actually
+/// necessary, not just defensive: verifying the same already-paid
+/// transaction a second time (nothing stops a client from POSTing the same
+/// tx_hash/xdr twice) could otherwise start two sandbox sessions off one
+/// real $1 payment.
 fn payment_sources() -> &'static StdMutex<HashSet<String>> {
     static REGISTRY: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
     REGISTRY.get_or_init(|| StdMutex::new(HashSet::new()))
@@ -5672,51 +5674,12 @@ fn payment_sources() -> &'static StdMutex<HashSet<String>> {
 
 /// Atomically checks whether `context` has already been redeemed and, if
 /// not, claims it - true means this is the first time, false means it was
-/// already spent (by an earlier call, whether or not that call's token was
-/// ever itself consumed).
+/// already spent.
 fn claim_payment_source(context: &str) -> bool {
     payment_sources()
         .lock()
         .expect("payment source registry lock poisoned")
         .insert(context.to_string())
-}
-
-/// Mints a single-use token proving `context` (a description of the
-/// specific verified payment, folded into the signed message only for
-/// traceability in logs/debugging - the token itself is opaque to callers)
-/// has been independently confirmed. Signed with this sidecar's own
-/// endpoint secret so it's unguessable without ever needing a new RNG
-/// dependency - the same technique already used for the Tenki-proxy nonce
-/// scheme. Callers must have already called claim_payment_source(context)
-/// successfully - this function only mints, it doesn't itself guard
-/// against redeeming the same payment twice.
-fn mint_payment_token(endpoint: &Endpoint, context: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let counter = PAYMENT_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let message = format!("payment|{context}|{nanos}|{counter}");
-    let signature = endpoint.secret_key().sign(message.as_bytes());
-    let token = hex::encode(signature.to_bytes());
-    let mut map = payment_tokens()
-        .lock()
-        .expect("payment token registry lock poisoned");
-    let now = Instant::now();
-    map.retain(|_, minted_at| now.duration_since(*minted_at) < PAYMENT_TOKEN_TTL);
-    map.insert(token.clone(), now);
-    token
-}
-
-/// Removes and returns whether `token` was a live, unconsumed payment
-/// token - single-use by construction, so the same payment can't start two
-/// sessions.
-fn consume_payment_token(token: &str) -> bool {
-    payment_tokens()
-        .lock()
-        .expect("payment token registry lock poisoned")
-        .remove(token)
-        .is_some()
 }
 
 #[derive(Deserialize)]
@@ -5728,11 +5691,6 @@ struct StellarPaymentRequest {
 struct EvmPaymentRequest {
     network: String,
     tx_hash: String,
-}
-
-#[derive(Serialize)]
-struct PaymentTokenResponse {
-    payment_token: String,
 }
 
 /// Submits a user-signed Stellar payment transaction to Horizon and, only
@@ -5814,27 +5772,62 @@ async fn verify_stellar_payment(
     Ok(hash)
 }
 
-async fn handle_stellar_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>> {
+async fn handle_stellar_payment(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    gossip: Gossip,
+    presence_peers: SharedPresencePeers,
+    provider: SharedProviderInfo,
+    body: &[u8],
+) -> Result<Vec<u8>> {
     let request: StellarPaymentRequest =
         serde_json::from_slice(body).context("parsing stellar payment request")?;
-    let hash = verify_stellar_payment(
-        STELLAR_PAYMENT_DESTINATION,
-        "USDC",
-        STELLAR_TESTNET.usdc_issuer,
-        CREATE_APP_PRICE_USD_WHOLE as f64,
-        &request.xdr,
-    )
-    .await?;
 
-    let source = format!("stellar:{hash}");
-    if !claim_payment_source(&source) {
-        anyhow::bail!("transaction {hash} has already been redeemed for a create-app session");
+    // Dedup on the raw signed blob itself, before anything else - Horizon
+    // doesn't confirm this one succeeded until the background task below
+    // runs, so this is what stops two rapid submissions of the exact same
+    // signed transaction from each eagerly starting their own sandbox.
+    if !claim_payment_source(&format!("stellar-xdr:{}", request.xdr)) {
+        anyhow::bail!("this payment has already been submitted");
     }
-    let token = mint_payment_token(endpoint, &source);
-    serde_json::to_vec(&PaymentTokenResponse {
-        payment_token: token,
-    })
-    .context("encoding payment token response")
+
+    let session_id =
+        start_create_app_session(store, endpoint, docs, gossip, presence_peers, provider)?;
+
+    let xdr = request.xdr;
+    let session_id_for_task = session_id.clone();
+    tokio::spawn(async move {
+        match verify_stellar_payment(
+            STELLAR_PAYMENT_DESTINATION,
+            "USDC",
+            STELLAR_TESTNET.usdc_issuer,
+            CREATE_APP_PRICE_USD_WHOLE as f64,
+            &xdr,
+        )
+        .await
+        {
+            Ok(hash) => {
+                if !claim_payment_source(&format!("stellar:{hash}")) {
+                    kill_unpaid_create_app_session(
+                        &session_id_for_task,
+                        format!(
+                            "transaction {hash} has already been redeemed for a different session"
+                        ),
+                    );
+                }
+            }
+            Err(error) => {
+                kill_unpaid_create_app_session(
+                    &session_id_for_task,
+                    format!("payment did not complete: {error:?}"),
+                );
+            }
+        }
+    });
+
+    serde_json::to_vec(&CreateAppStartResponse { session_id })
+        .context("encoding create-app response")
 }
 
 /// Polls the given EVM network's own RPC for `tx_hash`'s receipt until it's
@@ -5937,23 +5930,27 @@ async fn verify_evm_payment(
     Ok(amount)
 }
 
-async fn handle_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>> {
+async fn handle_evm_payment(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    gossip: Gossip,
+    presence_peers: SharedPresencePeers,
+    provider: SharedProviderInfo,
+    body: &[u8],
+) -> Result<Vec<u8>> {
     let request: EvmPaymentRequest =
         serde_json::from_slice(body).context("parsing evm payment request")?;
     let network = EVM_NETWORKS
         .iter()
         .find(|n| n.key == request.network)
         .with_context(|| format!("unknown network {:?}", request.network))?;
-    let required = 10u128.pow(USDC_DECIMALS) * CREATE_APP_PRICE_USD_WHOLE as u128;
-    verify_evm_payment(
-        network,
-        network.usdc_contract,
-        EVM_PAYMENT_DESTINATION,
-        required,
-        &request.tx_hash,
-    )
-    .await?;
 
+    // Unlike Stellar's XDR, an EVM tx_hash is already the permanent, unique
+    // identity of this exact submitted transaction (MetaMask both signs and
+    // broadcasts in one step) - claim it directly, before starting
+    // anything, so two rapid submissions of the same hash can't each
+    // eagerly start their own sandbox.
     let source = format!("evm:{}:{}", network.key, request.tx_hash);
     if !claim_payment_source(&source) {
         anyhow::bail!(
@@ -5961,11 +5958,32 @@ async fn handle_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>>
             request.tx_hash
         );
     }
-    let token = mint_payment_token(endpoint, &source);
-    serde_json::to_vec(&PaymentTokenResponse {
-        payment_token: token,
-    })
-    .context("encoding payment token response")
+
+    let session_id =
+        start_create_app_session(store, endpoint, docs, gossip, presence_peers, provider)?;
+
+    let required = 10u128.pow(USDC_DECIMALS) * CREATE_APP_PRICE_USD_WHOLE as u128;
+    let tx_hash = request.tx_hash;
+    let session_id_for_task = session_id.clone();
+    tokio::spawn(async move {
+        if let Err(error) = verify_evm_payment(
+            network,
+            network.usdc_contract,
+            EVM_PAYMENT_DESTINATION,
+            required,
+            &tx_hash,
+        )
+        .await
+        {
+            kill_unpaid_create_app_session(
+                &session_id_for_task,
+                format!("payment did not complete: {error:?}"),
+            );
+        }
+    });
+
+    serde_json::to_vec(&CreateAppStartResponse { session_id })
+        .context("encoding create-app response")
 }
 
 // --- Generic payment-acceptance component (for the app creator) ---
@@ -6038,13 +6056,11 @@ fn handle_payment_networks() -> Result<Vec<u8>> {
 
 /// Signs proof that `context` (a specific, already-independently-verified
 /// on-chain payment) really happened - a bearer receipt for a generated
-/// app's own client-side code to act on or store, unlike
-/// `mint_payment_token`/`consume_payment_token` above this has no registry
-/// and nothing to later consume anywhere in chassis. Deliberately its own
-/// function rather than reusing `mint_payment_token`: that one inserts into
-/// the same map `consume_payment_token` checks for `/create-app` itself, so
-/// sharing it would let a generic payment receipt be replayed to start a
-/// free create-app session.
+/// app's own client-side code to act on or store. Deliberately separate
+/// from /create-app's own payment flow above (which starts a sandbox
+/// directly rather than minting anything the caller could replay) so a
+/// generic payment receipt can never be reused to start a free create-app
+/// session.
 fn sign_payment_receipt(endpoint: &Endpoint, context: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -6178,7 +6194,7 @@ const CREATE_APP_PAGE: &str = r#"<!doctype html>
   #pay-status { color: #666; font-size: 14px; min-height: 1.2em; margin-top: 0.75rem; }
 </style>
 <h1>Create Yours</h1>
-<p class="subtext">Spend a half hour and a dollar to build your commerce capable chat channel with a variety of wallets.</p>
+<p class="subtext">Spend a half hour and a dollar to build your own commerce capable bespoke app.</p>
 <div id="whitelist-status" hidden></div>
 <div id="form">
   <div id="pay">
@@ -6345,15 +6361,19 @@ async function payOnStellar(network) {
   });
   if (signed.error) throw new Error(signed.error.message || String(signed.error));
 
-  setPayStatus('Submitting payment...');
+  // Starts the sandbox immediately, before Horizon has even been asked
+  // whether this transaction succeeded - chassis verifies in the
+  // background and kills the sandbox if it turns out not to have paid, so
+  // there's no need to wait here first.
+  setPayStatus('Submitting payment and starting your sandbox...');
   const payResp = await fetch(pathPrefix() + '/create-app/pay/stellar', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({xdr: signed.signedTxXdr}),
   });
   if (!payResp.ok) throw new Error(await payResp.text());
-  const paid = await payResp.json();
-  return paid.payment_token;
+  const started = await payResp.json();
+  return started.session_id;
 }
 
 async function payOnEvm(network) {
@@ -6388,38 +6408,34 @@ async function payOnEvm(network) {
     params: [{ from: account, to: network.usdc_contract, data, value: '0x0' }],
   });
 
-  setPayStatus('Waiting for the transaction to be mined - this can take a minute...');
+  // Starts the sandbox immediately, before the transaction has even been
+  // mined (which can take the better part of a minute) - chassis polls for
+  // the receipt in the background and kills the sandbox if it never mines
+  // or doesn't turn out to be a qualifying payment.
+  setPayStatus('Starting your sandbox while the payment confirms...');
   const payResp = await fetch(pathPrefix() + '/create-app/pay/evm', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({ network: network.key, tx_hash: txHash }),
   });
   if (!payResp.ok) throw new Error(await payResp.text());
-  const paid = await payResp.json();
-  return paid.payment_token;
+  const started = await payResp.json();
+  return started.session_id;
 }
 
-async function startSandbox(paymentToken) {
-  const r = await fetch(pathPrefix() + '/create-app', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ payment_token: paymentToken }),
-  });
-  if (!r.ok) throw new Error(await r.text());
-  const j = await r.json();
-  activeSessionId = j.session_id;
+function enterSandboxUi(sessionId) {
+  activeSessionId = sessionId;
   document.getElementById('form').hidden = true;
   document.getElementById('working').hidden = false;
-  poll(j.session_id);
+  poll(sessionId);
 }
 
 payButton.addEventListener('click', async () => {
   payButton.disabled = true;
   try {
     const network = currentNetwork();
-    const paymentToken = network.chain === 'stellar' ? await payOnStellar(network) : await payOnEvm(network);
-    setPayStatus('Payment confirmed - starting your sandbox...');
-    await startSandbox(paymentToken);
+    const sessionId = network.chain === 'stellar' ? await payOnStellar(network) : await payOnEvm(network);
+    enterSandboxUi(sessionId);
   } catch (err) {
     setPayStatus('Payment failed: ' + (err && err.message ? err.message : String(err)));
     payButton.disabled = false;
@@ -6577,34 +6593,6 @@ async fn handle_empty_host_request(
         .await;
     }
 
-    if method == "POST" && path == "/create-app" {
-        let response = handle_start_create_app(
-            store.clone(),
-            endpoint.clone(),
-            docs.clone(),
-            gossip.clone(),
-            presence_peers.clone(),
-            provider.clone(),
-            &body,
-        )
-        .await;
-        return match response {
-            Ok(body) => {
-                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
-            }
-            Err(error) => {
-                let body = format!("{:?}\n", error);
-                write_async_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "text/plain; charset=utf-8",
-                    body.as_bytes(),
-                )
-                .await
-            }
-        };
-    }
-
     // Resource-server half of the Tenki-proxy design (see
     // [[project_ios_chassis_architecture]]): only ever does anything useful
     // on whichever sidecar holds the real Tenki key and a configured
@@ -6649,7 +6637,17 @@ async fn handle_empty_host_request(
     }
 
     if method == "POST" && path == "/create-app/pay/stellar" {
-        return match handle_stellar_payment(&endpoint, &body).await {
+        return match handle_stellar_payment(
+            store.clone(),
+            endpoint.clone(),
+            docs.clone(),
+            gossip.clone(),
+            presence_peers.clone(),
+            provider.clone(),
+            &body,
+        )
+        .await
+        {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
             }
@@ -6667,7 +6665,17 @@ async fn handle_empty_host_request(
     }
 
     if method == "POST" && path == "/create-app/pay/evm" {
-        return match handle_evm_payment(&endpoint, &body).await {
+        return match handle_evm_payment(
+            store.clone(),
+            endpoint.clone(),
+            docs.clone(),
+            gossip.clone(),
+            presence_peers.clone(),
+            provider.clone(),
+            &body,
+        )
+        .await
+        {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
             }
