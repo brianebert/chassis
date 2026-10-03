@@ -3370,6 +3370,7 @@ async fn run_namespace_directory_watch_once(
         handle_directory_entry(
             &store,
             &endpoint,
+            &presence_peers,
             &provider,
             &provider_ids,
             &key_prefix,
@@ -3400,6 +3401,7 @@ async fn run_namespace_directory_watch_once(
         handle_directory_entry(
             &store,
             &endpoint,
+            &presence_peers,
             &provider,
             &provider_ids,
             &key_prefix,
@@ -3422,6 +3424,7 @@ async fn run_namespace_directory_watch_once(
 async fn handle_directory_entry(
     store: &FsStore,
     endpoint: &Endpoint,
+    presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
     directory_provider_ids: &[iroh::EndpointId],
     key_prefix: &str,
@@ -3447,7 +3450,19 @@ async fn handle_directory_entry(
     if seen.get(&key).is_some_and(|(seen_hash, _)| *seen_hash == hash) {
         return;
     }
-    if let Err(error) = ensure_local(store, endpoint, directory_provider_ids, hash).await {
+    // Same fix as handle_apps_directory_entry's identical gap: widen the
+    // frozen directory_provider_ids snapshot with live presence peers, so a
+    // namespace whose author joined after this watcher started isn't
+    // permanently unfetchable.
+    let presence_ids: Vec<_> = presence_peers
+        .read()
+        .expect("presence peers lock poisoned")
+        .candidates
+        .keys()
+        .copied()
+        .chain(directory_provider_ids.iter().copied())
+        .collect();
+    if let Err(error) = ensure_local(store, endpoint, &presence_ids, hash).await {
         eprintln!("namespace directory: could not fetch entry content {hash}: {error:?}");
         return;
     }
@@ -3854,7 +3869,23 @@ async fn handle_apps_directory_entry(
     if seen.get(&key).is_some_and(|(seen_hash, _)| *seen_hash == hash) {
         return;
     }
-    if let Err(error) = ensure_local(store, endpoint, directory_provider_ids, hash).await {
+    // directory_provider_ids is a one-time snapshot of the root ticket's
+    // nodes, captured when this watcher started - it never includes a
+    // sidecar that joined or started publishing later. Widen with every
+    // presence-known peer at fetch time, same fix as is_published_app's
+    // identical self-referential/stale-provider gap: confirmed live
+    // 2026-10-03 that this was silently dropping newly published apps
+    // (apps/fun) from every other sidecar's Apps list forever, since the
+    // publishing sidecar's own id was never in the frozen snapshot.
+    let presence_ids: Vec<_> = presence_peers
+        .read()
+        .expect("presence peers lock poisoned")
+        .candidates
+        .keys()
+        .copied()
+        .chain(directory_provider_ids.iter().copied())
+        .collect();
+    if let Err(error) = ensure_local(store, endpoint, &presence_ids, hash).await {
         eprintln!("apps directory: could not fetch entry content {hash}: {error:?}");
         return;
     }
