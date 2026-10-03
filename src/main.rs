@@ -5693,22 +5693,26 @@ async fn request_chat_topic_registration(
     Ok(())
 }
 
-/// Best-effort, local-only check of whether `name` is currently published
-/// in the root `apps/` registry pointing at exactly `namespace` - the one
-/// real guard `handle_administration_request` applies against a spammed or
-/// forged request. Not full cryptographic auth (that already happened once,
-/// when the app itself was published via the proof-verified `/apps` flow,
-/// `verify_apps_proof`) - this just confirms the request matches what's
-/// actually on record, proportionate to this system's existing trust model
-/// (anyone who can reach these APIs can already mint topics freely by
-/// design).
+/// Best-effort, local-only check of whether `name` is currently a live
+/// (non-tombstoned) entry in the root `apps/` registry - the one real guard
+/// `handle_administration_request` applies against a spammed or squatted
+/// request. Deliberately does NOT compare the request's own `namespace`
+/// against the published app's namespace - those are two different
+/// documents by design (the app's own site content vs. the dedicated
+/// chat-topic document `request_chat_topic_registration` mints
+/// specifically for this), so no such equality could ever hold for a
+/// legitimate request. This is not full cryptographic auth (that already
+/// happened once, when the app itself was published via the proof-verified
+/// `/apps` flow, `verify_apps_proof`) - it just confirms the name is real,
+/// proportionate to this system's existing trust model (anyone who can
+/// reach these APIs can already mint topics freely by design).
 async fn is_published_app(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
+    presence_peers: &SharedPresencePeers,
     root_namespace: iroh_docs::NamespaceId,
     name: &str,
-    namespace: &str,
 ) -> bool {
     let Ok(Some(root_doc)) = docs.open(root_namespace).await else {
         return false;
@@ -5719,18 +5723,24 @@ async fn is_published_app(
     if entry.content_len() == 0 {
         return false; // tombstone
     }
-    // Best-effort only: apps/ entries should already be locally hydrated on
-    // any sidecar actively watching apps/ (which the admin sidecar running
-    // this watcher always is) - if it's somehow not, fail closed (reject)
-    // rather than block this watcher on a fetch with no known providers.
-    let _ = ensure_local(store, endpoint, &[], entry.content_hash()).await;
+    // apps/ entries aren't always already hydrated locally by the time this
+    // runs (confirmed live: a fresh entry from another sidecar genuinely
+    // wasn't local yet on first check) - widen the fetch candidates with
+    // every presence-known peer, same fix as administration's own
+    // self-referential ticket above, rather than failing closed on a
+    // transient timing gap.
+    let presence_ids: Vec<_> = presence_peers
+        .read()
+        .expect("presence peers lock poisoned")
+        .candidates
+        .keys()
+        .copied()
+        .collect();
+    let _ = ensure_local(store, endpoint, &presence_ids, entry.content_hash()).await;
     let Ok(bytes) = store.get_bytes(entry.content_hash()).await else {
         return false;
     };
-    let Ok(published) = serde_json::from_slice::<AppsDirectoryEntry>(&bytes) else {
-        return false;
-    };
-    published.namespace == namespace
+    serde_json::from_slice::<AppsDirectoryEntry>(&bytes).is_ok()
 }
 
 /// Supervised, auto-restarting watcher for the `administration` topic's
@@ -5787,7 +5797,28 @@ async fn run_administration_requests_watch_once(
     chat_namespace: iroh_docs::NamespaceId,
 ) -> Result<()> {
     let ticket = DocTicket::from_str(admin_ticket).context("parsing administration doc ticket")?;
-    let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+    // `administration`'s own ticket is self-authored by the admin sidecar
+    // (it minted this document itself), so its node list is just its own
+    // address - of no help fetching a request's *content*, which was
+    // written by some *other* sidecar. Widen the blob-fetch candidate list
+    // with every presence-known peer (this is a small, closed fleet - any
+    // sidecar might hold it) rather than relying on the ticket's own,
+    // self-referential list the way `ensure_local` normally would -
+    // confirmed live this was necessary, not just defensive (the ticket-
+    // only list genuinely failed to fetch a real cross-sidecar request).
+    let provider_ids: Vec<_> = ticket
+        .nodes
+        .iter()
+        .map(|node| node.id)
+        .chain(
+            presence_peers
+                .read()
+                .expect("presence peers lock poisoned")
+                .candidates
+                .keys()
+                .copied(),
+        )
+        .collect();
     let provider_addrs = ticket.nodes.clone();
     let admin_doc = docs
         .import(ticket)
@@ -5808,7 +5839,7 @@ async fn run_administration_requests_watch_once(
         .await
         .context("getting default author")?;
 
-    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut seen: HashMap<Vec<u8>, Hash> = HashMap::new();
     let initial = admin_doc
         .get_many(Query::single_latest_per_key().key_prefix("requests/"))
         .await
@@ -5820,6 +5851,7 @@ async fn run_administration_requests_watch_once(
             store,
             endpoint,
             docs,
+            presence_peers,
             &provider_ids,
             root_namespace,
             &chat_doc,
@@ -5852,6 +5884,7 @@ async fn run_administration_requests_watch_once(
             store,
             endpoint,
             docs,
+            presence_peers,
             &provider_ids,
             root_namespace,
             &chat_doc,
@@ -5868,21 +5901,32 @@ async fn handle_administration_request(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
+    presence_peers: &SharedPresencePeers,
     provider_ids: &[iroh::EndpointId],
     root_namespace: iroh_docs::NamespaceId,
     chat_doc: &iroh_docs::api::Doc,
     author: iroh_docs::AuthorId,
     entry: &iroh_docs::Entry,
-    seen: &mut HashSet<Vec<u8>>,
+    seen: &mut HashMap<Vec<u8>, Hash>,
 ) {
     let key = entry.key().to_vec();
-    if !seen.insert(key.clone()) {
+    let hash = entry.content_hash();
+    // Keyed on (key, content hash), not just key - same reasoning as
+    // handle_directory_entry: an in-place update to an already-handled key
+    // should be reprocessed. Marked done only on a *definitive* outcome
+    // (parsed and either registered or validly rejected) below - a
+    // transient content-fetch failure must NOT mark this seen, or a real
+    // request could be silently dropped forever the one time a fetch
+    // briefly fails (confirmed live this was a real risk, not theoretical:
+    // an early version of this function marked `seen` up front and did
+    // exactly that).
+    if seen.get(&key).is_some_and(|seen_hash| *seen_hash == hash) {
         return;
     }
     if entry.content_len() == 0 {
+        seen.insert(key.clone(), hash);
         return; // tombstone
     }
-    let hash = entry.content_hash();
     if let Err(error) = ensure_local(store, endpoint, provider_ids, hash).await {
         eprintln!(
             "administration request {:?}: could not fetch content: {error:?}",
@@ -5907,15 +5951,17 @@ async fn handle_administration_request(
                 "administration request {:?} is not a valid request: {error:?}",
                 String::from_utf8_lossy(&key)
             );
+            seen.insert(key.clone(), hash);
             return;
         }
     };
-    if !is_published_app(store, endpoint, docs, root_namespace, &request.name, &request.namespace).await {
+    if !is_published_app(store, endpoint, docs, presence_peers, root_namespace, &request.name).await {
         eprintln!(
-            "administration request {:?}: {:?} is not a currently-published app at that namespace - ignoring",
+            "administration request {:?}: {:?} is not a currently-published app - ignoring",
             String::from_utf8_lossy(&key),
             request.name
         );
+        seen.insert(key.clone(), hash);
         return;
     }
     let pointer = NamespaceDirectoryEntry {
@@ -5963,6 +6009,7 @@ async fn handle_administration_request(
         );
         return;
     }
+    seen.insert(key.clone(), hash);
     println!(
         "administration: registered chat topic {topic_key} for app {:?} (via {:?})",
         request.name,
