@@ -1006,6 +1006,14 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             namespace,
             ticket_text.clone(),
         ));
+        tokio::spawn(maybe_spawn_administration_watcher(
+            store.clone(),
+            endpoint.clone(),
+            docs.clone(),
+            presence_peers.clone(),
+            provider.clone(),
+            namespace,
+        ));
         // Opt-in bootstrap-peer registry: publishes this sidecar's own
         // liveness into the root document and keeps presence_peers refreshed
         // with every other id seen there. See merged_peer_addrs and
@@ -3255,6 +3263,19 @@ async fn sync_provider_doc_index_entry(
 
 #[derive(Serialize, Deserialize)]
 struct NamespaceDirectoryEntry {
+    namespace: String,
+    ticket: String,
+}
+
+/// An entry under the shared `administration` topic's own `requests/`
+/// prefix - see "Give the app-creator a way to request a topic" in the
+/// chat write-ticket reform plan. Written by any sidecar that can reach
+/// `administration` (every sidecar, by design - see the doc comment on
+/// `request_chat_topic_registration`); consumed only by whichever sidecar
+/// holds chat's real master ticket (`handle_administration_request`).
+#[derive(Serialize, Deserialize)]
+struct AdministrationTopicRequest {
+    name: String,
     namespace: String,
     ticket: String,
 }
@@ -5514,6 +5535,19 @@ async fn run_create_app_session_inner(
     let topics_watch_hash =
         add_raw_blob(store, Bytes::from_static(b"true"), TOPICS_WATCH_KEY).await?;
     set_collection_hash(store, &app_doc, author, TOPICS_WATCH_KEY, topics_watch_hash).await?;
+
+    // Best-effort: ask the shared `administration` topic to register this
+    // app its own chat channel. Never fails the publish itself - the app is
+    // already live regardless of whether it also gets a chat topic.
+    if let Err(error) =
+        request_chat_topic_registration(store, endpoint, docs, gossip, presence_peers, provider, &app_name)
+            .await
+    {
+        eprintln!(
+            "create-app session {session_id}: could not request a chat topic for {app_name:?}: {error:?}"
+        );
+    }
+
     println!(
         "create-app session {session_id}: published as {} ({}) - closing Tenki session {tenki_session_id}",
         doc.name, doc.namespace
@@ -5530,6 +5564,468 @@ async fn run_create_app_session_inner(
     });
 
     Ok(())
+}
+
+/// Requests that the shared `administration` topic register a dedicated
+/// chat-topic document (minted here) as `topics/<app_name>` in chat's own
+/// document - see "Give the app-creator a way to request a topic" in the
+/// chat write-ticket reform plan. This deliberately never touches chat's
+/// own write ticket: `administration`'s own ticket is freely discoverable
+/// (every topic's write ticket travels in its own `topics/<name>` pointer,
+/// and read access to chat is universal by design), and a separate watcher
+/// - running only wherever chat's real master ticket lives - performs the
+/// actual chat-document write after validating the request against the
+/// `apps/` registry (`handle_administration_request`, below). This
+/// function only ever writes into `administration`'s own document and a
+/// brand-new document it mints itself.
+async fn request_chat_topic_registration(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
+    provider: &SharedProviderInfo,
+    app_name: &str,
+) -> Result<()> {
+    let snapshot = provider_snapshot(provider);
+    let chat_namespace_str =
+        resolve_document_name(&snapshot, "chat").context("'chat' is not known locally")?;
+    let chat_app_info = snapshot
+        .doc_namespace
+        .get(&chat_namespace_str)
+        .context("chat namespace missing from provider snapshot")?;
+    let chat_namespace =
+        iroh_docs::NamespaceId::from_str(&chat_namespace_str).context("parsing chat namespace")?;
+    let chat_doc = docs
+        .open(chat_namespace)
+        .await?
+        .context("chat document is not local")?;
+    let chat_provider_ids: Vec<_> = DocTicket::from_str(&chat_app_info.read_ticket)
+        .ok()
+        .map(|ticket| ticket.nodes.iter().map(|node| node.id).collect())
+        .unwrap_or_default();
+
+    let admin_entry = latest_doc_entry(&chat_doc, "topics/administration")
+        .await
+        .context("'administration' topic is not registered in chat yet")?;
+    ensure_local(store, endpoint, &chat_provider_ids, admin_entry.content_hash()).await?;
+    let admin_bytes = store
+        .get_bytes(admin_entry.content_hash())
+        .await
+        .context("reading topics/administration content")?;
+    let admin_pointer: NamespaceDirectoryEntry =
+        serde_json::from_slice(&admin_bytes).context("parsing administration topic pointer")?;
+
+    // Join (or refresh) write access to `administration` under a fixed
+    // local name - idempotent: re-importing the same namespace under the
+    // same name updates that one ProviderInfo entry in place rather than
+    // colliding with it (verified live during the 2026-10 chat rekey).
+    handle_doc_request(
+        store,
+        endpoint,
+        docs,
+        gossip,
+        presence_peers,
+        provider,
+        &format!(
+            "name=administration&ticket={}&listed=0&skip_shape_detection=1",
+            percent_encode_form(&admin_pointer.ticket)
+        ),
+    )
+    .await
+    .context("joining administration topic")?;
+    let admin_namespace = iroh_docs::NamespaceId::from_str(&admin_pointer.namespace)
+        .context("parsing administration namespace")?;
+    let admin_doc = docs
+        .open(admin_namespace)
+        .await?
+        .context("administration document is not local after import")?;
+
+    // Mint this generated app's own dedicated chat-topic document - the
+    // same primitive chat.js's own createTopic() uses, just invoked
+    // server-side. Unlisted: this is an internal document, not a top-level
+    // app, and deliberately a different local name than the app's own
+    // document to avoid the two colliding (verified live this session that
+    // two different namespaces claiming the same local name silently
+    // breaks name resolution for both).
+    let topic_doc_response = handle_doc_request(
+        store,
+        endpoint,
+        docs,
+        gossip,
+        presence_peers,
+        provider,
+        &format!("name={}&listed=0", percent_encode_form(&format!("{app_name}-chat-topic"))),
+    )
+    .await
+    .context("minting generated app's own chat-topic document")?;
+    let topic_doc: DocResponse = serde_json::from_slice(&topic_doc_response)
+        .context("parsing chat-topic document response")?;
+    let topic_write_ticket = topic_doc
+        .write_ticket
+        .context("newly minted chat-topic document has no write ticket")?;
+
+    let request = AdministrationTopicRequest {
+        name: app_name.to_string(),
+        namespace: topic_doc.namespace,
+        ticket: topic_write_ticket,
+    };
+    let request_bytes =
+        serde_json::to_vec(&request).context("encoding administration topic request")?;
+    let request_hash = add_raw_blob(store, Bytes::from(request_bytes), "administration request")
+        .await
+        .context("uploading administration topic request")?;
+    let request_size = store
+        .get_bytes(request_hash)
+        .await
+        .context("reading administration topic request blob back")?
+        .len() as u64;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+    let request_key = format!("requests/{}", mint_create_app_session_id());
+    admin_doc
+        .set_hash(author, request_key.clone(), request_hash, request_size)
+        .await
+        .context("writing administration topic request entry")?;
+    println!("create-app: requested chat topic registration for {app_name:?} via administration/{request_key}");
+    Ok(())
+}
+
+/// Best-effort, local-only check of whether `name` is currently published
+/// in the root `apps/` registry pointing at exactly `namespace` - the one
+/// real guard `handle_administration_request` applies against a spammed or
+/// forged request. Not full cryptographic auth (that already happened once,
+/// when the app itself was published via the proof-verified `/apps` flow,
+/// `verify_apps_proof`) - this just confirms the request matches what's
+/// actually on record, proportionate to this system's existing trust model
+/// (anyone who can reach these APIs can already mint topics freely by
+/// design).
+async fn is_published_app(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    root_namespace: iroh_docs::NamespaceId,
+    name: &str,
+    namespace: &str,
+) -> bool {
+    let Ok(Some(root_doc)) = docs.open(root_namespace).await else {
+        return false;
+    };
+    let Ok(entry) = latest_doc_entry(&root_doc, &format!("{APPS_KEY_PREFIX}{name}")).await else {
+        return false;
+    };
+    if entry.content_len() == 0 {
+        return false; // tombstone
+    }
+    // Best-effort only: apps/ entries should already be locally hydrated on
+    // any sidecar actively watching apps/ (which the admin sidecar running
+    // this watcher always is) - if it's somehow not, fail closed (reject)
+    // rather than block this watcher on a fetch with no known providers.
+    let _ = ensure_local(store, endpoint, &[], entry.content_hash()).await;
+    let Ok(bytes) = store.get_bytes(entry.content_hash()).await else {
+        return false;
+    };
+    let Ok(published) = serde_json::from_slice::<AppsDirectoryEntry>(&bytes) else {
+        return false;
+    };
+    published.namespace == namespace
+}
+
+/// Supervised, auto-restarting watcher for the `administration` topic's
+/// `requests/` prefix - the consuming half of "Give the app-creator a way
+/// to request a topic." Only useful - and only spawned, see
+/// `maybe_spawn_administration_watcher` - on whichever sidecar actually
+/// holds chat's real write ticket; elsewhere every write here would simply
+/// fail.
+async fn supervise_administration_requests(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    presence_peers: SharedPresencePeers,
+    admin_namespace: iroh_docs::NamespaceId,
+    admin_ticket: String,
+    root_namespace: iroh_docs::NamespaceId,
+    chat_namespace: iroh_docs::NamespaceId,
+) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match run_administration_requests_watch_once(
+            &store,
+            &endpoint,
+            &docs,
+            &presence_peers,
+            admin_namespace,
+            &admin_ticket,
+            root_namespace,
+            chat_namespace,
+        )
+        .await
+        {
+            Ok(()) => eprintln!("administration requests watch ended unexpectedly"),
+            Err(error) => eprintln!("administration requests watch stopped: {error:?}"),
+        }
+        record_live_sync_restart();
+        eprintln!(
+            "administration requests watch restarting in {}s",
+            delay.as_secs()
+        );
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+async fn run_administration_requests_watch_once(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    presence_peers: &SharedPresencePeers,
+    admin_namespace: iroh_docs::NamespaceId,
+    admin_ticket: &str,
+    root_namespace: iroh_docs::NamespaceId,
+    chat_namespace: iroh_docs::NamespaceId,
+) -> Result<()> {
+    let ticket = DocTicket::from_str(admin_ticket).context("parsing administration doc ticket")?;
+    let provider_ids = ticket.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+    let provider_addrs = ticket.nodes.clone();
+    let admin_doc = docs
+        .import(ticket)
+        .await
+        .context("joining administration doc ticket")?;
+    admin_doc
+        .start_sync(refreshed_sync_peers(endpoint, &provider_addrs, Some(presence_peers)).await)
+        .await
+        .context("starting administration doc sync")?;
+    println!("administration requests watch subscribed to {admin_namespace}/requests/");
+
+    let chat_doc = docs
+        .open(chat_namespace)
+        .await?
+        .context("chat document is not local")?;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let initial = admin_doc
+        .get_many(Query::single_latest_per_key().key_prefix("requests/"))
+        .await
+        .context("listing existing administration requests")?;
+    tokio::pin!(initial);
+    while let Some(entry) = initial.next().await {
+        let entry = entry.context("reading existing administration request")?;
+        handle_administration_request(
+            store,
+            endpoint,
+            docs,
+            &provider_ids,
+            root_namespace,
+            &chat_doc,
+            author,
+            &entry,
+            &mut seen,
+        )
+        .await;
+    }
+
+    let mut events = admin_doc
+        .subscribe()
+        .await
+        .context("subscribing to administration doc")?;
+    loop {
+        let event = events
+            .next()
+            .await
+            .context("administration event stream ended")?
+            .context("reading administration live event")?;
+        let entry = match event {
+            LiveEvent::InsertLocal { entry } => entry,
+            LiveEvent::InsertRemote { entry, .. } => entry,
+            _ => continue,
+        };
+        if !entry.key().starts_with(b"requests/") {
+            continue;
+        }
+        handle_administration_request(
+            store,
+            endpoint,
+            docs,
+            &provider_ids,
+            root_namespace,
+            &chat_doc,
+            author,
+            &entry,
+            &mut seen,
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_administration_request(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    provider_ids: &[iroh::EndpointId],
+    root_namespace: iroh_docs::NamespaceId,
+    chat_doc: &iroh_docs::api::Doc,
+    author: iroh_docs::AuthorId,
+    entry: &iroh_docs::Entry,
+    seen: &mut HashSet<Vec<u8>>,
+) {
+    let key = entry.key().to_vec();
+    if !seen.insert(key.clone()) {
+        return;
+    }
+    if entry.content_len() == 0 {
+        return; // tombstone
+    }
+    let hash = entry.content_hash();
+    if let Err(error) = ensure_local(store, endpoint, provider_ids, hash).await {
+        eprintln!(
+            "administration request {:?}: could not fetch content: {error:?}",
+            String::from_utf8_lossy(&key)
+        );
+        return;
+    }
+    let bytes = match store.get_bytes(hash).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!(
+                "administration request {:?}: could not read content: {error:?}",
+                String::from_utf8_lossy(&key)
+            );
+            return;
+        }
+    };
+    let request: AdministrationTopicRequest = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!(
+                "administration request {:?} is not a valid request: {error:?}",
+                String::from_utf8_lossy(&key)
+            );
+            return;
+        }
+    };
+    if !is_published_app(store, endpoint, docs, root_namespace, &request.name, &request.namespace).await {
+        eprintln!(
+            "administration request {:?}: {:?} is not a currently-published app at that namespace - ignoring",
+            String::from_utf8_lossy(&key),
+            request.name
+        );
+        return;
+    }
+    let pointer = NamespaceDirectoryEntry {
+        namespace: request.namespace.clone(),
+        ticket: request.ticket.clone(),
+    };
+    let pointer_bytes = match serde_json::to_vec(&pointer) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!(
+                "administration request {:?}: encoding pointer failed: {error:?}",
+                String::from_utf8_lossy(&key)
+            );
+            return;
+        }
+    };
+    let pointer_hash = match add_raw_blob(store, Bytes::from(pointer_bytes), "chat topic pointer").await {
+        Ok(hash) => hash,
+        Err(error) => {
+            eprintln!(
+                "administration request {:?}: uploading pointer failed: {error:?}",
+                String::from_utf8_lossy(&key)
+            );
+            return;
+        }
+    };
+    let pointer_size = match store.get_bytes(pointer_hash).await {
+        Ok(bytes) => bytes.len() as u64,
+        Err(error) => {
+            eprintln!(
+                "administration request {:?}: reading pointer blob back failed: {error:?}",
+                String::from_utf8_lossy(&key)
+            );
+            return;
+        }
+    };
+    let topic_key = format!("topics/{}", request.name);
+    if let Err(error) = chat_doc
+        .set_hash(author, topic_key.clone(), pointer_hash, pointer_size)
+        .await
+    {
+        eprintln!(
+            "administration request {:?}: writing {topic_key} into chat failed: {error:?}",
+            String::from_utf8_lossy(&key)
+        );
+        return;
+    }
+    println!(
+        "administration: registered chat topic {topic_key} for app {:?} (via {:?})",
+        request.name,
+        String::from_utf8_lossy(&key)
+    );
+}
+
+/// Spawns `supervise_administration_requests` iff this sidecar actually
+/// holds chat's real write ticket locally - checked once, at startup. On
+/// every other sidecar this is a harmless no-op: every write the watcher
+/// would attempt requires that same write ticket, so there'd be nothing
+/// useful for it to do there anyway.
+async fn maybe_spawn_administration_watcher(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    presence_peers: SharedPresencePeers,
+    provider: SharedProviderInfo,
+    root_namespace: iroh_docs::NamespaceId,
+) {
+    let snapshot = provider_snapshot(&provider);
+    let Ok(chat_namespace_str) = resolve_document_name(&snapshot, "chat") else {
+        return;
+    };
+    let Some(chat_app_info) = snapshot.doc_namespace.get(&chat_namespace_str) else {
+        return;
+    };
+    if chat_app_info.write_ticket.is_none() {
+        return;
+    }
+    let Ok(chat_namespace) = iroh_docs::NamespaceId::from_str(&chat_namespace_str) else {
+        return;
+    };
+    let Ok(Some(chat_doc)) = docs.open(chat_namespace).await else {
+        return;
+    };
+    let Ok(admin_entry) = latest_doc_entry(&chat_doc, "topics/administration").await else {
+        eprintln!(
+            "this sidecar holds chat's write ticket but 'administration' isn't registered yet - \
+             administration-requests watcher not started"
+        );
+        return;
+    };
+    let Ok(admin_bytes) = store.get_bytes(admin_entry.content_hash()).await else {
+        return;
+    };
+    let Ok(admin_pointer) = serde_json::from_slice::<NamespaceDirectoryEntry>(&admin_bytes) else {
+        return;
+    };
+    let Ok(admin_namespace) = iroh_docs::NamespaceId::from_str(&admin_pointer.namespace) else {
+        return;
+    };
+    println!("holds chat's write ticket - starting administration-requests watcher");
+    tokio::spawn(supervise_administration_requests(
+        store,
+        endpoint,
+        docs,
+        presence_peers,
+        admin_namespace,
+        admin_pointer.ticket,
+        root_namespace,
+        chat_namespace,
+    ));
 }
 
 // --- create-app payment: pay with USDC on Stellar or an EVM chain --------
