@@ -8990,6 +8990,35 @@ async fn handle_doc_request(
         anyhow::bail!("document name {name:?} is invalid or reserved");
     }
 
+    // Disambiguate rather than silently colliding: claiming an already-used
+    // name for a *different* namespace doesn't error here, it corrupts name
+    // resolution for both entries from then on - confirmed live (2026-10
+    // chat rekey testing): each keeps reporting its own name when queried
+    // directly by namespace, but name-based lookup (resolve_document_name,
+    // which requires exactly one match) 404s for both. This has already
+    // bitten this project once before for a different code path
+    // (topics.watch auto-discovery vs. a same-named app); this is the same
+    // bug class in the one place a name is actually assigned, so it's fixed
+    // here once rather than wherever it might recur next. A numeric suffix
+    // keeps every existing caller's contract intact - e.g. chat-widget.js's
+    // own ensureTopic() only ever reads back {namespace, write_ticket} from
+    // this response, never the name it asked for - while guaranteeing the
+    // name actually assigned still contains the one originally requested.
+    let name = {
+        let snapshot = provider_snapshot(provider);
+        let mut candidate = name.clone();
+        let mut suffix = 2u32;
+        while snapshot
+            .doc_namespace
+            .iter()
+            .any(|(existing_namespace, doc)| doc.name == candidate && *existing_namespace != namespace)
+        {
+            candidate = format!("{name}-{suffix}");
+            suffix += 1;
+        }
+        candidate
+    };
+
     update_provider(provider, |p| {
         p.doc_namespace.insert(
             namespace.clone(),
