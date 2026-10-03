@@ -197,6 +197,17 @@ const APP_NAME_KEY: &str = "name";
 /// launch-config change on any sidecar to be picked up.
 const TOPICS_WATCH_KEY: &str = "topics.watch";
 const TOPICS_KEY_PREFIX: &str = "topics/";
+/// Self-declared key on a generated app's own document holding a private
+/// chat topic this app minted for itself (see `mint_private_chat_topic`) -
+/// a `{namespace, secret}` pointer, not a `NamespaceDirectoryEntry`. Every
+/// future copy of this same *imported* document (same synced namespace,
+/// wherever it ends up) sees this key for free via ordinary doc sync, and
+/// its own client-side code can read it back to join the exact same
+/// private chat - no publish step, no chat.js, no administration-topic
+/// request, and it works identically whether the app is ever published or
+/// stays merely Imported. See `PrivateChatTopicPointer` for why this stores
+/// a raw secret instead of a ticket.
+const PRIVATE_CHAT_TOPIC_KEY: &str = "chat.private-topic";
 const PRESENCE_KEY_PREFIX: &str = "presence/";
 // Every tick, run_presence_once writes a fresh PresenceEntry{last_seen_ms}
 // under this sidecar's own key - a new content hash every time, since the
@@ -3267,6 +3278,77 @@ struct NamespaceDirectoryEntry {
     ticket: String,
 }
 
+/// The pointer shape stored under `PRIVATE_CHAT_TOPIC_KEY` - deliberately
+/// the namespace's raw write secret, not a `NamespaceDirectoryEntry`'s
+/// ticket (which also bundles a list of specific node addresses frozen at
+/// mint time). A direct-dial address goes stale quickly - this project has
+/// hit that exact staleness repeatedly (`administration`'s own
+/// self-referential ticket, `crosstest`/`general`'s frozen provider list -
+/// see `is_published_app`'s doc comment and `candidate provider ids for
+/// fetching content` above `ensure_local`). Relay-based dialing
+/// (`[[project_iroh_services_relay_preset_2026-09-20]]`) already resolves a
+/// live peer from its endpoint id alone with no stored address needed, so a
+/// reader reconstructs sync the same way every watcher in this file already
+/// does - `docs.import_namespace(Capability::Write(secret))` followed by
+/// `start_sync(refreshed_sync_peers(&endpoint, &[], Some(&presence_peers)))`
+/// - rather than trusting an embedded address that might be months old.
+#[derive(Serialize, Deserialize)]
+struct PrivateChatTopicPointer {
+    namespace: String,
+    secret: String,
+}
+
+/// Mints a brand-new chat-topic document and records a
+/// `{namespace, secret}` pointer to it under `PRIVATE_CHAT_TOPIC_KEY` on
+/// `app_doc`, once. Every future copy of this same *imported* app (same
+/// synced namespace, wherever it ends up) sees this key for free via
+/// ordinary doc sync, and its own client-side code can read it back and
+/// join the exact same private chat - no publish step, no chat.js, and no
+/// `administration`-topic request at all. Unlike the administration
+/// mechanism (which requires `is_published_app` to hold), this works
+/// identically whether the app is ever published or stays merely Imported,
+/// since it never touches `apps/` or chat's own document at all.
+async fn mint_private_chat_topic(
+    store: &FsStore,
+    docs: &Docs,
+    app_doc: &iroh_docs::api::Doc,
+    author: iroh_docs::AuthorId,
+) -> Result<()> {
+    // Idempotent: don't orphan a previously-minted topic (and whatever
+    // conversation already happened in it) by minting a second one if this
+    // ever runs again for the same app document.
+    if key_exists_soon(app_doc, PRIVATE_CHAT_TOPIC_KEY)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let topic_doc = docs
+        .create()
+        .await
+        .context("minting private chat-topic document")?;
+    let write_ticket = topic_doc
+        .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .context("extracting private chat-topic write capability")?;
+    let Capability::Write(secret) = write_ticket.capability else {
+        anyhow::bail!("newly minted document unexpectedly has no write capability");
+    };
+    let pointer = PrivateChatTopicPointer {
+        namespace: topic_doc.id().to_string(),
+        secret: hex::encode(secret.to_bytes()),
+    };
+    let pointer_hash = add_raw_blob(
+        store,
+        Bytes::from(
+            serde_json::to_vec(&pointer).context("encoding private chat-topic pointer")?,
+        ),
+        "private chat-topic pointer",
+    )
+    .await?;
+    set_collection_hash(store, app_doc, author, PRIVATE_CHAT_TOPIC_KEY, pointer_hash).await
+}
+
 /// An entry under the shared `administration` topic's own `requests/`
 /// prefix - see "Give the app-creator a way to request a topic" in the
 /// chat write-ticket reform plan. Written by any sidecar that can reach
@@ -5566,6 +5648,16 @@ async fn run_create_app_session_inner(
     let topics_watch_hash =
         add_raw_blob(store, Bytes::from_static(b"true"), TOPICS_WATCH_KEY).await?;
     set_collection_hash(store, &app_doc, author, TOPICS_WATCH_KEY, topics_watch_hash).await?;
+
+    // Unlike the administration-topic request below, this works regardless
+    // of publish state - it never touches apps/ or chat's own document, so
+    // it's safe (and useful) to do unconditionally here, before this app
+    // has ever been published.
+    if let Err(error) = mint_private_chat_topic(store, docs, &app_doc, author).await {
+        eprintln!(
+            "create-app session {session_id}: could not mint private chat topic: {error:?}"
+        );
+    }
 
     // NOTE: requesting a chat topic does NOT happen here - confirmed live
     // that it can't, by design: at this point the app has only ever landed
