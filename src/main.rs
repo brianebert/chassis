@@ -5536,18 +5536,14 @@ async fn run_create_app_session_inner(
         add_raw_blob(store, Bytes::from_static(b"true"), TOPICS_WATCH_KEY).await?;
     set_collection_hash(store, &app_doc, author, TOPICS_WATCH_KEY, topics_watch_hash).await?;
 
-    // Best-effort: ask the shared `administration` topic to register this
-    // app its own chat channel. Never fails the publish itself - the app is
-    // already live regardless of whether it also gets a chat topic.
-    if let Err(error) =
-        request_chat_topic_registration(store, endpoint, docs, gossip, presence_peers, provider, &app_name)
-            .await
-    {
-        eprintln!(
-            "create-app session {session_id}: could not request a chat topic for {app_name:?}: {error:?}"
-        );
-    }
-
+    // NOTE: requesting a chat topic does NOT happen here - confirmed live
+    // that it can't, by design: at this point the app has only ever landed
+    // in this sidecar's own Imported state (its own document exists, but
+    // nothing has told the fleet's `apps/` registry about it yet - that's a
+    // separate, later, user-initiated action from the landing page's own
+    // Publish button). A request fired here would fail validation every
+    // single time. See `handle_publish_app` instead, where the app is
+    // genuinely, verifiably published at the moment the request fires.
     println!(
         "create-app session {session_id}: published as {} ({}) - closing Tenki session {tenki_session_id}",
         doc.name, doc.namespace
@@ -5927,9 +5923,26 @@ async fn handle_administration_request(
         seen.insert(key.clone(), hash);
         return; // tombstone
     }
-    if let Err(error) = ensure_local(store, endpoint, provider_ids, hash).await {
+    // The sidecar that wrote this entry may not yet be a presence candidate
+    // at the exact moment its own event fires - confirmed live, a real,
+    // not-hypothetical timing race (first attempt failed with "no remote
+    // providers known" against a request from a sidecar this one was
+    // already gossip-connected to moments later). A bounded retry, not a
+    // restart, is the right fix - this entry's own `seen` state is never
+    // marked on failure (see above), so without this it would otherwise
+    // just sit unprocessed until something else happened to restart the
+    // watcher.
+    let mut fetch_result = ensure_local(store, endpoint, provider_ids, hash).await;
+    for _ in 0..4 {
+        if fetch_result.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        fetch_result = ensure_local(store, endpoint, provider_ids, hash).await;
+    }
+    if let Err(error) = fetch_result {
         eprintln!(
-            "administration request {:?}: could not fetch content: {error:?}",
+            "administration request {:?}: could not fetch content after retrying: {error:?}",
             String::from_utf8_lossy(&key)
         );
         return;
@@ -7394,7 +7407,17 @@ async fn handle_empty_host_request(
     }
 
     if method == "POST" && path == "/apps" {
-        let response = handle_publish_app(&store, &docs, &provider, root_namespace, &body).await;
+        let response = handle_publish_app(
+            &store,
+            &endpoint,
+            &docs,
+            &gossip,
+            &presence_peers,
+            &provider,
+            root_namespace,
+            &body,
+        )
+        .await;
         return match response {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
@@ -8293,9 +8316,13 @@ async fn find_other_name_for_namespace(
 /// if that entry has a write ticket, signs `namespace`'s own bytes with the
 /// secret extracted from it. The signature (`proof`) is what gets published,
 /// never the secret or the write ticket itself.
+#[allow(clippy::too_many_arguments)]
 async fn handle_publish_app(
     store: &FsStore,
+    endpoint: &Endpoint,
     docs: &Docs,
+    gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
     root_namespace: Option<iroh_docs::NamespaceId>,
     body: &[u8],
@@ -8375,6 +8402,25 @@ async fn handle_publish_app(
         )
         .await
         .context("publishing apps directory entry")?;
+
+    // Best-effort, fired right here rather than from create-app's own
+    // publish flow - confirmed live that calling this any earlier (e.g.
+    // from inside create-app, when the app has only ever reached this
+    // sidecar's own Imported state) fails validation every time, since
+    // nothing has published it to `apps/` yet at that point. Here, the app
+    // genuinely is published - this call's own write above already landed -
+    // so `is_published_app`'s check against `apps/` can actually succeed.
+    // Applies to any app published this way, not just create-app's own
+    // generated ones - a deliberate generalization, not scope creep: there
+    // was never a reason to restrict "get offered a chat topic on publish"
+    // to one particular path that produces published apps.
+    if let Err(error) =
+        request_chat_topic_registration(store, endpoint, docs, gossip, presence_peers, provider, &name)
+            .await
+    {
+        eprintln!("publish {name:?}: could not request a chat topic: {error:?}");
+    }
+
     serde_json::to_vec(&PublishAppResponse {
         name,
         namespace: namespace.to_string(),
