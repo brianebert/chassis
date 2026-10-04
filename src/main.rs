@@ -3287,11 +3287,17 @@ struct NamespaceDirectoryEntry {
 /// see `is_published_app`'s doc comment and `candidate provider ids for
 /// fetching content` above `ensure_local`). Relay-based dialing
 /// (`[[project_iroh_services_relay_preset_2026-09-20]]`) already resolves a
-/// live peer from its endpoint id alone with no stored address needed, so a
-/// reader reconstructs sync the same way every watcher in this file already
-/// does - `docs.import_namespace(Capability::Write(secret))` followed by
-/// `start_sync(refreshed_sync_peers(&endpoint, &[], Some(&presence_peers)))`
-/// - rather than trusting an embedded address that might be months old.
+/// live peer from its endpoint id alone with no stored address needed, so
+/// `handle_doc_request`'s own `secret=` branch reconstructs sync from bare
+/// presence-known ids instead - `docs.import_namespace(Capability::Write(secret))`,
+/// then `start_sync(refreshed_sync_peers(&endpoint, &presence_addrs, ...))`
+/// where `presence_addrs` is built fresh from `EndpointAddr::new(id)` for
+/// each presence candidate (the same pattern `ensure_local`'s own
+/// presence-id widening already uses) - rather than trusting an embedded
+/// address that might be months old. Passing an empty address list would
+/// seed nothing at all: `refreshed_sync_peers` only ever dials the
+/// addresses it's given, so the presence ids have to be turned into bare
+/// `EndpointAddr`s explicitly first.
 #[derive(Serialize, Deserialize)]
 struct PrivateChatTopicPointer {
     namespace: String,
@@ -5697,15 +5703,19 @@ async fn run_create_app_session_inner(
 /// `apps/` registry (`handle_administration_request`, below). This
 /// function only ever writes into `administration`'s own document and a
 /// brand-new document it mints itself.
-async fn request_chat_topic_registration(
+/// Resolves chat's own `topics/administration` pointer, joins (or
+/// refreshes) local write access to it under the fixed local name
+/// "administration", and returns the open document - shared by both
+/// `request_chat_topic_registration` and `request_chat_topic_removal`,
+/// since both need to post into the same document the same way.
+async fn join_administration_topic(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
     gossip: &Gossip,
     presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
-    app_name: &str,
-) -> Result<()> {
+) -> Result<iroh_docs::api::Doc> {
     let snapshot = provider_snapshot(provider);
     let chat_namespace_str =
         resolve_document_name(&snapshot, "chat").context("'chat' is not known locally")?;
@@ -5755,10 +5765,22 @@ async fn request_chat_topic_registration(
     .context("joining administration topic")?;
     let admin_namespace = iroh_docs::NamespaceId::from_str(&admin_pointer.namespace)
         .context("parsing administration namespace")?;
-    let admin_doc = docs
-        .open(admin_namespace)
+    docs.open(admin_namespace)
         .await?
-        .context("administration document is not local after import")?;
+        .context("administration document is not local after import")
+}
+
+async fn request_chat_topic_registration(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
+    provider: &SharedProviderInfo,
+    app_name: &str,
+) -> Result<()> {
+    let admin_doc =
+        join_administration_topic(store, endpoint, docs, gossip, presence_peers, provider).await?;
 
     // Mint this generated app's own dedicated chat-topic document - the
     // same primitive chat.js's own createTopic() uses, just invoked
@@ -5809,6 +5831,60 @@ async fn request_chat_topic_registration(
         .await
         .context("writing administration topic request entry")?;
     println!("create-app: requested chat topic registration for {app_name:?} via administration/{request_key}");
+    Ok(())
+}
+
+/// A removal request under `administration`'s own `removals/` prefix - the
+/// mirror image of `AdministrationTopicRequest`, written when an app is
+/// deleted/unpublished. Deliberately just the name: the watcher re-derives
+/// everything else (whether the name is actually, currently unpublished)
+/// from live state at processing time rather than trusting anything this
+/// struct itself claims - see `handle_administration_removal`.
+#[derive(Serialize, Deserialize)]
+struct AdministrationTopicRemoval {
+    name: String,
+}
+
+/// Posts a removal request into `administration`'s own `removals/` prefix -
+/// the write side of the mirror image of `request_chat_topic_registration`.
+/// Fired from `handle_delete_app`, right after its own tombstone write
+/// succeeds, same posture as the registration request's call site in
+/// `handle_publish_app`: always fire after the real state change actually
+/// landed, never from a path that could run before or without it.
+async fn request_chat_topic_removal(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
+    provider: &SharedProviderInfo,
+    app_name: &str,
+) -> Result<()> {
+    let admin_doc =
+        join_administration_topic(store, endpoint, docs, gossip, presence_peers, provider).await?;
+    let removal = AdministrationTopicRemoval {
+        name: app_name.to_string(),
+    };
+    let removal_bytes =
+        serde_json::to_vec(&removal).context("encoding administration topic removal")?;
+    let removal_hash = add_raw_blob(store, Bytes::from(removal_bytes), "administration removal")
+        .await
+        .context("uploading administration topic removal")?;
+    let removal_size = store
+        .get_bytes(removal_hash)
+        .await
+        .context("reading administration topic removal blob back")?
+        .len() as u64;
+    let author = docs
+        .author_default()
+        .await
+        .context("getting default author")?;
+    let removal_key = format!("removals/{}", mint_create_app_session_id());
+    admin_doc
+        .set_hash(author, removal_key.clone(), removal_hash, removal_size)
+        .await
+        .context("writing administration topic removal entry")?;
+    println!("delete-app: requested chat topic removal for {app_name:?} via administration/{removal_key}");
     Ok(())
 }
 
@@ -5947,7 +6023,9 @@ async fn run_administration_requests_watch_once(
         .start_sync(refreshed_sync_peers(endpoint, &provider_addrs, Some(presence_peers)).await)
         .await
         .context("starting administration doc sync")?;
-    println!("administration requests watch subscribed to {admin_namespace}/requests/");
+    println!(
+        "administration requests watch subscribed to {admin_namespace}/requests/ and /removals/"
+    );
 
     let chat_doc = docs
         .open(chat_namespace)
@@ -5958,6 +6036,9 @@ async fn run_administration_requests_watch_once(
         .await
         .context("getting default author")?;
 
+    // One shared map is safe even though it holds both prefixes' entries -
+    // the key bytes themselves (which embed the prefix) are what's hashed,
+    // so a requests/<id> and a removals/<id> never collide.
     let mut seen: HashMap<Vec<u8>, Hash> = HashMap::new();
     let initial = admin_doc
         .get_many(Query::single_latest_per_key().key_prefix("requests/"))
@@ -5967,6 +6048,27 @@ async fn run_administration_requests_watch_once(
     while let Some(entry) = initial.next().await {
         let entry = entry.context("reading existing administration request")?;
         handle_administration_request(
+            store,
+            endpoint,
+            docs,
+            presence_peers,
+            &provider_ids,
+            root_namespace,
+            &chat_doc,
+            author,
+            &entry,
+            &mut seen,
+        )
+        .await;
+    }
+    let initial_removals = admin_doc
+        .get_many(Query::single_latest_per_key().key_prefix("removals/"))
+        .await
+        .context("listing existing administration removals")?;
+    tokio::pin!(initial_removals);
+    while let Some(entry) = initial_removals.next().await {
+        let entry = entry.context("reading existing administration removal")?;
+        handle_administration_removal(
             store,
             endpoint,
             docs,
@@ -5996,22 +6098,35 @@ async fn run_administration_requests_watch_once(
             LiveEvent::InsertRemote { entry, .. } => entry,
             _ => continue,
         };
-        if !entry.key().starts_with(b"requests/") {
-            continue;
+        if entry.key().starts_with(b"requests/") {
+            handle_administration_request(
+                store,
+                endpoint,
+                docs,
+                presence_peers,
+                &provider_ids,
+                root_namespace,
+                &chat_doc,
+                author,
+                &entry,
+                &mut seen,
+            )
+            .await;
+        } else if entry.key().starts_with(b"removals/") {
+            handle_administration_removal(
+                store,
+                endpoint,
+                docs,
+                presence_peers,
+                &provider_ids,
+                root_namespace,
+                &chat_doc,
+                author,
+                &entry,
+                &mut seen,
+            )
+            .await;
         }
-        handle_administration_request(
-            store,
-            endpoint,
-            docs,
-            presence_peers,
-            &provider_ids,
-            root_namespace,
-            &chat_doc,
-            author,
-            &entry,
-            &mut seen,
-        )
-        .await;
     }
 }
 
@@ -6151,6 +6266,103 @@ async fn handle_administration_request(
         request.name,
         String::from_utf8_lossy(&key)
     );
+}
+
+/// Mirror of `handle_administration_request` for the `removals/` prefix -
+/// tombstones `topics/<name>` in chat once `name` is genuinely no longer
+/// published. Re-checks publish state at *processing* time, not request
+/// time: a request that was valid when written can go stale by the time
+/// it's handled (someone deletes `foo`, then a different publisher claims
+/// `foo` again before this runs) - honoring a stale removal in that case
+/// would tear down the new, legitimate topic instead of the one that was
+/// actually meant. Same "never trust a snapshot, always re-check live
+/// state" posture `is_published_app` already uses on the registration
+/// side, just checking for absence instead of presence.
+#[allow(clippy::too_many_arguments)]
+async fn handle_administration_removal(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    presence_peers: &SharedPresencePeers,
+    provider_ids: &[iroh::EndpointId],
+    root_namespace: iroh_docs::NamespaceId,
+    chat_doc: &iroh_docs::api::Doc,
+    author: iroh_docs::AuthorId,
+    entry: &iroh_docs::Entry,
+    seen: &mut HashMap<Vec<u8>, Hash>,
+) {
+    let key = entry.key().to_vec();
+    let hash = entry.content_hash();
+    if seen.get(&key).is_some_and(|seen_hash| *seen_hash == hash) {
+        return;
+    }
+    if entry.content_len() == 0 {
+        seen.insert(key.clone(), hash);
+        return; // tombstone of the removal request itself
+    }
+    let mut fetch_result = ensure_local(store, endpoint, provider_ids, hash).await;
+    for _ in 0..4 {
+        if fetch_result.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        fetch_result = ensure_local(store, endpoint, provider_ids, hash).await;
+    }
+    if let Err(error) = fetch_result {
+        eprintln!(
+            "administration removal {:?}: could not fetch content after retrying: {error:?}",
+            String::from_utf8_lossy(&key)
+        );
+        return;
+    }
+    let bytes = match store.get_bytes(hash).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!(
+                "administration removal {:?}: could not read content: {error:?}",
+                String::from_utf8_lossy(&key)
+            );
+            return;
+        }
+    };
+    let removal: AdministrationTopicRemoval = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!(
+                "administration removal {:?} is not a valid removal: {error:?}",
+                String::from_utf8_lossy(&key)
+            );
+            seen.insert(key.clone(), hash);
+            return;
+        }
+    };
+    if is_published_app(store, endpoint, docs, presence_peers, root_namespace, &removal.name).await
+    {
+        eprintln!(
+            "administration removal {:?}: {:?} is currently published again - ignoring stale removal",
+            String::from_utf8_lossy(&key),
+            removal.name
+        );
+        seen.insert(key.clone(), hash);
+        return;
+    }
+    let topic_key = format!("topics/{}", removal.name);
+    match delete_doc_entry_as_owner(chat_doc, author, &topic_key).await {
+        Ok(_) => {
+            seen.insert(key.clone(), hash);
+            println!(
+                "administration: removed chat topic {topic_key} for app {:?} (via {:?})",
+                removal.name,
+                String::from_utf8_lossy(&key)
+            );
+        }
+        Err(error) => {
+            eprintln!(
+                "administration removal {:?}: deleting {topic_key} from chat failed: {error:?}",
+                String::from_utf8_lossy(&key)
+            );
+        }
+    }
 }
 
 /// Spawns `supervise_administration_requests` iff this sidecar actually
@@ -7570,7 +7782,19 @@ async fn handle_empty_host_request(
             // byte-for-byte equal to the plain `apps/<name>` key `/apps`
             // originally published under.
             let response = match percent_decode_form(raw_name) {
-                Ok(name) => handle_delete_app(&docs, root_namespace, &name).await,
+                Ok(name) => {
+                    handle_delete_app(
+                        &store,
+                        &endpoint,
+                        &docs,
+                        &gossip,
+                        &presence_peers,
+                        &provider,
+                        root_namespace,
+                        &name,
+                    )
+                    .await
+                }
                 Err(error) => Err(error).context("decoding app name"),
             };
             return match response {
@@ -8560,8 +8784,14 @@ struct DeleteAppResponse {
 
 /// Deletes `apps/<name>` from the root document - only the same author that
 /// published the entry can remove it (`delete_doc_entry_as_owner`).
+#[allow(clippy::too_many_arguments)]
 async fn handle_delete_app(
+    store: &FsStore,
+    endpoint: &Endpoint,
     docs: &Docs,
+    gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
+    provider: &SharedProviderInfo,
     root_namespace: Option<iroh_docs::NamespaceId>,
     name: &str,
 ) -> Result<Vec<u8>> {
@@ -8580,6 +8810,20 @@ async fn handle_delete_app(
         .context("getting default author")?;
     let deleted =
         delete_doc_entry_as_owner(&root_doc, author, &format!("{APPS_KEY_PREFIX}{name}")).await?;
+    // Best-effort, fired right here (mirroring handle_publish_app's own
+    // call site) rather than anywhere earlier - the tombstone write above
+    // has already landed, so a removal request posted now is guaranteed to
+    // find the app genuinely unpublished when the watcher processes it.
+    // Only on an actual deletion: a no-op call (name was already gone)
+    // shouldn't spam a removal request for a topic that was never touched.
+    if deleted {
+        if let Err(error) =
+            request_chat_topic_removal(store, endpoint, docs, gossip, presence_peers, provider, name)
+                .await
+        {
+            eprintln!("delete {name:?}: could not request a chat topic removal: {error:?}");
+        }
+    }
     serde_json::to_vec(&DeleteAppResponse {
         name: name.to_string(),
         deleted,
@@ -9075,6 +9319,63 @@ async fn handle_doc_request(
             }
             let write_ticket = is_write_ticket.then_some(ticket.clone());
             (namespace, ticket, write_ticket, skip_shape_detection)
+        } else if let Some(raw_secret) = query_value(query, "secret") {
+            // Joins a document purely from its raw write secret - no
+            // ticket, no stored node-address list at all. This is the
+            // join-side counterpart to PrivateChatTopicPointer: a generated
+            // app reads {namespace, secret} back out of its own document
+            // and hands the raw secret here to get back an ordinary
+            // DocResponse (including a write ticket), exactly like any
+            // other /doc call - it can pass that straight into
+            // mountChatTopic. Deliberately no embedded address list to go
+            // stale: this fleet's relay-based dialing already resolves a
+            // live peer from its endpoint id alone (the same reasoning
+            // behind every presence-id-widened ensure_local call in this
+            // file), so sync is seeded purely from presence instead of
+            // trusting any address that might be months old.
+            let secret_bytes = hex::decode(raw_secret.trim()).context("secret is not valid hex")?;
+            let secret_array: [u8; 32] = secret_bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("secret must decode to exactly 32 bytes"))?;
+            let secret = iroh_docs::NamespaceSecret::from_bytes(&secret_array);
+            let namespace_id = secret.id();
+            // Always (re-)import with the write capability, even if this
+            // namespace is already locally known - confirmed live this
+            // matters, not just defensive: a sidecar that already discovered
+            // this namespace read-only via apps/ (ordinary fleet-wide
+            // discovery, unrelated to this feature) stays stuck on
+            // "Replica allows read access only" forever if opening it is
+            // treated as sufficient. Re-importing the same namespace under a
+            // stronger capability upgrades it in place - the same recovery
+            // mechanism tss/chat's own self-fetch+reimport already relies on
+            // after a restart - rather than erroring or silently staying
+            // read-only.
+            let doc = docs
+                .import_namespace(Capability::Write(secret))
+                .await
+                .context("importing document from secret")?;
+            let presence_addrs: Vec<EndpointAddr> = presence_peers
+                .read()
+                .expect("presence peers lock poisoned")
+                .candidates
+                .keys()
+                .map(|id| EndpointAddr::new(*id))
+                .collect();
+            doc.start_sync(refreshed_sync_peers(endpoint, &presence_addrs, Some(presence_peers)).await)
+                .await
+                .context("starting document sync")?;
+            let namespace = namespace_id.to_string();
+            let read_ticket = doc
+                .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
+                .await
+                .context("sharing read ticket")?
+                .to_string();
+            let write_ticket = doc
+                .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+                .await
+                .context("sharing write ticket")?
+                .to_string();
+            (namespace, read_ticket, Some(write_ticket), true)
         } else {
             // No shape to probe - a document this process just created is
             // trivially empty - so hydration is always skipped outright.
