@@ -5770,7 +5770,16 @@ async fn join_administration_topic(
         .context("administration document is not local after import")
 }
 
-async fn request_chat_topic_registration(
+/// Mints a fresh, dedicated chat-topic document for `app_name` - the
+/// fallback path in `request_chat_topic_registration` for an app with no
+/// `chat.private-topic` key of its own (predates the feature, or was
+/// published some other way than create-app). Same primitive chat.js's own
+/// createTopic() uses, just invoked server-side. Unlisted: this is an
+/// internal document, not a top-level app, and deliberately a different
+/// local name than the app's own document to avoid the two colliding
+/// (verified live this session that two different namespaces claiming the
+/// same local name silently breaks name resolution for both).
+async fn mint_dedicated_chat_topic(
     store: &FsStore,
     endpoint: &Endpoint,
     docs: &Docs,
@@ -5778,17 +5787,7 @@ async fn request_chat_topic_registration(
     presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
     app_name: &str,
-) -> Result<()> {
-    let admin_doc =
-        join_administration_topic(store, endpoint, docs, gossip, presence_peers, provider).await?;
-
-    // Mint this generated app's own dedicated chat-topic document - the
-    // same primitive chat.js's own createTopic() uses, just invoked
-    // server-side. Unlisted: this is an internal document, not a top-level
-    // app, and deliberately a different local name than the app's own
-    // document to avoid the two colliding (verified live this session that
-    // two different namespaces claiming the same local name silently
-    // breaks name resolution for both).
+) -> Result<(String, String)> {
     let topic_doc_response = handle_doc_request(
         store,
         endpoint,
@@ -5805,10 +5804,68 @@ async fn request_chat_topic_registration(
     let topic_write_ticket = topic_doc
         .write_ticket
         .context("newly minted chat-topic document has no write ticket")?;
+    Ok((topic_doc.namespace, topic_write_ticket))
+}
+
+async fn request_chat_topic_registration(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    gossip: &Gossip,
+    presence_peers: &SharedPresencePeers,
+    provider: &SharedProviderInfo,
+    app_namespace: iroh_docs::NamespaceId,
+    app_name: &str,
+) -> Result<()> {
+    let admin_doc =
+        join_administration_topic(store, endpoint, docs, gossip, presence_peers, provider).await?;
+
+    // Prefer the app's own pre-minted private chat topic (PRIVATE_CHAT_TOPIC_KEY/
+    // mint_private_chat_topic, set unconditionally for every generated app at
+    // create time) over minting a second, disconnected document here -
+    // otherwise chat.js's own topic and the app's embedded widget's default
+    // conversation end up as two unrelated conversations that happen to
+    // share a name, confirmed live and confusing (see "buns": messages
+    // posted through the app's own widget never appeared in chat.js's
+    // "buns" topic, and vice versa, because they were genuinely different
+    // documents). Reusing the same namespace makes them the same
+    // conversation, with chat.js joining via an ordinary write ticket and
+    // the widget joining via its own secret-only /doc path - both are just
+    // different capability representations of the one real document.
+    let (topic_namespace, topic_write_ticket) = match docs.open(app_namespace).await {
+        Ok(Some(app_doc)) => match latest_doc_entry(&app_doc, PRIVATE_CHAT_TOPIC_KEY).await {
+            Ok(entry) if entry.content_len() > 0 => {
+                let pointer_bytes = store
+                    .get_bytes(entry.content_hash())
+                    .await
+                    .context("reading chat.private-topic content")?;
+                let pointer: PrivateChatTopicPointer = serde_json::from_slice(&pointer_bytes)
+                    .context("parsing chat.private-topic pointer")?;
+                let secret_bytes =
+                    hex::decode(&pointer.secret).context("decoding private chat-topic secret")?;
+                let secret_array: [u8; 32] = secret_bytes
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("private chat-topic secret must be 32 bytes"))?;
+                let secret = iroh_docs::NamespaceSecret::from_bytes(&secret_array);
+                let topic_doc = docs
+                    .import_namespace(Capability::Write(secret))
+                    .await
+                    .context("importing private chat-topic document")?;
+                let write_ticket = topic_doc
+                    .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+                    .await
+                    .context("sharing private chat-topic write ticket")?
+                    .to_string();
+                (pointer.namespace, write_ticket)
+            }
+            _ => mint_dedicated_chat_topic(store, endpoint, docs, gossip, presence_peers, provider, app_name).await?,
+        },
+        _ => mint_dedicated_chat_topic(store, endpoint, docs, gossip, presence_peers, provider, app_name).await?,
+    };
 
     let request = AdministrationTopicRequest {
         name: app_name.to_string(),
-        namespace: topic_doc.namespace,
+        namespace: topic_namespace,
         ticket: topic_write_ticket,
     };
     let request_bytes =
@@ -8761,9 +8818,17 @@ async fn handle_publish_app(
     // generated ones - a deliberate generalization, not scope creep: there
     // was never a reason to restrict "get offered a chat topic on publish"
     // to one particular path that produces published apps.
-    if let Err(error) =
-        request_chat_topic_registration(store, endpoint, docs, gossip, presence_peers, provider, &name)
-            .await
+    if let Err(error) = request_chat_topic_registration(
+        store,
+        endpoint,
+        docs,
+        gossip,
+        presence_peers,
+        provider,
+        namespace,
+        &name,
+    )
+    .await
     {
         eprintln!("publish {name:?}: could not request a chat topic: {error:?}");
     }
