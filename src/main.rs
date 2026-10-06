@@ -7142,7 +7142,7 @@ const CREATE_APP_PAGE: &str = r#"<!doctype html>
   #pay-status { color: #666; font-size: 14px; min-height: 1.2em; margin-top: 0.75rem; }
 </style>
 <h1>Create Yours</h1>
-<p class="subtext">Spend a half hour and a dollar to build your own commerce capable bespoke app.</p>
+<p class="subtext">Spend a half hour and a dollar to build your own bespoke app. You can charge users for goods and services and negotiate with in app peer to peer chat.</p>
 <div id="whitelist-status" hidden></div>
 <div id="form">
   <div id="pay">
