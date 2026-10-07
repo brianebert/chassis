@@ -24,7 +24,8 @@ use iroh_blobs::{
     api::downloader::{DownloadProgressItem, Shuffled},
     format::collection::Collection,
     hashseq::HashSeq,
-    store::fs::FsStore,
+    store::fs::{options::Options as FsStoreOptions, FsStore},
+    store::{GcConfig, ProtectCb, ProtectOutcome},
     BlobFormat, BlobsProtocol, Hash, HashAndFormat, ALPN as BLOBS_ALPN,
 };
 use iroh_docs::{
@@ -41,6 +42,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, Duration};
+
+/// How often the chassis-level blob GC cycle runs - see
+/// `make_blob_gc_protect_callback`. Deliberately coarse (hours, not
+/// minutes): the only real race this interval needs to outlast is a blob
+/// uploaded in one HTTP request that a *separate*, later HTTP request
+/// (e.g. deploy.py's blob-then-collection-then-publish sequence) hasn't
+/// referenced from a doc yet - a gap measured in seconds for any real
+/// client, never hours.
+const BLOB_GC_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 const STORE_DIR: &str = ".iroh-blobs";
 const DOCS_DIR: &str = ".iroh-docs";
@@ -858,9 +868,35 @@ async fn build_app_collection_from_files(
 async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<()> {
     println!("opening bottom_up filesystem blob store");
     let bottom_up_dir = runtime_dir(repo_root);
-    let store = FsStore::load(bottom_up_dir.join(STORE_DIR))
+    let store_root = bottom_up_dir.join(STORE_DIR);
+    // `provider`/`store_cell`/`docs_cell` are created here, ahead of the
+    // store itself, purely so the blob-gc protect callback below has
+    // something to close over - none of the three are actually populated
+    // yet at this point (see the doc comment on
+    // `make_blob_gc_protect_callback` for why that's fine). `provider`
+    // specifically gets its real, persisted contents written into this same
+    // Arc further down (`load_provider_info`) rather than being replaced by
+    // a second one, since the callback already holds a clone of this one.
+    let provider: SharedProviderInfo = Arc::new(std::sync::RwLock::new(ProviderInfo {
+        endpoint_id: String::new(),
+        endpoint_addr: String::new(),
+        doc_namespace: BTreeMap::new(),
+    }));
+    let store_cell: Arc<OnceLock<FsStore>> = Arc::new(OnceLock::new());
+    let docs_cell: Arc<OnceLock<Docs>> = Arc::new(OnceLock::new());
+    let mut store_options = FsStoreOptions::new(&store_root);
+    store_options.gc = Some(GcConfig {
+        interval: BLOB_GC_INTERVAL,
+        add_protected: Some(make_blob_gc_protect_callback(
+            provider.clone(),
+            Arc::clone(&store_cell),
+            Arc::clone(&docs_cell),
+        )),
+    });
+    let store = FsStore::load_with_opts(store_root.join("blobs.db"), store_options)
         .await
         .context("opening bottom_up filesystem blob store")?;
+    let _ = store_cell.set(store.clone());
     println!("opened bottom_up filesystem blob store");
     let docs_dir = bottom_up_dir.join(DOCS_DIR);
     tokio::fs::create_dir_all(&docs_dir)
@@ -906,6 +942,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .spawn(endpoint.clone(), store.as_ref().clone(), gossip.clone())
         .await
         .context("spawning Iroh docs protocol")?;
+    let _ = docs_cell.set(docs.clone());
     // Chassis is meant to hold one individual's data per sidecar, and
     // EndpointId is already this project's notion of "which sidecar" for
     // everything else (peer dialing, provider lists, self-skip checks) - so
@@ -944,7 +981,10 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .await
         .context("loading persisted provider info")?;
     let _ = PROVIDER_INFO_PATH.set(provider_info_path);
-    let provider: SharedProviderInfo = Arc::new(std::sync::RwLock::new(persisted_provider_info));
+    // Written into the same `Arc` created at the top of this function
+    // (already captured by the blob-gc protect callback) rather than
+    // creating a second, disconnected one.
+    *provider.write().expect("provider info lock poisoned") = persisted_provider_info;
     let info = provider_snapshot(&provider);
     // Empty until (and unless) BOTTOM_UP_ROOT_TICKET is set and
     // spawn_presence below starts populating it - purely additive, doesn't
@@ -1692,11 +1732,20 @@ async fn update_progress(progress: &Arc<Mutex<ImportProgress>>, step: &str, deta
 
 
 async fn add_raw_blob(store: &FsStore, bytes: Bytes, label: &str) -> Result<Hash> {
+    // `.temp_tag()` instead of a bare `.await` deliberately: awaiting
+    // `add_bytes` directly resolves through iroh-blobs' own `with_tag()`,
+    // which creates a *permanent* named tag - protecting this blob from GC
+    // forever, even after nothing references it anymore (e.g. the doc entry
+    // that would have pointed at it gets deleted later). A temp tag only
+    // protects it for the duration of this call, which is all that's
+    // needed: ongoing protection comes from `collect_live_hashes` walking
+    // actual doc/collection references, not from blob-store tag bookkeeping.
     let tag = store
         .add_bytes(bytes)
+        .temp_tag()
         .await
         .with_context(|| format!("adding {label} blob"))?;
-    Ok(tag.hash)
+    Ok(tag.hash())
 }
 
 async fn store_collection_hash(
@@ -4405,18 +4454,14 @@ async fn download_hash(
     label: &str,
     hash: Hash,
     request_format: BlobFormat,
-    tag_format: BlobFormat,
+    // Kept for signature/call-site stability even though it's unused now -
+    // this used to pick the format for a permanent tag created below, which
+    // no longer happens (see the comment at the real tag-creation site
+    // further down for why).
+    _tag_format: BlobFormat,
 ) -> Result<()> {
     if store.get_bytes(hash).await.is_ok() {
         record_blob_already_local();
-        store
-            .tags()
-            .create(HashAndFormat {
-                hash,
-                format: tag_format,
-            })
-            .await
-            .with_context(|| format!("tagging local {label}"))?;
         println!("      {label}: already local {hash}");
         return Ok(());
     }
@@ -4449,14 +4494,12 @@ async fn download_hash(
             }
         }
     }
-    store
-        .tags()
-        .create(HashAndFormat {
-            hash,
-            format: tag_format,
-        })
-        .await
-        .with_context(|| format!("tagging downloaded {label}"))?;
+    // No permanent tag created here on purpose - see `add_raw_blob`'s
+    // comment and `make_blob_gc_protect_callback`: long-term protection for
+    // this freshly-downloaded content comes from whatever doc entry caused
+    // it to be fetched in the first place (picked up by the next blob-gc
+    // cycle's live-hash walk), not from blob-store tag bookkeeping that,
+    // once created, this code never removed again.
     let byte_count = store
         .get_bytes(hash)
         .await
@@ -4601,6 +4644,153 @@ fn collection_entries(collection: &Collection) -> Vec<(String, Hash)> {
         .iter()
         .map(|(name, hash)| (name.clone(), *hash))
         .collect()
+}
+
+/// Walks every namespace this sidecar knows about locally and collects the
+/// content hash every current (latest-per-key, non-superseded) doc entry
+/// points at, plus - one level deep - every file hash a collection-shaped
+/// entry's own manifest lists. This is chassis's own definition of "live,"
+/// independent of iroh-blobs' tag system: a doc entry pointing at a hash is
+/// what makes that content meaningful here, not whether some blob-store tag
+/// happens to exist for it. See `make_blob_gc_protect_callback` for how this
+/// feeds into GC.
+async fn collect_live_hashes(
+    store: &FsStore,
+    docs: &Docs,
+    provider: &SharedProviderInfo,
+) -> Result<HashSet<Hash>> {
+    let namespaces: Vec<String> = provider_snapshot(provider)
+        .doc_namespace
+        .keys()
+        .cloned()
+        .collect();
+    let mut live = HashSet::new();
+    for namespace_text in namespaces {
+        let Ok(namespace) = iroh_docs::NamespaceId::from_str(&namespace_text) else {
+            continue;
+        };
+        let Ok(Some(doc)) = docs.open(namespace).await else {
+            continue;
+        };
+        let query = Query::single_latest_per_key().key_prefix("").build();
+        let Ok(entries) = doc.get_many(query).await else {
+            continue;
+        };
+        tokio::pin!(entries);
+        while let Some(entry) = entries.next().await {
+            let Ok(entry) = entry else { continue };
+            let hash = entry.content_hash();
+            live.insert(hash);
+            // Opportunistic: most entries aren't collections, and
+            // load_collection just errors harmlessly on anything that isn't
+            // one - cheaper than maintaining a separate "is this key a
+            // collection" convention.
+            if let Ok(collection) = load_collection(store, hash, "gc").await {
+                for (_name, file_hash) in collection_entries(&collection) {
+                    live.insert(file_hash);
+                }
+            }
+        }
+    }
+    Ok(live)
+}
+
+/// Deletes every current blob-store tag whose hash isn't in `live`.
+///
+/// This needs to run explicitly rather than relying on iroh-blobs' own
+/// tag-based GC roots to age out on their own - they don't. Every blob this
+/// process adds now gets only a temporary tag (`add_raw_blob`,
+/// `download_hash`), but tags created before this fix shipped - and any
+/// future code that doesn't know about this convention - would otherwise
+/// sit as permanent GC roots forever, protecting content nothing references
+/// anymore (e.g. a chat message's blob, after the message itself is
+/// deleted).
+async fn prune_stale_tags(store: &FsStore, live: &HashSet<Hash>) -> Result<usize> {
+    let mut stream = store.tags().list().await.context("listing tags for gc")?;
+    let mut stale = Vec::new();
+    while let Some(tag) = stream.next().await {
+        let tag = tag.context("reading tag during gc")?;
+        if !live.contains(&tag.hash) {
+            stale.push(tag.name);
+        }
+    }
+    let count = stale.len();
+    for name in stale {
+        store
+            .tags()
+            .delete(name)
+            .await
+            .context("deleting stale tag during gc")?;
+    }
+    Ok(count)
+}
+
+/// Builds the `add_protected` callback wired into this store's `GcConfig`
+/// (see `serve_document_host`). iroh-blobs' own GC only ever protects
+/// content reachable from a tag (`gc_mark_task` walks `tags().list()` +
+/// `tags().list_temp_tags()` as its only roots); this callback supplies the
+/// *other* source of truth a store built on synced documents actually
+/// needs - "is some doc entry pointing at this hash right now" - via
+/// `collect_live_hashes`, and as a side effect prunes any tag that's no
+/// longer backed by a live reference (`prune_stale_tags`), so a sweep
+/// immediately after can actually reclaim what it protected.
+///
+/// `store_cell`/`docs_cell` exist purely for initialization-order reasons:
+/// this callback has to be built and handed to `FsStore::load_with_opts`
+/// before the store it will act on - and the `Docs` engine, which needs the
+/// store - actually exist. Each cell is filled in moments later once its
+/// value is ready (see `serve_document_host`). A GC cycle landing in that
+/// brief startup window just protects everything for one cycle rather than
+/// risking a false delete - in practice impossible at an hours-long
+/// interval.
+fn make_blob_gc_protect_callback(
+    provider: SharedProviderInfo,
+    store_cell: Arc<OnceLock<FsStore>>,
+    docs_cell: Arc<OnceLock<Docs>>,
+) -> ProtectCb {
+    Arc::new(move |live: &mut HashSet<Hash>| {
+        let provider = provider.clone();
+        let store = store_cell.get().cloned();
+        let docs = docs_cell.get().cloned();
+        Box::pin(async move {
+            let (Some(store), Some(docs)) = (store, docs) else {
+                return ProtectOutcome::Continue;
+            };
+            // Spawned as its own task, with the result awaited via its
+            // `JoinHandle`, rather than awaited inline here: the actual RPC
+            // calls inside `collect_live_hashes`/`prune_stale_tags` bottom
+            // out in a future that's `Send` but not `Sync`, while
+            // `ProtectCb` requires the callback's own returned future to be
+            // both - a `JoinHandle`'s future is `Send + Sync` regardless of
+            // what runs inside the task it's waiting on, which sidesteps
+            // that mismatch entirely.
+            let task = tokio::spawn(async move {
+                let found = collect_live_hashes(&store, &docs, &provider).await?;
+                let pruned = prune_stale_tags(&store, &found).await?;
+                Ok::<_, anyhow::Error>((found, pruned))
+            });
+            match task.await {
+                Ok(Ok((found, pruned))) => {
+                    live.extend(found);
+                    if pruned > 0 {
+                        println!("{} blob gc: pruned {pruned} stale tag(s)", unix_now_ms());
+                    }
+                    ProtectOutcome::Continue
+                }
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "{} blob gc: cycle failed, skipping: {error:?}",
+                        unix_now_ms()
+                    );
+                    ProtectOutcome::Abort
+                }
+                Err(join_error) => {
+                    eprintln!("{} blob gc: task panicked: {join_error:?}", unix_now_ms());
+                    ProtectOutcome::Abort
+                }
+            }
+        })
+    })
 }
 
 fn parse_optional_hash(value: &str, label: &str) -> Result<Option<Hash>> {
