@@ -7961,6 +7961,15 @@ async fn handle_empty_host_request(
     }
 
     if method == "POST" && path == "/doc" {
+        if !check_doc_create_rate_limit() {
+            return write_async_http_response(
+                &mut stream,
+                "429 Too Many Requests",
+                "text/plain; charset=utf-8",
+                b"too many document creation/import requests - try again shortly\n",
+            )
+            .await;
+        }
         let response = handle_doc_request(
             &store,
             &endpoint,
@@ -9474,6 +9483,48 @@ async fn check_topics_watch_marker(
             &namespace,
             read_ticket,
         );
+    }
+}
+
+/// Global, coarse rate limit on `POST /doc` - the one unauthenticated
+/// route that lets anyone mint a brand-new iroh-docs document, or import an
+/// arbitrary ticket, with no ticket or capability of their own required.
+/// Deliberately a single global window, not per-caller: chassis listens
+/// only on 127.0.0.1 behind Apache, so every real caller already looks
+/// like the same peer here unless `X-Forwarded-For` is parsed and trusted,
+/// which isn't worth the added complexity for a first line of defense.
+/// Deliberately generous (comfortably covers a real admin burst - e.g.
+/// reimporting a dozen topic tickets in a loop, see
+/// RESTART_CHECKLIST.md's step 4) while still capping sustained abuse to a
+/// small fraction of what an unlimited endpoint could otherwise absorb.
+const DOC_CREATE_RATE_LIMIT: usize = 30;
+const DOC_CREATE_RATE_WINDOW: Duration = Duration::from_secs(60);
+
+fn doc_create_rate_limiter() -> &'static StdMutex<VecDeque<Instant>> {
+    static LIMITER: OnceLock<StdMutex<VecDeque<Instant>>> = OnceLock::new();
+    LIMITER.get_or_init(|| StdMutex::new(VecDeque::new()))
+}
+
+/// Returns true if this call is allowed (and records it against the
+/// window), false if the caller should be rejected with 429 before ever
+/// touching the docs/blob store.
+fn check_doc_create_rate_limit() -> bool {
+    let mut recent = doc_create_rate_limiter()
+        .lock()
+        .expect("doc create rate limiter lock poisoned");
+    let now = Instant::now();
+    while let Some(&oldest) = recent.front() {
+        if now.duration_since(oldest) > DOC_CREATE_RATE_WINDOW {
+            recent.pop_front();
+        } else {
+            break;
+        }
+    }
+    if recent.len() >= DOC_CREATE_RATE_LIMIT {
+        false
+    } else {
+        recent.push_back(now);
+        true
     }
 }
 
