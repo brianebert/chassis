@@ -9904,9 +9904,9 @@ async fn landing_page(
   </style>
 </head>
 <body>
-  <h1>Apps</h1>
+  <h2>Published apps</h2>
   <ul>{app_rows}</ul>
-  <h2>Imported</h2>
+  <h2>Imported apps</h2>
   <ul>{imported_rows}</ul>
   <form id="importForm">
     <p><button type="submit" id="importSubmit">Import app</button></p>
