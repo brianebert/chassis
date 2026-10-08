@@ -4681,13 +4681,35 @@ async fn collect_live_hashes(
             let Ok(entry) = entry else { continue };
             let hash = entry.content_hash();
             live.insert(hash);
-            // Opportunistic: most entries aren't collections, and
-            // load_collection just errors harmlessly on anything that isn't
-            // one - cheaper than maintaining a separate "is this key a
-            // collection" convention.
-            if let Ok(collection) = load_collection(store, hash, "gc").await {
-                for (_name, file_hash) in collection_entries(&collection) {
-                    live.insert(file_hash);
+            // Opportunistic: most entries aren't collections, and parsing
+            // this as a hash sequence just errors harmlessly on anything
+            // that isn't one - cheaper than maintaining a separate "is this
+            // key a collection" convention. Every hash in the sequence is
+            // protected directly here, not just the named file entries
+            // `Collection::iter()` exposes - the sequence's own first
+            // element (its metadata blob: header + file names, read by
+            // `load_collection_entries`/`load_downloaded_collection`) is
+            // itself a real, separately-stored blob that needs its own
+            // protection too. Confirmed live 2026-10-08 as a real bug, not
+            // a hypothetical: only protecting named file hashes (via
+            // `load_collection`/`collection_entries`, the original version
+            // of this block) left every collection's metadata blob
+            // unprotected, and the very first GC sweep after this fix
+            // shipped deleted nobody.news's own just-published metadata
+            // blob - and, by the same mechanism, every other published
+            // app's (chat, tss confirmed hung on 4939 at the same time).
+            // iroh-blobs' own GC mark only expands a hash-sequence's
+            // children for roots sourced from its *own* tag system
+            // (`store/gc.rs`'s `gc_mark_task`, which checks
+            // `!format.is_raw()` only for `tags().list()`/
+            // `list_temp_tags()` entries) - hashes added externally via
+            // `GcConfig.add_protected` are never recursed into, confirmed
+            // by reading that function directly.
+            if let Ok(root_bytes) = store.get_bytes(hash).await {
+                if let Ok(hash_seq) = HashSeq::try_from(root_bytes) {
+                    for child_hash in hash_seq.iter() {
+                        live.insert(child_hash);
+                    }
                 }
             }
         }
