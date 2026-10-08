@@ -884,6 +884,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
     }));
     let store_cell: Arc<OnceLock<FsStore>> = Arc::new(OnceLock::new());
     let docs_cell: Arc<OnceLock<Docs>> = Arc::new(OnceLock::new());
+    let root_namespace_cell: Arc<OnceLock<iroh_docs::NamespaceId>> = Arc::new(OnceLock::new());
     let mut store_options = FsStoreOptions::new(&store_root);
     store_options.gc = Some(GcConfig {
         interval: BLOB_GC_INTERVAL,
@@ -891,6 +892,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             provider.clone(),
             Arc::clone(&store_cell),
             Arc::clone(&docs_cell),
+            Arc::clone(&root_namespace_cell),
         )),
     });
     let store = FsStore::load_with_opts(store_root.join("blobs.db"), store_options)
@@ -1046,6 +1048,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
             .await
             .context("starting root document sync")?;
         root_namespace = Some(namespace);
+        let _ = root_namespace_cell.set(namespace);
         println!("joined root document {namespace} (write: {can_write})");
         tokio::spawn(supervise_apps_directory(
             store.clone(),
@@ -4658,12 +4661,28 @@ async fn collect_live_hashes(
     store: &FsStore,
     docs: &Docs,
     provider: &SharedProviderInfo,
+    root_namespace: Option<iroh_docs::NamespaceId>,
 ) -> Result<HashSet<Hash>> {
-    let namespaces: Vec<String> = provider_snapshot(provider)
+    // The root document (apps/ registry, etc.) is joined via a separate
+    // mechanism (`join_root_document`) and is deliberately never inserted
+    // into `provider.doc_namespace` - that map is for sidecar-local named
+    // imports, not the one shared root every sidecar also joins. Without
+    // this, nothing ever walked the root document's own entries, so any
+    // blob only the root document referenced (an `apps/<name>` description,
+    // for instance) had no protection at all - confirmed live 2026-10-08
+    // when life.2's own `apps/life.2` description blob turned up 404
+    // fleet-wide alongside its app content.
+    let mut namespaces: Vec<String> = provider_snapshot(provider)
         .doc_namespace
         .keys()
         .cloned()
         .collect();
+    if let Some(root_namespace) = root_namespace {
+        let root_namespace_text = root_namespace.to_string();
+        if !namespaces.contains(&root_namespace_text) {
+            namespaces.push(root_namespace_text);
+        }
+    }
     let mut live = HashSet::new();
     for namespace_text in namespaces {
         let Ok(namespace) = iroh_docs::NamespaceId::from_str(&namespace_text) else {
@@ -4769,11 +4788,13 @@ fn make_blob_gc_protect_callback(
     provider: SharedProviderInfo,
     store_cell: Arc<OnceLock<FsStore>>,
     docs_cell: Arc<OnceLock<Docs>>,
+    root_namespace_cell: Arc<OnceLock<iroh_docs::NamespaceId>>,
 ) -> ProtectCb {
     Arc::new(move |live: &mut HashSet<Hash>| {
         let provider = provider.clone();
         let store = store_cell.get().cloned();
         let docs = docs_cell.get().cloned();
+        let root_namespace = root_namespace_cell.get().copied();
         Box::pin(async move {
             let (Some(store), Some(docs)) = (store, docs) else {
                 return ProtectOutcome::Continue;
@@ -4787,7 +4808,7 @@ fn make_blob_gc_protect_callback(
             // what runs inside the task it's waiting on, which sidesteps
             // that mismatch entirely.
             let task = tokio::spawn(async move {
-                let found = collect_live_hashes(&store, &docs, &provider).await?;
+                let found = collect_live_hashes(&store, &docs, &provider, root_namespace).await?;
                 let pruned = prune_stale_tags(&store, &found).await?;
                 Ok::<_, anyhow::Error>((found, pruned))
             });
