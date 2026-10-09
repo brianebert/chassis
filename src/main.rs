@@ -3844,6 +3844,7 @@ async fn run_apps_directory_watch_once(
     println!("apps directory watch subscribed to {root_namespace}/{APPS_KEY_PREFIX}");
 
     let mut seen: HashMap<Vec<u8>, (Hash, String)> = HashMap::new();
+    let mut failed: HashMap<Vec<u8>, FailedFetch> = HashMap::new();
     let initial = doc
         .get_many(Query::single_latest_per_key().key_prefix(APPS_KEY_PREFIX))
         .await
@@ -3861,6 +3862,7 @@ async fn run_apps_directory_watch_once(
             &provider_ids,
             &entry,
             &mut seen,
+            &mut failed,
         )
         .await;
     }
@@ -3907,6 +3909,7 @@ async fn run_apps_directory_watch_once(
                     &provider_ids,
                     &entry,
                     &mut seen,
+                    &mut failed,
                 )
                 .await;
             }
@@ -3940,12 +3943,28 @@ async fn run_apps_directory_watch_once(
                         &provider_ids,
                         &entry,
                         &mut seen,
+                        &mut failed,
                     )
                     .await;
                 }
             }
         }
     }
+}
+
+/// Backoff state for an apps/ entry whose content blob could not be
+/// fetched. Without this, a permanently-unfetchable entry (its content
+/// gone from every provider) would be retried on every single 60s rescan
+/// tick forever: `seen` is only ever updated on a *successful* fetch (see
+/// `handle_apps_directory_entry`), so a failing entry never reaches it and
+/// the rescan has no other record that it already tried. Confirmed live
+/// 2026-10-09: this was the retry loop behind 4949's crash and 4950's
+/// elevated memory, both hammering apps/life.2's permanently-lost
+/// description blob once a minute, indefinitely.
+struct FailedFetch {
+    hash: Hash,
+    next_retry: Instant,
+    backoff: Duration,
 }
 
 /// Handles one entry under the root document's "apps/" prefix - either a
@@ -3963,9 +3982,11 @@ async fn handle_apps_directory_entry(
     directory_provider_ids: &[iroh::EndpointId],
     entry: &iroh_docs::Entry,
     seen: &mut HashMap<Vec<u8>, (Hash, String)>,
+    failed: &mut HashMap<Vec<u8>, FailedFetch>,
 ) {
     let key = entry.key().to_vec();
     if entry.content_len() == 0 {
+        failed.remove(&key);
         let Some((_, namespace)) = seen.remove(&key) else {
             return;
         };
@@ -4009,6 +4030,15 @@ async fn handle_apps_directory_entry(
     if seen.get(&key).is_some_and(|(seen_hash, _)| *seen_hash == hash) {
         return;
     }
+    // A prior fetch of this exact (key, hash) failed and is still backing
+    // off - skip this tick rather than retrying a blob that's likely
+    // permanently gone. A different hash at the same key (the entry was
+    // updated) always gets a fresh attempt, below.
+    if let Some(entry) = failed.get(&key) {
+        if entry.hash == hash && Instant::now() < entry.next_retry {
+            return;
+        }
+    }
     // directory_provider_ids is a one-time snapshot of the root ticket's
     // nodes, captured when this watcher started - it never includes a
     // sidecar that joined or started publishing later. Widen with every
@@ -4026,9 +4056,32 @@ async fn handle_apps_directory_entry(
         .chain(directory_provider_ids.iter().copied())
         .collect();
     if let Err(error) = ensure_local(store, endpoint, &presence_ids, hash).await {
-        eprintln!("apps directory: could not fetch entry content {hash}: {error:?}");
+        // Exponential backoff per (key, hash), capped at BLOB_GC_INTERVAL
+        // (6h): doubles on each consecutive failure of the same entry,
+        // resets to the base interval if the entry's hash changed (a
+        // fresh republish deserves a fresh attempt, not a stale backoff
+        // carried over from different content). Never gives up
+        // permanently - the content could still reappear if a provider
+        // comes back - it just stops hammering a dead fetch every minute.
+        let next_backoff = match failed.get(&key) {
+            Some(prev) if prev.hash == hash => (prev.backoff * 2).min(BLOB_GC_INTERVAL),
+            _ => Duration::from_secs(60),
+        };
+        failed.insert(
+            key.clone(),
+            FailedFetch {
+                hash,
+                next_retry: Instant::now() + next_backoff,
+                backoff: next_backoff,
+            },
+        );
+        eprintln!(
+            "apps directory: could not fetch entry content {hash}: {error:?} (retrying in {}s)",
+            next_backoff.as_secs()
+        );
         return;
     }
+    failed.remove(&key);
     let bytes = match store.get_bytes(hash).await {
         Ok(bytes) => bytes,
         Err(error) => {
