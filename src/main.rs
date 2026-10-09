@@ -181,6 +181,24 @@ const TENKI_API_BASE: &str = "https://api.tenki.cloud/tenki.sandbox.v1.SandboxSe
 // guaranteed TerminateSession cleanup in run_create_app_session still runs
 // on expiry rather than being dropped mid-flight.
 const TENKI_SESSION_MAX_LIFETIME: Duration = Duration::from_secs(60 * 60);
+/// Every HTTP call this process makes to Tenki's own control-plane API or
+/// to a harness's `/status`/`/export` inside a sandbox goes through a
+/// client built with this timeout - confirmed live that a wedged harness
+/// (or a stalled edge route) can otherwise hang `reqwest::Client::new()`'s
+/// unbounded `.send().await` forever, which blocks the *entire* enclosing
+/// loop iteration - including the next checks against
+/// `TENKI_SESSION_MAX_LIFETIME` and the user's own Stop button - rather
+/// than surfacing as the ordinary, already-handled transient failure
+/// `MAX_CONSECUTIVE_POLL_FAILURES` exists for. This is what actually makes
+/// that retry/timeout machinery reachable at all.
+const TENKI_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn tenki_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(TENKI_HTTP_TIMEOUT)
+        .build()
+        .expect("building Tenki HTTP client")
+}
 const CLAMSHELL_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const APPS_KEY_PREFIX: &str = "apps/";
 /// A well-known doc key, alongside `app.collection`/`root-page.collection`/
@@ -5379,7 +5397,7 @@ async fn handle_tenki_proxy_request(
     println!("{} tenki proxy: forwarding {method} for {caller}", unix_now_ms());
     let inner_body: serde_json::Value =
         serde_json::from_str(&envelope.body).context("parsing tenki proxy inner body")?;
-    let http = reqwest::Client::new();
+    let http = tenki_http_client();
     let auth = TenkiAuth::Direct {
         api_key: api_key.clone(),
     };
@@ -5420,7 +5438,7 @@ async fn handle_whitelist_status_request(endpoint: &Endpoint) -> Result<Vec<u8>>
             endpoint_id,
             endpoint_secret: endpoint.secret_key().clone(),
         };
-        let http = reqwest::Client::new();
+        let http = tenki_http_client();
         let whitelisted = tenki_call(&http, &auth, TENKI_CHECK_WHITELIST_METHOD, &serde_json::json!({}))
             .await
             .ok()
@@ -5464,6 +5482,18 @@ struct CreateAppSession {
     namespace: Option<String>,
     name: Option<String>,
     error: Option<String>,
+    /// Unix ms of the last *successful* harness `/status` poll - lets the
+    /// browser tell "slow but alive" from "wedged" even before
+    /// `TENKI_HTTP_TIMEOUT`/`MAX_CONSECUTIVE_POLL_FAILURES` gives up and
+    /// surfaces a real error.
+    last_progress_at: Option<u64>,
+    /// The harness's own most recent task-narration line (its `activity`
+    /// field's text, when present) - the model's real-time, human-readable
+    /// account of what it's doing, distinct from the coarse `status` enum.
+    /// Kept across a tick where the harness reports no activity (it clears
+    /// this between turns) rather than blanked, so the UI always shows the
+    /// latest real one instead of flickering empty.
+    last_message: Option<String>,
 }
 
 static CREATE_APP_SESSIONS: OnceLock<StdMutex<HashMap<String, Arc<StdMutex<CreateAppSession>>>>> =
@@ -5556,6 +5586,8 @@ fn start_create_app_session(
         namespace: None,
         name: None,
         error: None,
+        last_progress_at: None,
+        last_message: None,
     }));
     create_app_sessions()
         .lock()
@@ -5675,7 +5707,7 @@ async fn run_create_app_session(
     session: &Arc<StdMutex<CreateAppSession>>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
-    let http = reqwest::Client::new();
+    let http = tenki_http_client();
     let deadline = Instant::now() + TENKI_SESSION_MAX_LIFETIME;
 
     let who = tenki_call(&http, &config.auth, "WhoAmI", &serde_json::json!({})).await?;
@@ -5920,6 +5952,27 @@ async fn run_create_app_session_inner(
                 s.preview_url = Some(preview_url.clone());
             });
         }
+
+        // The harness clears `activity` between turns (see harness.py's
+        // `_state["activity"] = None` at its own turn boundaries) - only
+        // overwrite `last_message` when it actually has a fresh one, so
+        // the UI keeps showing the latest real narration instead of
+        // flickering blank every time the harness pauses between turns.
+        // `last_progress_at` always advances, independent of that - it's
+        // a bare "we're still hearing from the harness" heartbeat, not a
+        // narration.
+        let activity_text = status
+            .get("activity")
+            .and_then(|value| value.get("text"))
+            .and_then(|value| value.as_str())
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string);
+        update_create_app_session(session, |s| {
+            s.last_progress_at = Some(unix_now_ms());
+            if let Some(text) = activity_text {
+                s.last_message = Some(text);
+            }
+        });
 
         let harness_status = status
             .get("status")
@@ -7497,6 +7550,8 @@ const CREATE_APP_PAGE: &str = r#"<!doctype html>
   body { font-family: system-ui, sans-serif; max-width: 640px; margin: 3rem auto; padding: 0 1rem; }
   .subtext { color: #555; margin-top: -0.5rem; }
   #status-line { color: #666; font-size: 14px; margin-top: 1rem; }
+  #last-message { display: block; color: #222; font-weight: 600; font-size: 15px; margin-top: 0.35rem; min-height: 1.2em; }
+  #last-message.stale { color: #a15c00; }
   #preview { width: 100%; height: 70vh; border: 1px solid #ccc; margin-top: 1rem; }
   button { padding: 8px 16px; }
   #whitelist-status { background: #fff3cd; border: 1px solid #e0c46c; padding: 0.75rem 1rem; border-radius: 4px; margin-top: 1rem; }
@@ -7519,6 +7574,7 @@ const CREATE_APP_PAGE: &str = r#"<!doctype html>
 </div>
 <div id="working" hidden>
   <div id="status-line">status: <span id="status">launching</span></div>
+  <span id="last-message"></span>
   <iframe id="preview" hidden></iframe>
 </div>
 <script>
@@ -7792,6 +7848,18 @@ async function poll(id) {
     statusText = 'error checking status: ' + err;
   }
   document.getElementById('status').textContent = statusText;
+  const lastMessageEl = document.getElementById('last-message');
+  if (j && j.last_message) {
+    lastMessageEl.textContent = j.last_message;
+    const ageMs = j.last_progress_at ? (Date.now() - j.last_progress_at) : 0;
+    // No update from the harness in a while - still showing its last real
+    // narration (never blanked, see CreateAppSession.last_message), just
+    // flagged so a genuine stall is visible before any hard failure fires.
+    lastMessageEl.classList.toggle('stale', ageMs > 15000);
+  } else {
+    lastMessageEl.textContent = '';
+    lastMessageEl.classList.remove('stale');
+  }
   const preview = document.getElementById('preview');
   if (j && j.preview_url && j.preview_url !== previewUrlSet) {
     preview.hidden = false;
