@@ -470,10 +470,23 @@ fn update_provider<R>(provider: &SharedProviderInfo, f: impl FnOnce(&mut Provide
 /// belief as a candidate again, without permanently blacklisting the id, so
 /// a later, strictly newer heartbeat (real evidence the peer is back) lifts
 /// the suppression on its own.
+///
+/// That "wait for a strictly newer heartbeat" rule has its own gap, though:
+/// two mutually-isolated peers can never produce the newer heartbeat each is
+/// waiting on from the other, since the same stalled channel carries both
+/// (confirmed live - see project_presence_suppression_deadlock memory).
+/// `retry_backoff` closes it without reintroducing the time-based "assume
+/// alive" cutoff rejected above - it paces a periodic *real* dial attempt
+/// (see `retry_suppressed_candidates`) against each suppressed id, doubling
+/// the wait on every failure, capped, independent of its heartbeat. A dial
+/// succeeding is hard evidence, same standard `failed_at` already holds
+/// unsuppression to - this just stops that evidence from being the only
+/// path ever checked again.
 #[derive(Default)]
 struct PresenceState {
     candidates: HashMap<EndpointId, u64>,
     failed_at: HashMap<EndpointId, u64>,
+    retry_backoff: HashMap<EndpointId, (Instant, Duration)>,
 }
 
 type SharedPresencePeers = Arc<std::sync::RwLock<PresenceState>>;
@@ -488,6 +501,60 @@ fn mark_presence_dial_failed(presence_peers: &SharedPresencePeers, id: EndpointI
     let mut state = presence_peers.write().expect("presence peers lock poisoned");
     if let Some(last_seen_ms) = state.candidates.remove(&id) {
         state.failed_at.insert(id, last_seen_ms);
+    }
+}
+
+const SUPPRESSED_RETRY_BASE: Duration = Duration::from_secs(60);
+const SUPPRESSED_RETRY_CAP: Duration = Duration::from_secs(600);
+
+/// Periodically re-attempts a real connectivity check (a bare docs-ALPN
+/// dial, by id only - never a stale ticket-embedded address, see
+/// `merged_peer_addrs`) against every currently-suppressed presence
+/// candidate, paced by its own exponential backoff rather than gated on a
+/// newer heartbeat - see the `retry_backoff` doc comment on `PresenceState`
+/// for why that's needed. Called once per presence tick in
+/// `run_presence_once`; every other consumer of `candidates` (every
+/// namespace's own `merged_peer_addrs` call) benefits immediately since
+/// `PresenceState` is shared.
+async fn retry_suppressed_candidates(endpoint: &Endpoint, presence_peers: &SharedPresencePeers) {
+    let due: Vec<EndpointId> = {
+        let state = presence_peers.read().expect("presence peers lock poisoned");
+        let now = Instant::now();
+        state
+            .failed_at
+            .keys()
+            .copied()
+            .filter(|id| match state.retry_backoff.get(id) {
+                Some((next_retry, _)) => now >= *next_retry,
+                None => true,
+            })
+            .collect()
+    };
+    for id in due {
+        let reachable = matches!(
+            timeout(
+                Duration::from_secs(10),
+                endpoint.connect(EndpointAddr::new(id), DOCS_ALPN)
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        let mut state = presence_peers.write().expect("presence peers lock poisoned");
+        if reachable {
+            state.failed_at.remove(&id);
+            state.retry_backoff.remove(&id);
+            state.candidates.insert(id, unix_now_ms());
+            println!("presence: suppressed candidate {id} answered a real dial, unsuppressing");
+        } else {
+            let backoff = state
+                .retry_backoff
+                .get(&id)
+                .map(|(_, backoff)| (*backoff * 2).min(SUPPRESSED_RETRY_CAP))
+                .unwrap_or(SUPPRESSED_RETRY_BASE);
+            state
+                .retry_backoff
+                .insert(id, (Instant::now() + backoff, backoff));
+        }
     }
 }
 
@@ -2367,17 +2434,26 @@ async fn refreshed_sync_peers(
 
 /// Combines a namespace's own ticket-embedded providers with whatever this
 /// process currently knows via the root document's `presence/` prefix,
-/// deduplicated by id. Presence-derived peers carry no address hints (just
-/// like `refreshed_sync_peers`'s own fallback for an unknown peer) - `Docs`
-/// discovery/relay resolves them by id, the same path already proven for
-/// `refreshed_sync_peers`'s existing address-less `EndpointAddr::new` case.
+/// deduplicated by id. Every result is address-less (`EndpointAddr::new`,
+/// id only) regardless of source - `Docs` discovery/relay resolves live
+/// addresses by id, already proven for `refreshed_sync_peers`'s own
+/// fallback case. A ticket's *embedded* direct-socket hint is deliberately
+/// discarded here, not just supplemented: it's frozen at ticket-mint time
+/// (often self-referential on these sidecars, see `root_doc_presence_ids`),
+/// never refreshed the way `refreshed_sync_peers` refreshes it via
+/// `remote_info`, and used to silently shadow a fresher presence-derived
+/// entry for the same id (dedup kept whichever source listed the id first).
+/// Relay-based resolution has since been confirmed reliable
+/// (project_iroh_services_relay_preset memory) where stale embedded
+/// addresses have not - prefer it unconditionally rather than racing a
+/// live lookup against a potentially-dead cached one.
 fn merged_peer_addrs(
     ticket_addrs: &[EndpointAddr],
     presence_peers: &SharedPresencePeers,
     self_id: EndpointId,
 ) -> Vec<EndpointAddr> {
-    let mut addrs = ticket_addrs.to_vec();
-    let known_ids: HashSet<EndpointId> = addrs.iter().map(|addr| addr.id).collect();
+    let mut ids: Vec<EndpointId> = ticket_addrs.iter().map(|addr| addr.id).collect();
+    let known_ids: HashSet<EndpointId> = ids.iter().copied().collect();
     let candidates: Vec<EndpointId> = presence_peers
         .read()
         .expect("presence peers lock poisoned")
@@ -2387,10 +2463,10 @@ fn merged_peer_addrs(
         .collect();
     for id in candidates {
         if id != self_id && !known_ids.contains(&id) {
-            addrs.push(EndpointAddr::new(id));
+            ids.push(id);
         }
     }
-    addrs
+    ids.into_iter().map(EndpointAddr::new).collect()
 }
 
 /// Every `EndpointId` `doc`'s own already-local copy of the root document's
@@ -2805,6 +2881,8 @@ async fn run_presence_once(
             }
             state.candidates.insert(id, parsed.last_seen_ms);
         }
+
+        retry_suppressed_candidates(endpoint, presence_peers).await;
 
         let tick_peer_addrs = merged_peer_addrs(root_ticket_nodes, presence_peers, self_id);
         let expects_peers = tick_peer_addrs.iter().any(|addr| addr.id != self_id);
