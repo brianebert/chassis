@@ -1,0 +1,169 @@
+# Building against chassis
+
+This is the reference for writing a program that runs on `chassis` -
+whether that's a small static site served by one, a script that talks to
+one over HTTP, or chassis's own future client code. If you only need the
+route table, skip to [The API](#the-api). If you're new to chassis, read
+the framing first - the API alone won't tell you why it's shaped the way
+it is, and that shape matters for how you write client code against it.
+
+## The framing
+
+chassis is a peer-to-peer application runtime, not a conventional backend.
+A few things follow from that, and they're easy to get wrong if you come
+in assuming a normal client/server API:
+
+- **Write access is a property of the server, not of who's asking.**
+  There's no API key, no auth header, no user account. A request either
+  lands on a chassis that holds write capability for the namespace it's
+  writing to, or it doesn't - and if it doesn't, the write simply fails.
+  Don't look for a credential to pass; there isn't one to find.
+- **A capability ticket (`NamespaceSecret`, or a read-only ticket derived
+  from it) is the only access control that exists anywhere.** Whoever
+  holds the write ticket for a namespace can write to it; there are no
+  ACLs, roles, or per-field permissions layered on top. A write ticket
+  can't be revoked once a replica has it - only made moot by rotating to
+  a brand-new namespace the old ticket has no claim on.
+- **Never hardcode an origin or an absolute path.** A site's eventual
+  mount point - by name, by raw namespace, possibly behind a
+  reverse-proxy prefix - isn't something you can know in advance. Resolve
+  every call relative to the page's own current URL:
+  ```js
+  const API_BASE = new URL('.', window.location.href);
+  function apiUrl(path) { return new URL(path, API_BASE).toString(); }
+  ```
+- **Documents and blobs are the only two primitives.** A blob is
+  content-addressed, immutable bytes. A document is a mutable key/value
+  store whose values are `{hash, size}` pointers into the blob store.
+  Everything else - "apps," "topics," directories, registries - is just a
+  convention built on those two primitives, not a separate mechanism.
+- **Documents can point at other documents.** A document's value doesn't
+  have to be literal content; it can be `{namespace, ticket}` for another
+  document entirely. This is how chassis builds collections with no
+  special-cased directory service: the apps registry is a document whose
+  entries point at other documents (the apps themselves); a chat app's
+  `topics/<name>` entries point at one document per topic. If you need
+  "many of these," mint one document per item and keep pointers to them
+  in a parent document, rather than inventing your own indexing scheme.
+
+## Ready-made patterns
+
+**One shared feed on your own document** (a guestbook, a comment thread,
+a single chat room) needs no setup step and no credential in the request:
+
+```js
+// write one entry
+const body = JSON.stringify({sender, ts: Date.now(), text});
+const blob = await fetchJson('blob', {method: 'POST', body});
+const key = `msg/${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+await fetchJson(`doc/${key}`, {
+  method: 'POST',
+  headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({hash: blob.hash, size: blob.size}),
+});
+
+// read entries back - poll this on an interval for something "live"
+const entries = await fetchJson('doc?prefix=msg/&inline=1');
+// each entry: {key, hash, size, content} - content is the stored
+// bytes as text, present because inline=1 and the blob is small
+```
+
+**Several independent rooms/threads** instead of one shared feed: mint a
+separate document per room and keep a `{namespace, ticket}` pointer to it
+under your own document's `topics/<name>` key, then address that room's
+own document explicitly by namespace for its own entries:
+
+```js
+const params = new URLSearchParams({name: roomName, listed: '0'});
+const {namespace, write_ticket} = await fetchJson(`doc?${params}`, {method: 'POST'});
+const pointerBlob = await fetchJson('blob', {
+  method: 'POST', body: JSON.stringify({namespace, ticket: write_ticket}),
+});
+await fetchJson(`doc/topics/${encodeURIComponent(roomName)}`, {
+  method: 'POST', headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({hash: pointerBlob.hash, size: pointerBlob.size}),
+});
+
+function documentsUrl(namespace, path) {
+  return new URL(`/documents/${namespace}/${path}`, window.location.origin).toString();
+}
+// then read/write that room's own msg/* entries via documentsUrl(namespace, ...)
+// in place of the plain paths in the simple case above
+```
+
+**Chat or payments, if you're building inside the `create-app` sandbox**:
+ready-made, already-styled components (`chat-widget.js`, `payment-widget.js`)
+ship alongside the site's own files - prefer them over hand-writing either
+feature. They aren't part of chassis itself, so if you're building outside
+that sandbox, the raw patterns above are what you have.
+
+## Known gotchas
+
+- **Relative asset paths need a real `pathPrefix()`, not "drop the last
+  path segment."** A page can be reached by several different URL shapes
+  (bare name, `/documents/<ns>/...`, behind a reverse-proxy prefix on a
+  production host) - a multi-page app needs to compute its own mount name
+  from `window.location.pathname` rather than assume a fixed depth. This
+  has broken real apps three separate times; don't assume a plain
+  relative `src`/`href` is safe once a page has more than one file.
+- **A production reverse proxy in front of chassis can have its own,
+  separate allowlist of which paths it forwards.** A file chassis itself
+  serves correctly can still 404 at the public domain if whatever's
+  proxying to chassis (e.g. an Apache vhost) hasn't been told about it -
+  this looks exactly like a chassis bug but isn't one. If a newly added
+  asset 404s in production but works when queried against chassis
+  directly, check the reverse proxy's config before chassis's own code.
+- **A payment destination is never bound to an app's identity.** chassis
+  verifies that a real on-chain payment reached the `destination` a
+  caller specifies - it does not verify that the destination belongs to
+  the app making the request. A copied or modified version of a site's
+  code can point payments at a different address and still "verify"
+  successfully. If you're building something where that distinction
+  matters, don't treat successful verification as proof the original
+  app's owner got paid.
+
+## The API
+
+Every route below is app-agnostic: the same primitives serve chassis's
+own landing page, a published app, a chat topic, or anything built
+through `create-app`. There is no app-specific API surface anywhere.
+
+**Fixed**, independent of any one namespace:
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET/HEAD | `/` | Landing page: published apps, imported-but-unpublished apps, and an add/import form |
+| GET/HEAD | `/stats.json` | Live stats snapshot, including transport byte-rate history |
+| GET/HEAD | `/stats-chart.html` | Live chart of transport rates |
+| POST | `/doc?name=&ticket=&listed=&skip_shape_detection=` | With `ticket`: import an existing document (read or write) under `name`. Without: create a brand-new empty document and register it under `name`. `listed` defaults to true (on the landing page) - pass `listed=0` explicitly to keep an import off it. Response: `{name, namespace, read_ticket, write_ticket?}` |
+| POST | `/apps` | Publish (or re-publish, e.g. to edit `description`) an already-imported namespace into the root apps registry. Body: `{namespace, name?, description?}` JSON |
+| POST | `/apps/<name>/delete` | Remove an app from the registry (author-gated). Sidecars that still hold the app locally keep it, demoted to Imported |
+| POST | `/imports/<namespace>/delete` | Remove a not-yet-published namespace from *this sidecar's own* local state only - no author gate, since it can't affect any other sidecar |
+| GET/HEAD | `/create-app` | "Create app" chat UI, where enabled |
+| POST | `/create-app` | Body `{"agree_to_pay": bool}`. Spawns a background task that launches a real sandbox and returns immediately with `{"session_id"}` |
+| GET/HEAD | `/create-app/<id>/status` | `{status, preview_url, namespace, name, error}` |
+| POST | `/create-app/<id>/stop` | Interrupts a running session early |
+
+**Namespace-scoped**, reachable both as `/documents/<namespace>/<path>` and,
+if registered under a name, `/<name>/<path>`:
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/blob` | Upload content-addressed bytes |
+| POST | `/collection` | Create/patch a `{name→hash}` collection (upsert by name or `match_hash`, remove by name or hash) |
+| POST | `/doc/<key>` | Point a doc key at an already-stored blob hash |
+| POST | `/doc/<key>/delete` | Delete a doc key (author-gated) |
+| GET/HEAD | `/neighbors` | Current gossip neighbors for this namespace |
+| GET/HEAD | `/ticket` | This sidecar's own ticket for this namespace: `{name?, namespace, read_ticket, write_ticket?}` |
+| GET/HEAD | `/doc?prefix=&inline=&after=&before=&last=` | List/query doc entries |
+| GET/HEAD | `/collection/<hash>` | Read a collection's entries |
+| GET/HEAD | `/blob/<hash>[/<name>]` | Read raw bytes |
+| GET/HEAD | `/` or `/index.html` | Serves the app's `index.html` (via `app.collection`) |
+| GET/HEAD | `/<bare-asset-name>` | Any other single-segment asset from `app.collection` (`.css`, `.js`, images, etc.) |
+
+For why each of these routes is shaped the way it is, and the history of
+changes to this API, see `RESTART_CHECKLIST.md`'s "Current chassis API"
+section - that file is the operator's reference (restarting a sidecar
+without breaking live sync); this file is the builder's reference. The
+route table itself should stay identical between the two; if you change
+one, update the other.
