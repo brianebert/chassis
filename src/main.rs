@@ -81,7 +81,13 @@ const IDLE_SYNC_TIMEOUT_ENV: &str = "BOTTOM_UP_IDLE_SYNC_TIMEOUT";
 // existing IROH_SERVICES_API_KEY_FILE convention to credentials that, unlike
 // that one, aren't per-sidecar-provisioned.
 const TENKI_API_KEY_FILE_ENV: &str = "BOTTOM_UP_TENKI_API_KEY_FILE";
-const TENKI_ANTHROPIC_KEY_FILE_ENV: &str = "BOTTOM_UP_TENKI_ANTHROPIC_KEY_FILE";
+// The Anthropic key is no longer read by chassis at all - the template's
+// own write-secret-env build step bakes in the literal placeholder
+// "secrets://CLAUDE_KEY", and Tenki's own Secrets/Policies mechanism
+// substitutes the real value only on an outbound call to api.anthropic.com
+// that matches the "claude-api" request policy. See CLAUDE_SECRET_POLICY
+// below for the session-time opt-in this requires.
+const CLAUDE_SECRET_POLICY: &str = "claude-api";
 // Reverse-proxy mode: when set, this sidecar never holds the real Tenki API
 // key at all - it signs every Tenki call with its own iroh identity key
 // (which it already has unconditionally) and sends it to another chassis
@@ -150,9 +156,11 @@ const TENKI_DEFAULT_BUDGET_USD: f64 = 1.00;
 const TENKI_DEFAULT_MODEL: &str = "claude-sonnet-5";
 const TENKI_DEFAULT_POLL_INTERVAL_SECS: u64 = 3;
 // Memory-snapshot template (runAt: build, snapshotMode: memory) - built with
-// ANTHROPIC_API_KEY/BUDGET_USD/MODEL already baked in (see run_create_app_session,
-// which launches it via registry_ref rather than this id directly). Boots in
-// ~1-3s versus the filesystem-snapshot template's ~11-14s.
+// BUDGET_USD/MODEL baked in, and ANTHROPIC_API_KEY baked in as the literal
+// placeholder "secrets://CLAUDE_KEY" (see CLAUDE_SECRET_POLICY - chassis
+// itself never holds this key) - see run_create_app_session, which launches
+// it via registry_ref rather than this id directly. Boots in ~1-3s versus
+// the filesystem-snapshot template's ~11-14s.
 //
 // 2026-09-21: switched from the 1 CPU/1024MB build
 // (01a0c14e-4497-79c8-ab9a-3969f3b48d4a, "app-creator-harness-bound-test")
@@ -5106,7 +5114,6 @@ enum TenkiAuth {
 
 struct TenkiConfig {
     auth: TenkiAuth,
-    anthropic_key: String,
     budget_usd: f64,
     model: String,
     poll_interval: Duration,
@@ -5131,7 +5138,6 @@ fn load_tenki_config(endpoint: &Endpoint) -> Result<TenkiConfig> {
     };
     Ok(TenkiConfig {
         auth,
-        anthropic_key: read_tenki_secret_file(TENKI_ANTHROPIC_KEY_FILE_ENV)?,
         budget_usd: std::env::var(TENKI_BUDGET_USD_ENV)
             .ok()
             .and_then(|value| value.parse().ok())
@@ -5762,10 +5768,14 @@ async fn run_create_app_session(
     // env is still sent for backward compatibility with the old
     // filesystem-snapshot template (BOTTOM_UP_TENKI_TEMPLATE_ID rollback) -
     // it's a confirmed no-op for the current memory-snapshot template,
-    // which already has ANTHROPIC_API_KEY/BUDGET_USD/MODEL baked in at
-    // build time (see quiet-harbor-lantern.md's successor: the tuple was
-    // bound via BuildTemplate's build_secrets, never persisted in the
-    // template/build objects - confirmed absent from both live).
+    // which already has BUDGET_USD/MODEL baked in at build time (see
+    // quiet-harbor-lantern.md's successor: the tuple was bound via
+    // BuildTemplate's build_secrets, never persisted in the template/build
+    // objects - confirmed absent from both live). ANTHROPIC_API_KEY is no
+    // longer sent here at all - the template's own write-secret-env step
+    // bakes in the literal placeholder "secrets://CLAUDE_KEY", and
+    // secret_policies below is what lets this session's own outbound call
+    // to api.anthropic.com get the real value substituted in.
     let create_body = serde_json::json!({
         "owner_id": owner_id,
         "owner_type": "USER",
@@ -5774,8 +5784,8 @@ async fn run_create_app_session(
         "allow_inbound": true,
         "allow_outbound": true,
         "registry_ref": registry_ref,
+        "secret_policies": [CLAUDE_SECRET_POLICY],
         "env": {
-            "ANTHROPIC_API_KEY": config.anthropic_key,
             "BUDGET_USD": config.budget_usd.to_string(),
             "MODEL": config.model,
             "PORT": "8080",
