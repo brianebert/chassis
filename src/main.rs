@@ -5494,6 +5494,18 @@ struct CreateAppSession {
     /// this between turns) rather than blanked, so the UI always shows the
     /// latest real one instead of flickering empty.
     last_message: Option<String>,
+    /// Relayed from the harness's own `/status` on every poll tick - stale
+    /// by at most one poll interval, and absent until the first successful
+    /// poll lands (see `last_progress_at`'s own staleness note above).
+    cost_usd: Option<f64>,
+    budget_usd: Option<f64>,
+    /// Raw Tenki ISO8601 timestamps from `CreateSession`'s own response
+    /// (e.g. "2026-10-01T18:58:42.161077857Z") - the authoritative session
+    /// window, independent of anything the sandbox itself reports. Passed
+    /// through as strings rather than parsed here so the browser's native
+    /// `Date` constructor does the arithmetic, not a new chrono/time dep.
+    created_at: Option<String>,
+    timeout_at: Option<String>,
 }
 
 static CREATE_APP_SESSIONS: OnceLock<StdMutex<HashMap<String, Arc<StdMutex<CreateAppSession>>>>> =
@@ -5588,6 +5600,10 @@ fn start_create_app_session(
         error: None,
         last_progress_at: None,
         last_message: None,
+        cost_usd: None,
+        budget_usd: None,
+        created_at: None,
+        timeout_at: None,
     }));
     create_app_sessions()
         .lock()
@@ -5772,6 +5788,20 @@ async fn run_create_app_session(
         .and_then(|value| value.as_str())
         .context("Tenki CreateSession response missing session.id")?
         .to_string();
+    let created_at = created
+        .get("session")
+        .and_then(|value| value.get("createdAt"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let timeout_at = created
+        .get("session")
+        .and_then(|value| value.get("timeoutAt"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    update_create_app_session(session, |s| {
+        s.created_at = created_at;
+        s.timeout_at = timeout_at;
+    });
 
     let result = run_create_app_session_inner(
         &http,
@@ -5967,11 +5997,15 @@ async fn run_create_app_session_inner(
             .and_then(|value| value.as_str())
             .filter(|text| !text.trim().is_empty())
             .map(str::to_string);
+        let cost_usd = status.get("cost_usd").and_then(|value| value.as_f64());
+        let budget_usd = status.get("budget_usd").and_then(|value| value.as_f64());
         update_create_app_session(session, |s| {
             s.last_progress_at = Some(unix_now_ms());
             if let Some(text) = activity_text {
                 s.last_message = Some(text);
             }
+            s.cost_usd = cost_usd;
+            s.budget_usd = budget_usd;
         });
 
         let harness_status = status
@@ -7559,6 +7593,7 @@ const CREATE_APP_PAGE: &str = r#"<!doctype html>
   #pay label { display: block; margin: 0.75rem 0 0.25rem; font-weight: 600; font-size: 14px; }
   #pay select { padding: 6px; font: inherit; }
   #pay-status { color: #666; font-size: 14px; min-height: 1.2em; margin-top: 0.75rem; }
+  #toast { font-size: 12px; background: #fff3cd; border: 1px solid #e0c46c; border-radius: 4px; padding: 6px 10px; margin-top: 0.75rem; display: none; }
 </style>
 <h1>Create Yours</h1>
 <p class="subtext">Spend a half hour and a dollar to build your own bespoke app. You can charge users for goods and services and negotiate with in app peer to peer chat.</p>
@@ -7575,6 +7610,7 @@ const CREATE_APP_PAGE: &str = r#"<!doctype html>
 <div id="working" hidden>
   <div id="status-line">status: <span id="status">launching</span></div>
   <span id="last-message"></span>
+  <div id="toast"></div>
   <iframe id="preview" hidden></iframe>
 </div>
 <script>
@@ -7834,6 +7870,44 @@ window.addEventListener('pagehide', () => {
 // before typing would actually stick.
 let previewUrlSet = null;
 
+// Ported from harness.py's own INDEX_PAGE (the in-sandbox chat UI) - same
+// thresholds, same one-shot-per-threshold behavior, so both surfaces warn
+// the user the same way. Tracked separately from the harness's own copy
+// (different DOM, different page lifetime) rather than shared, so this is
+// deliberately a duplicate, not a dependency.
+const toastEl = document.getElementById('toast');
+const THRESHOLDS = [50, 25, 10];
+const tokenThresholdsShown = new Set();
+const timeThresholdsShown = new Set();
+let toastTimer = null;
+
+function showToast(message) {
+  toastEl.textContent = message;
+  toastEl.style.display = 'block';
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toastEl.style.display = 'none'; }, 10000);
+}
+
+function checkThresholds(costUsd, budgetUsd, timeRemainingPct) {
+  if (!budgetUsd) return;
+  const tokenPct = Math.max(0, Math.round(100 * (1 - costUsd / budgetUsd)));
+  const timePct = Math.max(0, Math.round(timeRemainingPct));
+  let crossed = false;
+  for (const threshold of THRESHOLDS) {
+    if (tokenPct <= threshold && !tokenThresholdsShown.has(threshold)) {
+      tokenThresholdsShown.add(threshold);
+      crossed = true;
+    }
+    if (timePct <= threshold && !timeThresholdsShown.has(threshold)) {
+      timeThresholdsShown.add(threshold);
+      crossed = true;
+    }
+  }
+  if (crossed) {
+    showToast(`Heads up - about ${tokenPct}% of tokens and ${timePct}% of time remain.`);
+  }
+}
+
 async function poll(id) {
   let statusText, j = null;
   try {
@@ -7859,6 +7933,12 @@ async function poll(id) {
   } else {
     lastMessageEl.textContent = '';
     lastMessageEl.classList.remove('stale');
+  }
+  if (j && j.cost_usd != null && j.budget_usd != null && j.created_at && j.timeout_at) {
+    const totalMs = new Date(j.timeout_at) - new Date(j.created_at);
+    const elapsedMs = Date.now() - new Date(j.created_at);
+    const timePct = 100 * (1 - elapsedMs / totalMs);
+    checkThresholds(j.cost_usd, j.budget_usd, timePct);
   }
   const preview = document.getElementById('preview');
   if (j && j.preview_url && j.preview_url !== previewUrlSet) {
