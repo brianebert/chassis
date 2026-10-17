@@ -93,7 +93,12 @@ function documentsUrl(namespace, path) {
 
 **Charging for something** - write the price and payout address once, as an
 ordinary doc entry chassis itself trusts (same model as `app.collection`;
-see the gotcha below for why this isn't a client-side option anymore):
+see the gotcha below for why this isn't a client-side option anymore). No
+terminal needed: visit `/pricing` on the app itself (e.g.
+`/<name>/pricing` or `/documents/<namespace>/pricing`) for a small form
+that does the same `/blob` + `/doc/pricing/<item-id>` writes below - it's
+served wherever this sidecar holds the app's write ticket, read-only
+otherwise. The curl-equivalent, for scripting or CI:
 
 ```js
 const pricing = {
@@ -181,6 +186,7 @@ if registered under a name, `/<name>/<path>`:
 | GET/HEAD | `/<bare-asset-name>` | Any other single-segment asset from `app.collection` (`.css`, `.js`, images, etc.) |
 | POST | `/payment/verify/stellar/<item-id>` | Verify a Stellar USDC payment against this namespace's own `pricing/<item-id>` entry - never the caller's claimed destination/amount |
 | POST | `/payment/verify/evm/<item-id>` | Verify an EVM USDC payment against this namespace's own `pricing/<item-id>` entry - never the caller's claimed destination/amount |
+| GET/HEAD | `/pricing` | Copy-paste-free form for setting `pricing/<item-id>` - same `/blob`+`/doc` writes as the pattern above, served regardless of write access (shows a read-only message if this sidecar lacks it) |
 
 For why each of these routes is shaped the way it is, and the history of
 changes to this API, see `RESTART_CHECKLIST.md`'s "Current chassis API"

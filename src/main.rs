@@ -7716,6 +7716,137 @@ async fn handle_generic_evm_payment(
     .context("encoding payment receipt response")
 }
 
+/// Namespace-scoped admin page at `/pricing` (`/<name>/pricing` or
+/// `/documents/<ns>/pricing`) - a copy-paste-free alternative to the raw
+/// curl commands in API.md's "Charging for something" pattern. Does not
+/// introduce any new write path: the form's JS calls the same `/blob` +
+/// `/doc/pricing/<item-id>` primitives any client already could, gated by
+/// the same `can_write` check every other write already goes through -
+/// this page is purely a convenience wrapper, not a new capability.
+const PRICING_ADMIN_PAGE: &str = r#"<!doctype html>
+<title>Set pricing</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 560px; margin: 3rem auto; padding: 0 1rem; }
+  .subtext { color: #555; }
+  label { display: block; margin: 0.75rem 0 0.25rem; font-weight: 600; font-size: 14px; }
+  input { width: 100%; padding: 6px; font: inherit; box-sizing: border-box; }
+  button { padding: 8px 16px; margin-top: 1rem; }
+  #status { color: #666; font-size: 14px; min-height: 1.2em; margin-top: 0.75rem; }
+  #status.error { color: #a4231b; }
+  #status.ok { color: #1a7a33; }
+  #readonly { background: #fff3cd; border: 1px solid #e0c46c; border-radius: 4px; padding: 0.75rem 1rem; margin-top: 1rem; }
+  #existing { font-size: 14px; color: #444; margin-top: 1rem; }
+  #existing code { user-select: all; }
+  #existing ul { padding-left: 1.2rem; }
+</style>
+<h1>Set pricing</h1>
+<p class="subtext">Writes a <code>pricing/&lt;item id&gt;</code> entry directly on this app's own document - the same thing the curl commands in API.md do, without a terminal. Re-submitting the same item id overwrites its price/destination.</p>
+<div id="readonly" hidden>This sidecar doesn't hold write access to this app - pricing can only be set from wherever the app was created or imported with its write ticket.</div>
+<div id="existing"></div>
+<form id="form" hidden>
+  <label for="item-id">Item id</label>
+  <input id="item-id" placeholder="e.g. premium">
+  <label for="amount">Amount (USD)</label>
+  <input id="amount" type="number" step="0.01" min="0" placeholder="0.10">
+  <label for="description">Description (optional)</label>
+  <input id="description" placeholder="e.g. One run of the simulation">
+  <label for="stellar">Stellar destination (optional)</label>
+  <input id="stellar" placeholder="G...">
+  <label for="evm">EVM destination (optional)</label>
+  <input id="evm" placeholder="0x...">
+  <button type="submit">Save pricing</button>
+  <p id="status"></p>
+</form>
+<script>
+// Same position-based prefix as payment-widget.js/chat-widget.js - correct
+// here for the same reason: this page's own mount root is always exactly
+// one segment short of its own URL (.../pricing).
+function pathPrefix() {
+  const segments = window.location.pathname.split('/').filter(Boolean);
+  const docsIndex = segments.indexOf('documents');
+  const prefixSegments = docsIndex !== -1 ? segments.slice(0, docsIndex) : segments.slice(0, -1);
+  return prefixSegments.length ? `/${prefixSegments.join('/')}` : '';
+}
+function absoluteUrl(path) {
+  return new URL(`${pathPrefix()}/${path}`, window.location.origin).toString();
+}
+async function fetchJson(url, opts) {
+  const response = await fetch(url, opts);
+  if (!response.ok) throw new Error(await response.text());
+  return response.json();
+}
+
+(async () => {
+  try {
+    const ticket = await fetchJson(absoluteUrl('ticket'));
+    if (!ticket.write_ticket) {
+      document.getElementById('readonly').hidden = false;
+      return;
+    }
+    document.getElementById('form').hidden = false;
+  } catch (err) {
+    document.getElementById('readonly').hidden = false;
+    document.getElementById('readonly').textContent = 'Could not check write access: ' + err.message;
+    return;
+  }
+
+  try {
+    const entries = await fetchJson(absoluteUrl('doc?prefix=pricing/&inline=1'));
+    const el = document.getElementById('existing');
+    if (entries.length === 0) {
+      el.textContent = 'No pricing entries set yet.';
+    } else {
+      el.innerHTML = '<p>Existing entries (re-enter an id below to edit it):</p><ul>' +
+        entries.map((e) => {
+          let parsed = {};
+          try { parsed = JSON.parse(e.content); } catch (err) {}
+          const id = e.key.slice('pricing/'.length);
+          return `<li><code>${id}</code> - $${parsed.amount_usd ?? '?'}${parsed.description ? ' - ' + parsed.description : ''}</li>`;
+        }).join('') + '</ul>';
+    }
+  } catch (err) {
+    // Non-fatal - the form still works without the listing.
+  }
+})();
+
+document.getElementById('form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const statusEl = document.getElementById('status');
+  statusEl.className = '';
+  statusEl.textContent = 'Saving...';
+  try {
+    const itemId = document.getElementById('item-id').value.trim();
+    const amountUsd = parseFloat(document.getElementById('amount').value);
+    const description = document.getElementById('description').value.trim();
+    const stellar = document.getElementById('stellar').value.trim();
+    const evm = document.getElementById('evm').value.trim();
+    if (!itemId) throw new Error('item id is required');
+    if (!Number.isFinite(amountUsd) || amountUsd <= 0) throw new Error('amount must be a positive number');
+    if (!stellar && !evm) throw new Error('at least one destination (Stellar or EVM) is required');
+    const destination = {};
+    if (stellar) destination.stellar = stellar;
+    if (evm) destination.evm = evm;
+    const pricing = { amount_usd: amountUsd, destination };
+    if (description) pricing.description = description;
+    const blob = await fetchJson(absoluteUrl('blob'), {
+      method: 'POST',
+      body: JSON.stringify(pricing),
+    });
+    await fetchJson(absoluteUrl(`doc/pricing/${encodeURIComponent(itemId)}`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hash: blob.hash, size: blob.size }),
+    });
+    statusEl.className = 'ok';
+    statusEl.textContent = `Saved pricing/${itemId}.`;
+  } catch (err) {
+    statusEl.className = 'error';
+    statusEl.textContent = 'Could not save: ' + err.message;
+  }
+});
+</script>
+"#;
+
 const CREATE_APP_PAGE: &str = r#"<!doctype html>
 <title>Create Yours</title>
 <style>
@@ -8086,7 +8217,13 @@ async function poll(id) {
   }
   if (j && (j.status === 'published' || j.status === 'budget_exhausted')) {
     activeSessionId = null;
-    document.getElementById('status').textContent = statusText + ' - reload the home page to see it under Imported';
+    let statusLine = statusText + ' - reload the home page to see it under Imported';
+    if (j.namespace) {
+      const pricingUrl = pathPrefix() + '/documents/' + j.namespace + '/pricing';
+      statusLine += '. If it charges for anything, set its price here (no terminal needed): '
+        + '<a href="' + pricingUrl + '">' + pricingUrl + '</a>';
+    }
+    document.getElementById('status').innerHTML = statusLine;
     return;
   }
   if (j && (j.status === 'failed' || j.status === 'stopped')) {
@@ -8641,6 +8778,20 @@ async fn handle_empty_host_request(
                 .await
             }
         };
+    }
+    // Copy-paste-free alternative to API.md's curl-based pricing setup -
+    // see PRICING_ADMIN_PAGE's own doc comment. Served regardless of
+    // can_write (the page itself checks /ticket and shows a clear
+    // read-only message), same posture as any other page that degrades
+    // gracefully rather than 404ing outright.
+    if (method == "GET" || method == "HEAD") && document_path == "/pricing" {
+        return write_async_http_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            PRICING_ADMIN_PAGE.as_bytes(),
+        )
+        .await;
     }
     if method == "POST" && can_write && document_path == "/blob" {
         let response = handle_generic_blob_upload(&store, &body).await;
