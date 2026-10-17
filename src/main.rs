@@ -7470,19 +7470,86 @@ fn sign_payment_receipt(endpoint: &Endpoint, context: &str) -> String {
     hex::encode(signature.to_bytes())
 }
 
+/// What an app's publisher put at `pricing/<item-id>` on their own
+/// document - the authoritative price and destination for that item,
+/// readable by anyone (same trust model as `app.collection`) but writable
+/// only by whoever holds write access to the namespace. This is what
+/// `/<app>/payment/verify/<chain>/<item-id>` actually charges and pays out
+/// to; it is never taken from the paying client's own request.
+#[derive(Deserialize)]
+struct PricingEntry {
+    // Not read yet - parsed now so a future pricing-listing/x402 `accepts`
+    // endpoint can use it without a schema change to entries already
+    // published under this shape.
+    #[allow(dead_code)]
+    #[serde(default)]
+    description: Option<String>,
+    amount_usd: f64,
+    destination: PricingDestination,
+}
+
+#[derive(Deserialize, Default)]
+struct PricingDestination {
+    stellar: Option<String>,
+    evm: Option<String>,
+}
+
+/// Reads and parses `pricing/<item_id>` from `namespace_text`'s own
+/// document - the server-side source of truth for a generic payment's
+/// amount and destination, mirroring how `handle_generic_doc_list` reads
+/// any other doc key. Deliberately bounded to the document's own synced
+/// state via `ensure_local` (an on-demand fetch, same as every other
+/// generic doc read) rather than requiring the item to already be local.
+async fn read_pricing_entry(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    provider_ids: &[iroh::EndpointId],
+    docs: &Docs,
+    namespace_text: &str,
+    item_id: &str,
+) -> Result<PricingEntry> {
+    let namespace =
+        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+    let doc = docs
+        .open(namespace)
+        .await?
+        .with_context(|| format!("document namespace {namespace} is not local"))?;
+    let key = format!("pricing/{item_id}");
+    let entry = doc
+        .get_one(Query::single_latest_per_key().key_exact(key.as_bytes()))
+        .await
+        .context("reading pricing entry")?
+        .with_context(|| format!("no pricing configured for item {item_id:?} on this app"))?;
+    ensure_local(store, endpoint, provider_ids, entry.content_hash()).await?;
+    let bytes = store
+        .get_bytes(entry.content_hash())
+        .await
+        .context("reading pricing entry content")?;
+    serde_json::from_slice(&bytes).context("parsing pricing entry")
+}
+
+/// Client-supplied, advisory only - compared against the server-resolved
+/// `pricing/<item_id>` entry purely to give a publisher a clear error when
+/// their widget's own `destination`/price option drifts from what's
+/// actually registered. Never trusted as the real destination or amount:
+/// see `read_pricing_entry` for what chassis actually charges and pays to.
 #[derive(Deserialize)]
 struct GenericStellarPaymentRequest {
     xdr: String,
-    destination: String,
-    min_amount: f64,
+    #[serde(default)]
+    destination: Option<String>,
+    #[serde(default)]
+    min_amount: Option<f64>,
 }
 
 #[derive(Deserialize)]
 struct GenericEvmPaymentRequest {
     network: String,
     tx_hash: String,
-    destination: String,
-    min_amount: f64,
+    #[serde(default)]
+    destination: Option<String>,
+    #[serde(default)]
+    min_amount: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -7497,20 +7564,51 @@ struct PaymentReceiptResponse {
     receipt: String,
 }
 
-/// `POST /payment/verify/stellar` - the generic counterpart to
-/// `handle_stellar_payment`, for a caller-supplied `destination`/
-/// `min_amount` instead of /create-app's own fixed constants.
-async fn handle_generic_stellar_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>> {
+/// `POST /<app>/payment/verify/stellar/<item_id>` - the generic counterpart
+/// to `handle_stellar_payment`, charging whatever `pricing/<item_id>` says
+/// on the app's own document instead of /create-app's fixed constants, and
+/// instead of trusting the caller's own `destination`/`min_amount` (the
+/// real security fix - see [[project_payment_destination_spoofing_todo]]).
+async fn handle_generic_stellar_payment(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    provider_ids: &[iroh::EndpointId],
+    docs: &Docs,
+    namespace_text: &str,
+    item_id: &str,
+    body: &[u8],
+) -> Result<Vec<u8>> {
     let request: GenericStellarPaymentRequest =
         serde_json::from_slice(body).context("parsing stellar payment request")?;
-    if request.min_amount <= 0.0 {
-        anyhow::bail!("min_amount must be positive");
+    let pricing = read_pricing_entry(store, endpoint, provider_ids, docs, namespace_text, item_id)
+        .await?;
+    let destination = pricing.destination.stellar.as_deref().with_context(|| {
+        format!("item {item_id:?} has no stellar destination configured in pricing/{item_id}")
+    })?;
+    if let Some(claimed) = request.destination.as_deref() {
+        if claimed != destination {
+            anyhow::bail!(
+                "this app's registered stellar destination for {item_id:?} ({destination}) \
+                 doesn't match what the client expected ({claimed}) - check \
+                 mountPaymentWidget's destination option against pricing/{item_id}"
+            );
+        }
+    }
+    if let Some(claimed) = request.min_amount {
+        if (claimed - pricing.amount_usd).abs() > f64::EPSILON {
+            anyhow::bail!(
+                "this app's registered price for {item_id:?} (${}) doesn't match what the \
+                 client expected (${claimed}) - check mountPaymentWidget's amountUsd option \
+                 against pricing/{item_id}",
+                pricing.amount_usd
+            );
+        }
     }
     let hash = verify_stellar_payment(
-        &request.destination,
+        destination,
         "USDC",
         STELLAR_TESTNET.usdc_issuer,
-        request.min_amount,
+        pricing.amount_usd,
         &request.xdr,
     )
     .await?;
@@ -7524,33 +7622,63 @@ async fn handle_generic_stellar_payment(endpoint: &Endpoint, body: &[u8]) -> Res
         verified: true,
         chain: "stellar",
         network: "stellar-testnet".to_string(),
-        destination: request.destination,
+        destination: destination.to_string(),
         asset: "USDC",
-        amount_usd: request.min_amount,
+        amount_usd: pricing.amount_usd,
         tx_hash: hash,
         receipt,
     })
     .context("encoding payment receipt response")
 }
 
-/// `POST /payment/verify/evm` - the generic counterpart to
-/// `handle_evm_payment`, for a caller-supplied `destination`/`min_amount`
-/// instead of /create-app's own fixed constants.
-async fn handle_generic_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<Vec<u8>> {
+/// `POST /<app>/payment/verify/evm/<item_id>` - the generic counterpart to
+/// `handle_evm_payment`, charging whatever `pricing/<item_id>` says on the
+/// app's own document instead of /create-app's fixed constants, and instead
+/// of trusting the caller's own `destination`/`min_amount`.
+async fn handle_generic_evm_payment(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    provider_ids: &[iroh::EndpointId],
+    docs: &Docs,
+    namespace_text: &str,
+    item_id: &str,
+    body: &[u8],
+) -> Result<Vec<u8>> {
     let request: GenericEvmPaymentRequest =
         serde_json::from_slice(body).context("parsing evm payment request")?;
-    if request.min_amount <= 0.0 {
-        anyhow::bail!("min_amount must be positive");
+    let pricing = read_pricing_entry(store, endpoint, provider_ids, docs, namespace_text, item_id)
+        .await?;
+    let destination = pricing.destination.evm.as_deref().with_context(|| {
+        format!("item {item_id:?} has no evm destination configured in pricing/{item_id}")
+    })?;
+    if let Some(claimed) = request.destination.as_deref() {
+        if claimed != destination {
+            anyhow::bail!(
+                "this app's registered evm destination for {item_id:?} ({destination}) \
+                 doesn't match what the client expected ({claimed}) - check \
+                 mountPaymentWidget's destination option against pricing/{item_id}"
+            );
+        }
+    }
+    if let Some(claimed) = request.min_amount {
+        if (claimed - pricing.amount_usd).abs() > f64::EPSILON {
+            anyhow::bail!(
+                "this app's registered price for {item_id:?} (${}) doesn't match what the \
+                 client expected (${claimed}) - check mountPaymentWidget's amountUsd option \
+                 against pricing/{item_id}",
+                pricing.amount_usd
+            );
+        }
     }
     let network = EVM_NETWORKS
         .iter()
         .find(|n| n.key == request.network)
         .with_context(|| format!("unknown network {:?}", request.network))?;
-    let min_units = (request.min_amount * 10f64.powi(USDC_DECIMALS as i32)).round() as u128;
+    let min_units = (pricing.amount_usd * 10f64.powi(USDC_DECIMALS as i32)).round() as u128;
     let amount = verify_evm_payment(
         network,
         network.usdc_contract,
-        &request.destination,
+        destination,
         min_units,
         &request.tx_hash,
     )
@@ -7569,7 +7697,7 @@ async fn handle_generic_evm_payment(endpoint: &Endpoint, body: &[u8]) -> Result<
         verified: true,
         chain: "evm",
         network: network.key.to_string(),
-        destination: request.destination,
+        destination: destination.to_string(),
         asset: "USDC",
         amount_usd,
         tx_hash: request.tx_hash,
@@ -8177,42 +8305,6 @@ async fn handle_empty_host_request(
         };
     }
 
-    if method == "POST" && path == "/payment/verify/stellar" {
-        return match handle_generic_stellar_payment(&endpoint, &body).await {
-            Ok(body) => {
-                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
-            }
-            Err(error) => {
-                let body = format!("{:?}\n", error);
-                write_async_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "text/plain; charset=utf-8",
-                    body.as_bytes(),
-                )
-                .await
-            }
-        };
-    }
-
-    if method == "POST" && path == "/payment/verify/evm" {
-        return match handle_generic_evm_payment(&endpoint, &body).await {
-            Ok(body) => {
-                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
-            }
-            Err(error) => {
-                let body = format!("{:?}\n", error);
-                write_async_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "text/plain; charset=utf-8",
-                    body.as_bytes(),
-                )
-                .await
-            }
-        };
-    }
-
     if (method == "GET" || method == "HEAD") && path == "/create-app/whitelist-status" {
         return match handle_whitelist_status_request(&endpoint).await {
             Ok(body) => {
@@ -8478,6 +8570,68 @@ async fn handle_empty_host_request(
         .and_then(|doc| doc.write_ticket.as_ref())
         .is_some();
     let provider_ids = provider_ids_for_namespace(&info, &presence_peers, route_namespace);
+    // Namespace-scoped, not write-gated - verifying a payment never writes
+    // to this app's document, it only reads the publisher's own already-
+    // written pricing/<item_id> entry (see read_pricing_entry) and the
+    // caller's own on-chain transaction. No app-agnostic flat route exists
+    // for this anymore - see [[project_payment_destination_spoofing_todo]]
+    // for why a client-supplied destination/amount was never safe to trust.
+    if method == "POST" && document_path.starts_with("/payment/verify/stellar/") {
+        let item_id = &document_path["/payment/verify/stellar/".len()..];
+        let response = handle_generic_stellar_payment(
+            &store,
+            &endpoint,
+            &provider_ids,
+            &docs,
+            route_namespace,
+            item_id,
+            &body,
+        )
+        .await;
+        return match response {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{:?}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
+    if method == "POST" && document_path.starts_with("/payment/verify/evm/") {
+        let item_id = &document_path["/payment/verify/evm/".len()..];
+        let response = handle_generic_evm_payment(
+            &store,
+            &endpoint,
+            &provider_ids,
+            &docs,
+            route_namespace,
+            item_id,
+            &body,
+        )
+        .await;
+        return match response {
+            Ok(body) => {
+                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            Err(error) => {
+                let body = format!("{:?}\n", error);
+                write_async_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+    }
     if method == "POST" && can_write && document_path == "/blob" {
         let response = handle_generic_blob_upload(&store, &body).await;
         return match response {

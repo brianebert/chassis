@@ -91,6 +91,25 @@ function documentsUrl(namespace, path) {
 // in place of the plain paths in the simple case above
 ```
 
+**Charging for something** - write the price and payout address once, as an
+ordinary doc entry chassis itself trusts (same model as `app.collection`;
+see the gotcha below for why this isn't a client-side option anymore):
+
+```js
+const pricing = {
+  amount_usd: 5,
+  description: 'One month of premium',
+  destination: {stellar: 'G...', evm: '0x...'},  // only chains you take
+};
+const blob = await fetchJson('blob', {method: 'POST', body: JSON.stringify(pricing)});
+await fetchJson('doc/pricing/premium', {
+  method: 'POST', headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({hash: blob.hash, size: blob.size}),
+});
+// a payer's client then POSTs to /payment/verify/{stellar,evm}/premium -
+// see payment-widget.js below, which does this whole flow for you
+```
+
 **Chat or payments, if you're building inside the `create-app` sandbox**:
 ready-made, already-styled components (`chat-widget.js`, `payment-widget.js`)
 ship alongside the site's own files - prefer them over hand-writing either
@@ -113,14 +132,14 @@ that sandbox, the raw patterns above are what you have.
   this looks exactly like a chassis bug but isn't one. If a newly added
   asset 404s in production but works when queried against chassis
   directly, check the reverse proxy's config before chassis's own code.
-- **A payment destination is never bound to an app's identity.** chassis
-  verifies that a real on-chain payment reached the `destination` a
-  caller specifies - it does not verify that the destination belongs to
-  the app making the request. A copied or modified version of a site's
-  code can point payments at a different address and still "verify"
-  successfully. If you're building something where that distinction
-  matters, don't treat successful verification as proof the original
-  app's owner got paid.
+- **A payment's price and destination come from `pricing/<item-id>` on
+  the app's own document, never from the paying client's request.** This
+  closes what used to be a real gap (a copied page could claim any
+  destination/amount it liked and still "verify"): now a forked copy of a
+  site's code can't redirect payments while still claiming to be the same
+  app, because changing `pricing/<item-id>` needs write access to the real
+  namespace. A fork published under a genuinely different name/namespace
+  is just a different, separately-identified app, not impersonation.
 
 ## The API
 
@@ -160,6 +179,8 @@ if registered under a name, `/<name>/<path>`:
 | GET/HEAD | `/blob/<hash>[/<name>]` | Read raw bytes |
 | GET/HEAD | `/` or `/index.html` | Serves the app's `index.html` (via `app.collection`) |
 | GET/HEAD | `/<bare-asset-name>` | Any other single-segment asset from `app.collection` (`.css`, `.js`, images, etc.) |
+| POST | `/payment/verify/stellar/<item-id>` | Verify a Stellar USDC payment against this namespace's own `pricing/<item-id>` entry - never the caller's claimed destination/amount |
+| POST | `/payment/verify/evm/<item-id>` | Verify an EVM USDC payment against this namespace's own `pricing/<item-id>` entry - never the caller's claimed destination/amount |
 
 For why each of these routes is shaped the way it is, and the history of
 changes to this API, see `RESTART_CHECKLIST.md`'s "Current chassis API"
