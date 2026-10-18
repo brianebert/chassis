@@ -5472,6 +5472,7 @@ async fn handle_whitelist_status_request(endpoint: &Endpoint) -> Result<Vec<u8>>
 #[derive(Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum CreateAppStatus {
+    VerifyingPayment,
     Launching,
     Ready,
     Publishing,
@@ -5599,7 +5600,7 @@ fn start_create_app_session(
 
     let session_id = mint_create_app_session_id();
     let session = Arc::new(StdMutex::new(CreateAppSession {
-        status: CreateAppStatus::Launching,
+        status: CreateAppStatus::VerifyingPayment,
         preview_url: None,
         namespace: None,
         name: None,
@@ -5654,6 +5655,28 @@ fn kill_unpaid_create_app_session(session_id: &str, reason: String) {
         update_create_app_session(&session, |s| s.error = Some(reason));
     }
     request_create_app_stop(session_id);
+}
+
+/// Advances an eagerly-started session from `VerifyingPayment` to
+/// `Launching` once its payment has actually been confirmed on-chain - the
+/// session's real boot (GetTemplate/CreateSession, already under way in
+/// parallel since `start_create_app_session`) doesn't wait on this, only
+/// the status line shown to the user does. Guarded on the status still
+/// being `VerifyingPayment` so this can never clobber a later state (e.g.
+/// `Ready`) if boot somehow outraces payment verification.
+fn mark_payment_confirmed(session_id: &str) {
+    if let Some(session) = create_app_sessions()
+        .lock()
+        .expect("create-app session registry lock poisoned")
+        .get(session_id)
+        .cloned()
+    {
+        update_create_app_session(&session, |s| {
+            if s.status == CreateAppStatus::VerifyingPayment {
+                s.status = CreateAppStatus::Launching;
+            }
+        });
+    }
 }
 
 fn create_app_status_json(session_id: &str) -> Result<Vec<u8>> {
@@ -7217,7 +7240,9 @@ async fn handle_stellar_payment(
         .await
         {
             Ok(hash) => {
-                if !claim_payment_source(&format!("stellar:{hash}")) {
+                if claim_payment_source(&format!("stellar:{hash}")) {
+                    mark_payment_confirmed(&session_id_for_task);
+                } else {
                     kill_unpaid_create_app_session(
                         &session_id_for_task,
                         format!(
@@ -7375,7 +7400,7 @@ async fn handle_evm_payment(
     let tx_hash = request.tx_hash;
     let session_id_for_task = session_id.clone();
     tokio::spawn(async move {
-        if let Err(error) = verify_evm_payment(
+        match verify_evm_payment(
             network,
             network.usdc_contract,
             EVM_PAYMENT_DESTINATION,
@@ -7384,10 +7409,11 @@ async fn handle_evm_payment(
         )
         .await
         {
-            kill_unpaid_create_app_session(
+            Ok(_) => mark_payment_confirmed(&session_id_for_task),
+            Err(error) => kill_unpaid_create_app_session(
                 &session_id_for_task,
                 format!("payment did not complete: {error:?}"),
-            );
+            ),
         }
     });
 
@@ -7877,7 +7903,7 @@ const CREATE_APP_PAGE: &str = r#"<!doctype html>
   </div>
 </div>
 <div id="working" hidden>
-  <div id="status-line">status: <span id="status">launching</span></div>
+  <div id="status-line">status: <span id="status">submitting payment...</span></div>
   <span id="last-message"></span>
   <div id="toast"></div>
   <iframe id="preview" hidden></iframe>
@@ -8177,6 +8203,18 @@ function checkThresholds(costUsd, budgetUsd, timeRemainingPct) {
   }
 }
 
+// Friendlier than the raw snake_case status value for the two states a
+// user is most likely to actually read while waiting: everything else
+// (ready/publishing/published/budget_exhausted/stopped/failed) is left
+// as-is, already clear enough on its own.
+const STATUS_LABELS = {
+  verifying_payment: 'submitting payment - waiting for on-chain confirmation...',
+  launching: 'payment confirmed - launching sandbox...',
+};
+function statusLabel(status) {
+  return STATUS_LABELS[status] || status;
+}
+
 async function poll(id) {
   let statusText, j = null;
   try {
@@ -8185,7 +8223,7 @@ async function poll(id) {
       statusText = 'error: ' + await r.text();
     } else {
       j = await r.json();
-      statusText = j.status + (j.error ? (' - ' + j.error) : '');
+      statusText = statusLabel(j.status) + (j.error ? (' - ' + j.error) : '');
     }
   } catch (err) {
     statusText = 'error checking status: ' + err;
