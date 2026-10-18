@@ -7802,9 +7802,26 @@ async function fetchJson(url, opts) {
   return response.json();
 }
 
+// A namespace this sidecar only just created (e.g. a create-app session
+// that published moments ago) can transiently 404/error for a short
+// window before it's fully settled here - the same pattern documented
+// for Tenki's own preview URLs elsewhere in this codebase. Retry a
+// handful of times before concluding this sidecar genuinely doesn't have
+// write access, rather than failing on the very first attempt.
+async function fetchJsonWithRetry(url, attempts, delayMs) {
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fetchJson(url);
+    } catch (err) {
+      if (i === attempts - 1) throw err;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
 (async () => {
   try {
-    const ticket = await fetchJson(absoluteUrl('ticket'));
+    const ticket = await fetchJsonWithRetry(absoluteUrl('ticket'), 6, 1500);
     if (!ticket.write_ticket) {
       document.getElementById('readonly').hidden = false;
       return;
