@@ -7764,10 +7764,14 @@ const PRICING_ADMIN_PAGE: &str = r#"<!doctype html>
   #existing { font-size: 14px; color: #444; margin-top: 1rem; }
   #existing code { user-select: all; }
   #existing ul { padding-left: 1.2rem; }
+  #drafts { background: #eef6ff; border: 1px solid #b6d4f5; border-radius: 4px; padding: 0.75rem 1rem; margin-top: 1rem; font-size: 14px; }
+  #drafts ul { padding-left: 1.2rem; }
+  #drafts button { padding: 2px 8px; margin-top: 0; font-size: 13px; }
 </style>
 <h1>Set pricing</h1>
 <p class="subtext">Writes a <code>pricing/&lt;item id&gt;</code> entry directly on this app's own document - the same thing the curl commands in API.md do, without a terminal. Re-submitting the same item id overwrites its price/destination.</p>
 <div id="readonly" hidden>This sidecar doesn't hold write access to this app - pricing can only be set from wherever the app was created or imported with its write ticket.</div>
+<div id="drafts" hidden></div>
 <div id="existing"></div>
 <form id="form" hidden>
   <label for="item-id">Item id</label>
@@ -7784,13 +7788,19 @@ const PRICING_ADMIN_PAGE: &str = r#"<!doctype html>
   <p id="status"></p>
 </form>
 <script>
-// Same position-based prefix as payment-widget.js/chat-widget.js - correct
-// here for the same reason: this page's own mount root is always exactly
-// one segment short of its own URL (.../pricing).
+// Same position-based prefix as payment-widget.js/chat-widget.js, fixed
+// here for a bug that turned out to live in both of those too: for a
+// /documents/<namespace>/... URL, the mount root is 'documents' PLUS the
+// namespace segment (two segments, not zero) - slicing to just docsIndex
+// drops the namespace entirely, silently routing every call to this
+// sidecar's bare root instead of the right document. The /<name>/... form
+// was already correct (one segment short of its own URL, hence -1).
+// Confirmed live: this page's own /ticket check 404'd 100% of the time
+// under /documents/, not intermittently - never a timing issue.
 function pathPrefix() {
   const segments = window.location.pathname.split('/').filter(Boolean);
   const docsIndex = segments.indexOf('documents');
-  const prefixSegments = docsIndex !== -1 ? segments.slice(0, docsIndex) : segments.slice(0, -1);
+  const prefixSegments = docsIndex !== -1 ? segments.slice(0, docsIndex + 2) : segments.slice(0, -1);
   return prefixSegments.length ? `/${prefixSegments.join('/')}` : '';
 }
 function absoluteUrl(path) {
@@ -7800,6 +7810,18 @@ async function fetchJson(url, opts) {
   const response = await fetch(url, opts);
   if (!response.ok) throw new Error(await response.text());
   return response.json();
+}
+
+// Fills the form from one draft entry (the app-creator model's own
+// pricing_draft.json, written via its write_file tool - see
+// CHASSIS_REFERENCE) without submitting anything. The actual write still
+// needs a real click on "Save pricing" below.
+function fillForm(entry) {
+  document.getElementById('item-id').value = entry.item_id || '';
+  document.getElementById('amount').value = entry.amount_usd ?? '';
+  document.getElementById('description').value = entry.description || '';
+  document.getElementById('stellar').value = (entry.destination || {}).stellar || '';
+  document.getElementById('evm').value = (entry.destination || {}).evm || '';
 }
 
 // A namespace this sidecar only just created (e.g. a create-app session
@@ -7831,6 +7853,31 @@ async function fetchJsonWithRetry(url, attempts, delayMs) {
     document.getElementById('readonly').hidden = false;
     document.getElementById('readonly').textContent = 'Could not check write access: ' + err.message;
     return;
+  }
+
+  // pricing_draft.json is an ordinary site asset (same route as
+  // index.html/client.js) written by the app-creator model, not
+  // chassis - plain 404 if the model never wrote one, which is the
+  // normal case for most apps and not an error.
+  try {
+    const drafts = await fetchJson(absoluteUrl('pricing_draft.json'));
+    if (Array.isArray(drafts) && drafts.length > 0) {
+      const el = document.getElementById('drafts');
+      el.hidden = false;
+      el.innerHTML = '<p>The app-building agent drafted ' +
+        (drafts.length === 1 ? 'this pricing' : 'these pricing entries') +
+        ' for your review - nothing is saved until you click Save pricing below:</p><ul>' +
+        drafts.map((d, i) =>
+          `<li><code>${d.item_id}</code> - $${d.amount_usd}${d.description ? ' - ' + d.description : ''} ` +
+          `<button type="button" data-draft-index="${i}">Load into form</button></li>`
+        ).join('') + '</ul>';
+      el.querySelectorAll('button[data-draft-index]').forEach((btn) => {
+        btn.addEventListener('click', () => fillForm(drafts[Number(btn.dataset.draftIndex)]));
+      });
+      fillForm(drafts[0]);
+    }
+  } catch (err) {
+    // No draft file, or it doesn't parse - the form still works empty.
   }
 
   try {
