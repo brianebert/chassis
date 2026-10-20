@@ -2584,7 +2584,17 @@ struct RootJoin {
 /// a sidecar that never had either source set.
 async fn join_root_document(bottom_up_dir: &Path, docs: &Docs) -> Result<Option<RootJoin>> {
     let namespace_file = bottom_up_dir.join(ROOT_NAMESPACE_FILE);
-    if let Ok(root_ticket_text) = std::env::var(ROOT_TICKET_ENV) {
+    if let Ok(raw_root_ticket_text) = std::env::var(ROOT_TICKET_ENV) {
+        // BOTTOM_UP_ROOT_TICKET may be either kind, same as the `/doc?ticket=`
+        // route already normalizes (see handle_doc_request): a self-describing
+        // AppTicket - what GET /documents/<ns>/ticket actually emits today -
+        // or a plain DocTicket. Normalize to a DocTicket string either way,
+        // since that's what docs.import() and every later re-parse of
+        // ticket_text (e.g. provider live-sync's own re-dial) expects.
+        let root_ticket_text = AppTicket::from_str(&raw_root_ticket_text)
+            .ok()
+            .map(|app| app.into_doc_ticket().to_string())
+            .unwrap_or(raw_root_ticket_text);
         let root_ticket =
             DocTicket::from_str(&root_ticket_text).context("parsing BOTTOM_UP_ROOT_TICKET")?;
         let can_write = matches!(root_ticket.capability, Capability::Write(_));
