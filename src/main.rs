@@ -8416,6 +8416,19 @@ async fn handle_empty_host_request(
         return write_async_http_response(&mut stream, "200 OK", "application/json", &body).await;
     }
 
+    // Lets a caller (install-sidecar.sh, chiefly) discover which root
+    // document THIS sidecar actually joined, over HTTP, instead of reaching
+    // onto its filesystem for `.iroh-root-namespace` - the only way to make
+    // "fetch a root ticket from some other sidecar" genuinely host-
+    // independent rather than assuming a shared local disk.
+    if (method == "GET" || method == "HEAD") && path == "/root-namespace" {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "namespace": root_namespace.map(|ns| ns.to_string()),
+        }))
+        .context("encoding root namespace response")?;
+        return write_async_http_response(&mut stream, "200 OK", "application/json", &body).await;
+    }
+
     if (method == "GET" || method == "HEAD") && path == "/stats-chart.html" {
         return write_async_http_response(
             &mut stream,

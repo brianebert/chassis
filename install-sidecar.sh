@@ -52,25 +52,30 @@ if [ ! -x "$BINARY" ]; then
   (cd "$CHASSIS_DIR" && cargo build --release)
 fi
 
-ROOT_NAMESPACE_FILE="$CHASSIS_DIR/.data-4939/.iroh-root-namespace"
-if [ ! -f "$ROOT_NAMESPACE_FILE" ]; then
-  echo "error: $ROOT_NAMESPACE_FILE not found - can't determine the root namespace to join." >&2
-  echo "Pass a different root-source sidecar, or run this from a machine with one already joined." >&2
-  exit 1
-fi
-ROOT_NAMESPACE="$(cat "$ROOT_NAMESPACE_FILE")"
-
-echo "fetching a live root ticket for $ROOT_NAMESPACE from $ROOT_SOURCE..."
-TICKET_JSON="$(curl -sf "http://$ROOT_SOURCE/documents/$ROOT_NAMESPACE/ticket")"
-ROOT_TICKET="$(echo "$TICKET_JSON" | python3 -c '
+echo "asking $ROOT_SOURCE which root namespace it holds..."
+ROOT_NAMESPACE="$(curl -sf "http://$ROOT_SOURCE/root-namespace" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-ticket = d.get("write_ticket") or d.get("read_ticket")
+ns = d.get("namespace")
+if not ns:
+    sys.exit("root-source has no root namespace joined: " + json.dumps(d))
+print(ns)
+')"
+
+echo "fetching a live root ticket for $ROOT_NAMESPACE from $ROOT_SOURCE..."
+# Every sidecar in this fleet holds write access to the root document
+# (unlike tss/chat, which restrict write to their own origin) - a new
+# sidecar should match that everywhere it runs, not quietly settle for
+# read-only because the source happened to omit write_ticket.
+ROOT_TICKET="$(curl -sf "http://$ROOT_SOURCE/documents/$ROOT_NAMESPACE/ticket" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+ticket = d.get("write_ticket")
 if not ticket:
-    sys.exit("no ticket in response: " + json.dumps(d))
+    sys.exit("root-source did not return a write_ticket: " + json.dumps(d))
 print(ticket)
 ')"
-echo "got a $([ "$(echo "$TICKET_JSON" | python3 -c 'import json,sys; print("write" if json.load(sys.stdin).get("write_ticket") else "read")')" = write ] && echo write || echo read) ticket."
+echo "got a write ticket."
 
 mkdir -p "$HOME/Library/LaunchAgents"
 cat > "$PLIST" <<PLIST_EOF
