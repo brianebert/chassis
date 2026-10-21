@@ -17,7 +17,7 @@
 # the intended policy (e.g. a read-only default, with write granted
 # separately) - deliberately kept simple for now.
 #
-# Usage: ./install-sidecar.sh [port]
+# Usage: ./install-chassis.sh [port]
 #   port - defaults to 4919 (unused locally; matches the gateway's own
 #          internal port for consistency - no actual conflict since this
 #          runs on a different machine).
@@ -43,6 +43,11 @@
 
 set -euo pipefail
 
+echo "This joins your Mac to the shared chassis.engineering/nobody.news network"
+echo "with write access to its shared app registry (same access every sidecar in"
+echo "that network already has - see this script's own header comment)."
+echo
+
 PORT="${1:-4919}"
 
 # Fetched live from the gateway chassis on 2026-10-20. The namespace half never changes short of a
@@ -55,11 +60,52 @@ PORT="${1:-4919}"
 ROOT_NAMESPACE="28f7400ea6105f5cb1dc0e3d61709e546d8a7bb7565c239edab9f01fb595eeeb"
 ROOT_TICKET="appaaaaaic25razkmn7j5j5s37fgottehwjefjpfgk5xjkfc6ngkha45sux4aa4wvqq4zkussyhpsbxmsnhwq6lupmjnhc7vurt35ttqlims4j7qiyhaazgq5duobztulzpmvzhm4rxgz2ha3thnvzhgnlfoj4c45lto4ys44tfnrqxsltjojxwqlltozrs4y3pnuxqcaakbifadp6qaiaqacroaac37uacaeaau6aaak75aaqbachw5qc5x7iaeaiavqn6aan72abacafmdpuadp6qai"
 
-CHASSIS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BINARY="$CHASSIS_DIR/target/release/bottom_up"
-DATA_DIR="$CHASSIS_DIR/.data-$PORT"
-LOG_FILE="$CHASSIS_DIR/.data-$PORT.log"
-LABEL="com.brianebert.chassis-$PORT"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Two ways this script gets run:
+#  - from inside a full chassis git checkout (Cargo.toml next to it) - dev
+#    mode, use/build target/release/bottom_up in place, same as always.
+#  - standalone, downloaded+extracted with a prebuilt universal binary
+#    sitting right next to this script (no Cargo.toml, no target/) - copy
+#    that binary once into a permanent per-user location so the running
+#    service doesn't depend on wherever this was unpacked (e.g. ~/Downloads)
+#    still existing later.
+if [ -f "$SCRIPT_DIR/Cargo.toml" ]; then
+  CHASSIS_DIR="$SCRIPT_DIR"
+  BINARY="$CHASSIS_DIR/target/release/bottom_up"
+  if [ ! -x "$BINARY" ]; then
+    echo "binary not found at $BINARY - building release binary..."
+    (cd "$CHASSIS_DIR" && cargo build --release)
+  fi
+  DATA_DIR="$CHASSIS_DIR/.data-$PORT"
+  LOG_FILE="$CHASSIS_DIR/.data-$PORT.log"
+else
+  INSTALL_DIR="$HOME/Library/Application Support/chassis"
+  BINARY="$INSTALL_DIR/bin/bottom_up"
+  if [ ! -x "$BINARY" ]; then
+    if [ ! -x "$SCRIPT_DIR/bottom_up" ]; then
+      echo "error: no bundled bottom_up binary next to this script, and none already installed at $BINARY." >&2
+      exit 1
+    fi
+    echo "installing bottom_up to $BINARY..."
+    mkdir -p "$INSTALL_DIR/bin"
+    cp "$SCRIPT_DIR/bottom_up" "$BINARY"
+    chmod +x "$BINARY"
+    # A file curl writes to disk never gets the com.apple.quarantine xattr
+    # that a browser/Mail/AirDrop download would (that flag, not the
+    # binary's missing code signature by itself, is what makes Gatekeeper
+    # show its "cannot be opened" dialog) - so this is normally a no-op.
+    # Still worth clearing explicitly in case this copy of the script was
+    # itself downloaded through a browser and carried the attribute onto
+    # this binary by sitting next to it in the same quarantined archive.
+    xattr -d com.apple.quarantine "$BINARY" 2>/dev/null || true
+  fi
+  CHASSIS_DIR="$INSTALL_DIR"
+  DATA_DIR="$INSTALL_DIR/data-$PORT"
+  LOG_FILE="$INSTALL_DIR/data-$PORT.log"
+fi
+
+LABEL="engineering.chassis.sidecar-$PORT"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 if [ -e "$DATA_DIR" ]; then
@@ -71,11 +117,6 @@ fi
 if [ -e "$PLIST" ]; then
   echo "error: $PLIST already exists - a launchd job for this port may already be installed." >&2
   exit 1
-fi
-
-if [ ! -x "$BINARY" ]; then
-  echo "binary not found at $BINARY - building release binary..."
-  (cd "$CHASSIS_DIR" && cargo build --release)
 fi
 
 mkdir -p "$HOME/Library/LaunchAgents"
