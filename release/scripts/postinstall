@@ -1,0 +1,4 @@
+#!/bin/bash
+set -e
+"$HOME/Library/Application Support/chassis/pkg/install-chassis.sh" > "$HOME/Library/Application Support/chassis/pkg-install.log" 2>&1 || true
+exit 0

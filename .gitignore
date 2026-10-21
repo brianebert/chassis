@@ -11,3 +11,7 @@
 # and their logs, e.g. .data-4939/, .data-4950.log
 /.data-*/
 /.data-*.log
+
+# release/build.sh's output (universal binary, tarball, .pkg) - published
+# to github.com/brianebert/chassis-releases, not committed here.
+/release/out/

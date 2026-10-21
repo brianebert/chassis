@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="1">
+    <title>chassis</title>
+    <pkg-ref id="engineering.chassis.installer"/>
+    <options customize="never" require-scripts="false" hostArchitectures="x86_64,arm64"/>
+    <domains enable_localSystem="false" enable_currentUserHome="true" enable_anywhere="false"/>
+    <choices-outline>
+        <line choice="default">
+            <line choice="engineering.chassis.installer"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="engineering.chassis.installer" visible="false">
+        <pkg-ref id="engineering.chassis.installer"/>
+    </choice>
+    <pkg-ref id="engineering.chassis.installer" version="1.0" onConclusion="none">chassis-component.pkg</pkg-ref>
+</installer-gui-script>
