@@ -207,6 +207,25 @@ PORT="${1:-4919}"
 ROOT_NAMESPACE="28f7400ea6105f5cb1dc0e3d61709e546d8a7bb7565c239edab9f01fb595eeeb"
 ROOT_TICKET="appaaaaaic25razkmn7j5j5s37fgottehwjefjpfgk5xjkfc6ngkha45sux4aa4wvqq4zkussyhpsbxmsnhwq6lupmjnhc7vurt35ttqlims4j7qiyhaazgq5duobztulzpmvzhm4rxgz2ha3thnvzhgnlfoj4c45lto4ys44tfnrqxsltjojxwqlltozrs4y3pnuxqcaakbifadp6qaiaqacroaac37uacaeaau6aaak75aaqbachw5qc5x7iaeaiavqn6aan72abacafmdpuadp6qai"
 
+# Without this, a brand-new node can never actually reach the fleet at all:
+# every existing sidecar binds exclusively through an authenticated relay
+# (ervr76tpngmrs5erx.usw1.relay.iroh-svc.com), which deterministically
+# denies any connection attempt from a client that can't present a valid
+# token derived from this exact key - confirmed live 2026-10-22 (see
+# project memory on the installer sync investigation). This is the same
+# real, currently-shared secret every existing sidecar already uses - a
+# deliberate choice, not an oversight: it means anyone who runs this
+# installer can extract this key from their own disk and reuse it
+# elsewhere (consuming this project's iroh-services account quota, or
+# presenting as "authenticated" on that relay indefinitely - there is no
+# cheap per-installer revocation, unlike the root ticket above, which can
+# be rotated independently). Chosen anyway for the telemetry a real
+# install base is worth, with eyes open about the tradeoff. If this is
+# ever leaked/abused badly enough to need addressing, rotating it means
+# replacing iroh_api_key.txt on every existing sidecar too, not just
+# future installs.
+IROH_API_KEY="servicesaaqby5kzpnybxsriax4zrue7iva2ctcinxg4kxuepnhrzhoj3sbe42wz2ipoyxclwu5kkefp4b2ruhxq23e52yj6voszo6bthtttupt2weaa"
+
 # Enables this sidecar's own /create-app (app-building chat UI): with no
 # direct Anthropic/Tenki key of its own, it signs its requests and routes
 # them through the gateway chassis's /tenki-proxy, the same way the three
@@ -289,6 +308,13 @@ if [ -e "$PLIST" ]; then
   echo "Looking to update it instead? Run: $0 --check-update" >&2
   exit 1
 fi
+
+# Must land in DATA_DIR itself (read_iroh_services_key in src/main.rs reads
+# <DATA_DIR>/iroh_api_key.txt) and before the binary's first start, since
+# bind_endpoint_with_services only checks for this file once, at bind time.
+mkdir -p "$DATA_DIR"
+echo "$IROH_API_KEY" > "$DATA_DIR/iroh_api_key.txt"
+chmod 600 "$DATA_DIR/iroh_api_key.txt"
 
 mkdir -p "$HOME/Library/LaunchAgents"
 cat > "$PLIST" <<PLIST_EOF
