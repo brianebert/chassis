@@ -2,7 +2,7 @@
 <installer-gui-script minSpecVersion="1">
     <title>chassis</title>
     <pkg-ref id="engineering.chassis.installer"/>
-    <options customize="never" require-scripts="false" hostArchitectures="x86_64,arm64"/>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
     <domains enable_localSystem="false" enable_currentUserHome="true" enable_anywhere="false"/>
     <choices-outline>
         <line choice="default">
