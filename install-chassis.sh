@@ -60,13 +60,23 @@ PORT="${1:-4919}"
 ROOT_NAMESPACE="28f7400ea6105f5cb1dc0e3d61709e546d8a7bb7565c239edab9f01fb595eeeb"
 ROOT_TICKET="appaaaaaic25razkmn7j5j5s37fgottehwjefjpfgk5xjkfc6ngkha45sux4aa4wvqq4zkussyhpsbxmsnhwq6lupmjnhc7vurt35ttqlims4j7qiyhaazgq5duobztulzpmvzhm4rxgz2ha3thnvzhgnlfoj4c45lto4ys44tfnrqxsltjojxwqlltozrs4y3pnuxqcaakbifadp6qaiaqacroaac37uacaeaau6aaak75aaqbachw5qc5x7iaeaiavqn6aan72abacafmdpuadp6qai"
 
+# Enables this sidecar's own /create-app (app-building chat UI): with no
+# direct Anthropic/Tenki key of its own, it signs its requests and routes
+# them through the gateway chassis's /tenki-proxy, the same way the three
+# local fleet sidecars (4939/4949/4950) already do. The gateway's own
+# whitelist (hand-maintained, tenki_proxy_whitelist.txt) must separately
+# list this sidecar's endpoint id - printed at startup as "document host
+# endpoint id: ..." - before /create-app actually works; setting this
+# alone is necessary but not sufficient.
+TENKI_PROXY_URL="https://nobody.news/apps/tenki-proxy"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Two ways this script gets run:
 #  - from inside a full chassis git checkout (Cargo.toml next to it) - dev
 #    mode, use/build target/release/bottom_up in place, same as always.
-#  - standalone, downloaded+extracted with a prebuilt universal binary
-#    sitting right next to this script (no Cargo.toml, no target/) - copy
+#  - standalone, downloaded+extracted with a prebuilt binary sitting right
+#    next to this script (no Cargo.toml, no target/) - copy
 #    that binary once into a permanent per-user location so the running
 #    service doesn't depend on wherever this was unpacked (e.g. ~/Downloads)
 #    still existing later.
@@ -141,6 +151,8 @@ cat > "$PLIST" <<PLIST_EOF
         <string>127.0.0.1:$PORT</string>
         <key>BOTTOM_UP_ROOT_TICKET</key>
         <string>$ROOT_TICKET</string>
+        <key>BOTTOM_UP_TENKI_PROXY_URL</key>
+        <string>$TENKI_PROXY_URL</string>
     </dict>
     <key>RunAtLoad</key>
     <false/>
