@@ -13,10 +13,15 @@
 # distribution.xml's hostArchitectures back to "x86_64,arm64" if that's
 # ever needed again.
 #
-# Does NOT publish anything - just builds the two files into ./out/.
+# Does NOT publish anything - just builds the files into ./out/.
 # Publish with, e.g.:
 #   gh release create chassis-macos-vN out/chassis-macos.tar.gz out/chassis-installer.pkg \
+#     out/bottom_up.sha256 \
 #     --repo brianebert/chassis-releases --title "chassis macOS installer vN" --latest
+# The .sha256 file is also required on every existing release going
+# forward (upload it to chassis-macos-v1 too) - install-chassis.sh's
+# --check-update/--update read it from "latest", so an older release
+# missing it breaks the update check for anyone still on that version.
 #
 # Requires: Xcode command line tools (pkgbuild, productbuild).
 
@@ -32,6 +37,11 @@ cargo build --release
 cp target/release/bottom_up "$OUT_DIR/bottom_up"
 chmod +x "$OUT_DIR/bottom_up"
 file "$OUT_DIR/bottom_up"
+
+# Published alongside the tarball/.pkg as its own tiny asset so
+# install-chassis.sh's --check-update/--update can compare hashes without
+# downloading the full tarball just to check.
+shasum -a 256 "$OUT_DIR/bottom_up" | awk '{print $1}' > "$OUT_DIR/bottom_up.sha256"
 
 echo "packaging tarball..."
 STAGE="$OUT_DIR/chassis-macos"
@@ -63,3 +73,4 @@ echo
 echo "done:"
 echo "  $OUT_DIR/chassis-macos.tar.gz"
 echo "  $OUT_DIR/chassis-installer.pkg"
+echo "  $OUT_DIR/bottom_up.sha256"

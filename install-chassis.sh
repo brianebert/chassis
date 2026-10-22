@@ -22,6 +22,21 @@
 #          internal port for consistency - no actual conflict since this
 #          runs on a different machine).
 #
+#   ./install-chassis.sh --check-update
+#     Compares the installed binary's sha256 against the latest published
+#     release's (a few bytes, not a full download) and reports whether an
+#     update is available. Makes no changes either way.
+#
+#   ./install-chassis.sh --update
+#     Downloads the latest release, and - only if its binary's hash
+#     actually differs from what's installed - stops every local chassis
+#     sidecar launchd job (engineering.chassis.sidecar-*, whatever port(s)
+#     this Mac is running), replaces the one shared binary they all run
+#     (~/Library/Application Support/chassis/bin/bottom_up), and restarts
+#     each job. DATA_DIR and the root ticket are untouched - this only
+#     ever swaps the binary. Requires an existing install (run the
+#     installer normally first).
+#
 # BOTTOM_UP_ROOT_TICKET's required shape, for reference (confirmed against
 # iroh-docs' own DocTicket/Capability types): a `capability` - Read(id), no
 # secret needed, or Write(secret), the actual 32-byte key, not derivable
@@ -42,6 +57,102 @@
 # and get respawned by KeepAlive.
 
 set -euo pipefail
+
+# Both overridable for testing against a scratch install dir / a local
+# fake release server instead of the real ones - unset, these are exactly
+# the real packaged-install location and the real public release.
+UPDATE_INSTALL_DIR="${CHASSIS_INSTALL_DIR:-$HOME/Library/Application Support/chassis}"
+UPDATE_BINARY="$UPDATE_INSTALL_DIR/bin/bottom_up"
+RELEASE_LATEST_BASE="${CHASSIS_RELEASE_BASE:-https://github.com/brianebert/chassis-releases/releases/latest/download}"
+
+check_for_update() {
+  if [ ! -x "$UPDATE_BINARY" ]; then
+    echo "error: no existing install found at $UPDATE_BINARY - run the installer normally first." >&2
+    exit 1
+  fi
+  local_hash="$(shasum -a 256 "$UPDATE_BINARY" | awk '{print $1}')"
+  remote_hash="$(curl -fsSL "$RELEASE_LATEST_BASE/bottom_up.sha256" 2>/dev/null | awk '{print $1}')"
+  if [ -z "$remote_hash" ]; then
+    echo "error: could not fetch latest release hash from $RELEASE_LATEST_BASE/bottom_up.sha256" >&2
+    exit 2
+  fi
+  if [ "$local_hash" = "$remote_hash" ]; then
+    echo "chassis is up to date (sha256 $local_hash)."
+    exit 0
+  fi
+  echo "update available:"
+  echo "  installed: $local_hash"
+  echo "  latest:    $remote_hash"
+  echo "run '$0 --update' to install it."
+  exit 3
+}
+
+do_update() {
+  if [ ! -x "$UPDATE_BINARY" ]; then
+    echo "error: no existing install found at $UPDATE_BINARY - run the installer normally first." >&2
+    exit 1
+  fi
+
+  echo "fetching latest chassis-macos.tar.gz..."
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  curl -fsSL "$RELEASE_LATEST_BASE/chassis-macos.tar.gz" -o "$TMP_DIR/chassis-macos.tar.gz"
+  tar -xzf "$TMP_DIR/chassis-macos.tar.gz" -C "$TMP_DIR"
+  NEW_BINARY="$TMP_DIR/chassis-macos/bottom_up"
+  if [ ! -x "$NEW_BINARY" ]; then
+    echo "error: downloaded tarball is missing bottom_up" >&2
+    exit 1
+  fi
+
+  NEW_HASH="$(shasum -a 256 "$NEW_BINARY" | awk '{print $1}')"
+  OLD_HASH="$(shasum -a 256 "$UPDATE_BINARY" | awk '{print $1}')"
+  if [ "$NEW_HASH" = "$OLD_HASH" ]; then
+    echo "already up to date (sha256 $NEW_HASH) - nothing to do."
+    exit 0
+  fi
+
+  UID_NUM="$(id -u)"
+  shopt -s nullglob 2>/dev/null || true
+  PLISTS=("$HOME/Library/LaunchAgents"/engineering.chassis.sidecar-*.plist)
+  if [ ${#PLISTS[@]} -eq 0 ]; then
+    echo "error: no engineering.chassis.sidecar-* launchd jobs found - nothing to restart." >&2
+    exit 1
+  fi
+
+  echo "stopping ${#PLISTS[@]} local chassis job(s)..."
+  for plist in "${PLISTS[@]}"; do
+    LABEL="$(basename "$plist" .plist)"
+    echo "  bootout $LABEL"
+    launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+  done
+
+  echo "installing new binary ($OLD_HASH -> $NEW_HASH)..."
+  cp "$NEW_BINARY" "$UPDATE_BINARY"
+  chmod +x "$UPDATE_BINARY"
+  # Same reasoning as the first-install copy below: a curl'd file is never
+  # quarantined, so this is normally a no-op - kept for the same edge case
+  # (this script itself reached this Mac via a quarantined path).
+  xattr -d com.apple.quarantine "$UPDATE_BINARY" 2>/dev/null || true
+
+  echo "restarting ${#PLISTS[@]} local chassis job(s)..."
+  for plist in "${PLISTS[@]}"; do
+    LABEL="$(basename "$plist" .plist)"
+    echo "  bootstrap+kickstart $LABEL"
+    launchctl bootstrap "gui/$UID_NUM" "$plist" 2>/dev/null || true
+    launchctl kickstart "gui/$UID_NUM/$LABEL"
+  done
+  echo "update complete."
+}
+
+case "${1:-}" in
+  --check-update)
+    check_for_update
+    ;;
+  --update)
+    do_update
+    exit 0
+    ;;
+esac
 
 echo "This joins your Mac to the shared chassis.engineering/nobody.news network"
 echo "with write access to its shared app registry (same access every sidecar in"
@@ -121,11 +232,13 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 if [ -e "$DATA_DIR" ]; then
   echo "error: $DATA_DIR already exists - refusing to overwrite a possibly-real DATA_DIR." >&2
   echo "Remove it yourself first if you really want a fresh instance at this port." >&2
+  echo "Looking to update an existing install instead? Run: $0 --check-update" >&2
   exit 1
 fi
 
 if [ -e "$PLIST" ]; then
   echo "error: $PLIST already exists - a launchd job for this port may already be installed." >&2
+  echo "Looking to update it instead? Run: $0 --check-update" >&2
   exit 1
 fi
 
