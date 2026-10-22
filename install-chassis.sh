@@ -23,19 +23,22 @@
 #          runs on a different machine).
 #
 #   ./install-chassis.sh --check-update
-#     Compares the installed binary's sha256 against the latest published
-#     release's (a few bytes, not a full download) and reports whether an
-#     update is available. Makes no changes either way.
+#     Compares a combined hash of the installed binary AND the installer
+#     script against the latest published release's (a few bytes, not a
+#     full download) and reports whether an update is available. Covers
+#     a script-only release, not just a binary change. Makes no changes
+#     either way.
 #
 #   ./install-chassis.sh --update
-#     Downloads the latest release, and - only if its binary's hash
+#     Downloads the latest release, and - only if that combined hash
 #     actually differs from what's installed - stops every local chassis
 #     sidecar launchd job (engineering.chassis.sidecar-*, whatever port(s)
 #     this Mac is running), replaces the one shared binary they all run
-#     (~/Library/Application Support/chassis/bin/bottom_up), and restarts
-#     each job. DATA_DIR and the root ticket are untouched - this only
-#     ever swaps the binary. Requires an existing install (run the
-#     installer normally first).
+#     AND the persisted installer script
+#     (~/Library/Application Support/chassis/{bin/bottom_up,install-chassis.sh}),
+#     and restarts each job. DATA_DIR and the root ticket are untouched -
+#     this only ever swaps those two files. Requires an existing install
+#     (run the installer normally first).
 #
 # BOTTOM_UP_ROOT_TICKET's required shape, for reference (confirmed against
 # iroh-docs' own DocTicket/Capability types): a `capability` - Read(id), no
@@ -63,17 +66,39 @@ set -euo pipefail
 # the real packaged-install location and the real public release.
 UPDATE_INSTALL_DIR="${CHASSIS_INSTALL_DIR:-$HOME/Library/Application Support/chassis}"
 UPDATE_BINARY="$UPDATE_INSTALL_DIR/bin/bottom_up"
+# The installer script itself, persisted here at install time (see the
+# standalone-mode branch below) specifically so there's a stable local
+# file to re-hash on a later --check-update/--update - the script you
+# actually ran may have come from ~/Downloads or /tmp and be long gone by
+# then. Hashing the binary alone missed script-only releases (e.g. this
+# very feature's first release changed no Rust source, so the binary was
+# byte-identical to the prior build).
+UPDATE_SCRIPT="$UPDATE_INSTALL_DIR/install-chassis.sh"
 RELEASE_LATEST_BASE="${CHASSIS_RELEASE_BASE:-https://github.com/brianebert/chassis-releases/releases/latest/download}"
+
+# Combined script+binary hash, fixed order (script then binary) - matches
+# build.sh's chassis.sha256 exactly. If no persisted script copy exists
+# yet (an install from before this feature shipped), hashes the binary
+# alone instead of erroring - that value can never coincidentally match a
+# real chassis.sha256, so it correctly always signals "update available"
+# until the first --update creates the persisted copy.
+local_combined_hash() {
+  if [ -f "$UPDATE_SCRIPT" ]; then
+    cat "$UPDATE_SCRIPT" "$UPDATE_BINARY" | shasum -a 256 | awk '{print $1}'
+  else
+    shasum -a 256 "$UPDATE_BINARY" | awk '{print $1}'
+  fi
+}
 
 check_for_update() {
   if [ ! -x "$UPDATE_BINARY" ]; then
     echo "error: no existing install found at $UPDATE_BINARY - run the installer normally first." >&2
     exit 1
   fi
-  local_hash="$(shasum -a 256 "$UPDATE_BINARY" | awk '{print $1}')"
-  remote_hash="$(curl -fsSL "$RELEASE_LATEST_BASE/bottom_up.sha256" 2>/dev/null | awk '{print $1}')"
+  local_hash="$(local_combined_hash)"
+  remote_hash="$(curl -fsSL "$RELEASE_LATEST_BASE/chassis.sha256" 2>/dev/null | awk '{print $1}')"
   if [ -z "$remote_hash" ]; then
-    echo "error: could not fetch latest release hash from $RELEASE_LATEST_BASE/bottom_up.sha256" >&2
+    echo "error: could not fetch latest release hash from $RELEASE_LATEST_BASE/chassis.sha256" >&2
     exit 2
   fi
   if [ "$local_hash" = "$remote_hash" ]; then
@@ -83,6 +108,9 @@ check_for_update() {
   echo "update available:"
   echo "  installed: $local_hash"
   echo "  latest:    $remote_hash"
+  if [ ! -f "$UPDATE_SCRIPT" ]; then
+    echo "  (no persisted installer script found locally - will be saved by --update)"
+  fi
   echo "run '$0 --update' to install it."
   exit 3
 }
@@ -99,13 +127,18 @@ do_update() {
   curl -fsSL "$RELEASE_LATEST_BASE/chassis-macos.tar.gz" -o "$TMP_DIR/chassis-macos.tar.gz"
   tar -xzf "$TMP_DIR/chassis-macos.tar.gz" -C "$TMP_DIR"
   NEW_BINARY="$TMP_DIR/chassis-macos/bottom_up"
+  NEW_SCRIPT="$TMP_DIR/chassis-macos/install-chassis.sh"
   if [ ! -x "$NEW_BINARY" ]; then
     echo "error: downloaded tarball is missing bottom_up" >&2
     exit 1
   fi
+  if [ ! -f "$NEW_SCRIPT" ]; then
+    echo "error: downloaded tarball is missing install-chassis.sh" >&2
+    exit 1
+  fi
 
-  NEW_HASH="$(shasum -a 256 "$NEW_BINARY" | awk '{print $1}')"
-  OLD_HASH="$(shasum -a 256 "$UPDATE_BINARY" | awk '{print $1}')"
+  NEW_HASH="$(cat "$NEW_SCRIPT" "$NEW_BINARY" | shasum -a 256 | awk '{print $1}')"
+  OLD_HASH="$(local_combined_hash)"
   if [ "$NEW_HASH" = "$OLD_HASH" ]; then
     echo "already up to date (sha256 $NEW_HASH) - nothing to do."
     exit 0
@@ -126,13 +159,16 @@ do_update() {
     launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
   done
 
-  echo "installing new binary ($OLD_HASH -> $NEW_HASH)..."
+  echo "installing new binary and installer script ($OLD_HASH -> $NEW_HASH)..."
   cp "$NEW_BINARY" "$UPDATE_BINARY"
   chmod +x "$UPDATE_BINARY"
+  cp "$NEW_SCRIPT" "$UPDATE_SCRIPT"
+  chmod +x "$UPDATE_SCRIPT"
   # Same reasoning as the first-install copy below: a curl'd file is never
   # quarantined, so this is normally a no-op - kept for the same edge case
   # (this script itself reached this Mac via a quarantined path).
   xattr -d com.apple.quarantine "$UPDATE_BINARY" 2>/dev/null || true
+  xattr -d com.apple.quarantine "$UPDATE_SCRIPT" 2>/dev/null || true
 
   echo "restarting ${#PLISTS[@]} local chassis job(s)..."
   for plist in "${PLISTS[@]}"; do
@@ -203,6 +239,18 @@ if [ -f "$SCRIPT_DIR/Cargo.toml" ]; then
 else
   INSTALL_DIR="$HOME/Library/Application Support/chassis"
   BINARY="$INSTALL_DIR/bin/bottom_up"
+  # Persist a copy of this script itself too, every run, not just on
+  # first install - purely so --check-update/--update have a stable local
+  # file to re-hash later (see UPDATE_SCRIPT above); the copy you actually
+  # ran may have come from ~/Downloads or /tmp and be gone by then. Skip
+  # if you're running the persisted copy itself (e.g. installing a second
+  # port from it after deleting the original download) - cp onto itself
+  # would otherwise abort the whole script.
+  mkdir -p "$INSTALL_DIR"
+  if [ "$SCRIPT_DIR/install-chassis.sh" != "$INSTALL_DIR/install-chassis.sh" ]; then
+    cp "$SCRIPT_DIR/install-chassis.sh" "$INSTALL_DIR/install-chassis.sh"
+    chmod +x "$INSTALL_DIR/install-chassis.sh"
+  fi
   if [ ! -x "$BINARY" ]; then
     if [ ! -x "$SCRIPT_DIR/bottom_up" ]; then
       echo "error: no bundled bottom_up binary next to this script, and none already installed at $BINARY." >&2

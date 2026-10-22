@@ -16,12 +16,11 @@
 # Does NOT publish anything - just builds the files into ./out/.
 # Publish with, e.g.:
 #   gh release create chassis-macos-vN out/chassis-macos.tar.gz out/chassis-installer.pkg \
-#     out/bottom_up.sha256 \
+#     out/chassis.sha256 \
 #     --repo brianebert/chassis-releases --title "chassis macOS installer vN" --latest
-# The .sha256 file is also required on every existing release going
-# forward (upload it to chassis-macos-v1 too) - install-chassis.sh's
-# --check-update/--update read it from "latest", so an older release
-# missing it breaks the update check for anyone still on that version.
+# chassis.sha256 is required on every release going forward -
+# install-chassis.sh's --check-update/--update read it from "latest", so
+# a release missing it breaks the update check for anyone on that version.
 #
 # Requires: Xcode command line tools (pkgbuild, productbuild).
 
@@ -40,8 +39,17 @@ file "$OUT_DIR/bottom_up"
 
 # Published alongside the tarball/.pkg as its own tiny asset so
 # install-chassis.sh's --check-update/--update can compare hashes without
-# downloading the full tarball just to check.
-shasum -a 256 "$OUT_DIR/bottom_up" | awk '{print $1}' > "$OUT_DIR/bottom_up.sha256"
+# downloading the full tarball just to check. Covers BOTH files that
+# differ release to release (the binary, then the installer script,
+# concatenated in that fixed order - matches local_combined_hash() in
+# install-chassis.sh exactly) - hashing just the binary missed a
+# script-only release (e.g. this very feature's first release, where the
+# binary was byte-identical to the prior build but the script wasn't).
+# Hashing the tarball as a whole was considered and rejected: tar/gzip
+# embed mtimes, so two reproducible-source builds can produce different
+# tarball bytes even with nothing real changed, which would falsely claim
+# "update available" forever.
+cat install-chassis.sh "$OUT_DIR/bottom_up" | shasum -a 256 | awk '{print $1}' > "$OUT_DIR/chassis.sha256"
 
 echo "packaging tarball..."
 STAGE="$OUT_DIR/chassis-macos"
@@ -73,4 +81,4 @@ echo
 echo "done:"
 echo "  $OUT_DIR/chassis-macos.tar.gz"
 echo "  $OUT_DIR/chassis-installer.pkg"
-echo "  $OUT_DIR/bottom_up.sha256"
+echo "  $OUT_DIR/chassis.sha256"
