@@ -36,8 +36,13 @@
 #     this Mac is running), replaces the one shared binary they all run
 #     AND the persisted installer script
 #     (~/Library/Application Support/chassis/{bin/bottom_up,install-chassis.sh}),
-#     and restarts each job. DATA_DIR and the root ticket are untouched -
-#     this only ever swaps those two files. Requires an existing install
+#     and restarts each job. DATA_DIR and the root ticket are untouched;
+#     the only plist change is adding any missing PLIST_ENV_DEFAULTS
+#     entry (never overwriting an existing one). When already up to date,
+#     it still adds missing entries and restarts just those jobs - a
+#     release that introduces a new entry needs a second --update on
+#     existing installs, since the first runs the old script's logic.
+#     Requires an existing install
 #     (run the installer normally first).
 #
 # BOTTOM_UP_ROOT_TICKET's required shape, for reference (confirmed against
@@ -115,6 +120,35 @@ check_for_update() {
   exit 3
 }
 
+# Environment entries added to the launchd job after a sidecar may already
+# have been installed. --update only swaps the binary and script, never
+# rewrites the plist, so without this an existing install would never pick
+# up a new entry. Idempotent: adds only what's missing, never overwrites a
+# value already there (including one the user changed by hand). Prints the
+# plist path if it changed anything.
+PLIST_ENV_DEFAULTS=(
+  # Pause sync across lid-close/sleep (see spawn_sleep_aware_sync_guard in
+  # src/main.rs). Without it, a sleep/wake can leave the sidecar stuck at
+  # zero gossip neighbors until restarted - hit live on 4919 2026-10-24.
+  "BOTTOM_UP_SLEEP_AWARE_SYNC=1"
+)
+
+ensure_plist_env() {
+  local plist="$1" entry key value changed=""
+  for entry in "${PLIST_ENV_DEFAULTS[@]}"; do
+    key="${entry%%=*}"
+    value="${entry#*=}"
+    if ! /usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$key" "$plist" >/dev/null 2>&1; then
+      /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:$key string $value" "$plist"
+      echo "  added $key=$value to $(basename "$plist")" >&2
+      changed=1
+    fi
+  done
+  if [ -n "$changed" ]; then
+    echo "$plist"
+  fi
+}
+
 do_update() {
   if [ ! -x "$UPDATE_BINARY" ]; then
     echo "error: no existing install found at $UPDATE_BINARY - run the installer normally first." >&2
@@ -139,14 +173,31 @@ do_update() {
 
   NEW_HASH="$(cat "$NEW_SCRIPT" "$NEW_BINARY" | shasum -a 256 | awk '{print $1}')"
   OLD_HASH="$(local_combined_hash)"
-  if [ "$NEW_HASH" = "$OLD_HASH" ]; then
-    echo "already up to date (sha256 $NEW_HASH) - nothing to do."
-    exit 0
-  fi
 
   UID_NUM="$(id -u)"
   shopt -s nullglob 2>/dev/null || true
   PLISTS=("$HOME/Library/LaunchAgents"/engineering.chassis.sidecar-*.plist)
+
+  if [ "$NEW_HASH" = "$OLD_HASH" ]; then
+    # Still apply missing plist env entries: the first --update onto a
+    # release that introduces one runs the *previous* release's
+    # do_update, which doesn't know about it - so a second --update (now
+    # running this script) is what actually patches the plist.
+    local plist label patched=0
+    for plist in "${PLISTS[@]}"; do
+      if [ -n "$(ensure_plist_env "$plist")" ]; then
+        label="$(basename "$plist" .plist)"
+        echo "  restarting $label to apply its new environment"
+        launchctl bootout "gui/$UID_NUM/$label" 2>/dev/null || true
+        launchctl bootstrap "gui/$UID_NUM" "$plist" 2>/dev/null || true
+        launchctl kickstart "gui/$UID_NUM/$label"
+        patched=$((patched + 1))
+      fi
+    done
+    echo "already up to date (sha256 $NEW_HASH)$([ "$patched" -gt 0 ] && echo " - updated environment of $patched job(s)" || echo " - nothing to do")."
+    exit 0
+  fi
+
   if [ ${#PLISTS[@]} -eq 0 ]; then
     echo "error: no engineering.chassis.sidecar-* launchd jobs found - nothing to restart." >&2
     exit 1
@@ -172,6 +223,7 @@ do_update() {
 
   echo "restarting ${#PLISTS[@]} local chassis job(s)..."
   for plist in "${PLISTS[@]}"; do
+    ensure_plist_env "$plist" >/dev/null
     LABEL="$(basename "$plist" .plist)"
     echo "  bootstrap+kickstart $LABEL"
     launchctl bootstrap "gui/$UID_NUM" "$plist" 2>/dev/null || true
@@ -340,6 +392,8 @@ cat > "$PLIST" <<PLIST_EOF
         <string>$ROOT_TICKET</string>
         <key>BOTTOM_UP_TENKI_PROXY_URL</key>
         <string>$TENKI_PROXY_URL</string>
+        <key>BOTTOM_UP_SLEEP_AWARE_SYNC</key>
+        <string>1</string>
     </dict>
     <key>RunAtLoad</key>
     <false/>
