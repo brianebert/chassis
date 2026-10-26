@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex as StdMutex, OnceLock,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -18,6 +18,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use iroh::{
     endpoint::presets, endpoint::RemoteInfo, protocol::Router as IrohRouter, Endpoint, EndpointAddr,
+    Watcher,
 };
 use iroh::{EndpointId, SecretKey, Signature};
 use iroh_blobs::{
@@ -258,6 +259,9 @@ const PRESENCE_KEY_PREFIX: &str = "presence/";
 // chatter; lower this again only if 5 minutes proves too slow to notice a
 // newly-appeared peer.
 const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(300);
+// How long startup waits for the iroh-services relay before carrying on
+// without it (see bind_endpoint_with_services).
+const IROH_SERVICES_ONLINE_TIMEOUT: Duration = Duration::from_secs(30);
 // Fixed-cadence transport-rate sampling for the /stats.json history buffer,
 // independent of how often (or whether) anything actually polls /stats.json
 // - see spawn_transport_sampler.
@@ -1076,6 +1080,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         .await
         .context("loading persisted provider info")?;
     let _ = PROVIDER_INFO_PATH.set(provider_info_path);
+    load_self_restart_state(&bottom_up_dir).await;
     // Written into the same `Arc` created at the top of this function
     // (already captured by the blob-gc protect callback) rather than
     // creating a second, disconnected one.
@@ -1202,6 +1207,20 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         listen,
     )
     .await?;
+    if SELF_RESTART_REQUESTED.load(Ordering::Relaxed) {
+        // Bounded, unlike the Ctrl-C path: the stuck state this restart
+        // exists to escape may be exactly what a graceful QUIC close waits on.
+        if timeout(SELF_RESTART_SHUTDOWN_TIMEOUT, iroh_router.shutdown())
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "self-restart: router shutdown did not finish within {}s, exiting anyway",
+                SELF_RESTART_SHUTDOWN_TIMEOUT.as_secs()
+            );
+        }
+        anyhow::bail!("exiting non-zero so the supervisor restarts this process");
+    }
     iroh_router.shutdown().await?;
     Ok(())
 }
@@ -2024,6 +2043,172 @@ fn set_sleep_paused(paused: bool) {
     SLEEP_PAUSED.store(paused, Ordering::Relaxed);
 }
 
+// Self-restart after sustained root-document isolation. The stuck
+// zero-gossip-neighbors state (4919, 2026-10-24: 15h isolated after a
+// clamshell sleep, 385 in-process leave-and-reimports changed nothing) has
+// only ever been cleared by a fresh process, and launchd/systemd only
+// restart a process that exits. So once the root document has had zero
+// neighbors for SELF_RESTART_BASE_ISOLATION * 2^n (n = consecutive
+// self-restarts so far, persisted in DATA_DIR, capped at
+// SELF_RESTART_MAX_ISOLATION) and presence's own forced reactivation has
+// already been tried, the host shuts down and exits non-zero. Never while
+// asleep (presence is paused then, and pausing clears the isolation clock),
+// never without a supervisor that will actually respawn it, and never
+// without a connected home relay - an offline node gains nothing from
+// restarting. The backoff keeps a node that's genuinely alone from churning.
+const SELF_RESTART_ENV: &str = "BOTTOM_UP_SELF_RESTART";
+const SELF_RESTART_STATE_FILE: &str = "self_restart_count";
+const SELF_RESTART_BASE_ISOLATION: Duration = Duration::from_secs(10 * 60);
+const SELF_RESTART_MAX_ISOLATION: Duration = Duration::from_secs(6 * 60 * 60);
+const SELF_RESTART_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct RootIsolation {
+    since: Option<Instant>,
+    forced_reactivations: u32,
+}
+
+static ROOT_ISOLATION: StdMutex<RootIsolation> = StdMutex::new(RootIsolation {
+    since: None,
+    forced_reactivations: 0,
+});
+static SELF_RESTART_COUNT: AtomicU32 = AtomicU32::new(0);
+static SELF_RESTART_STATE_PATH: OnceLock<PathBuf> = OnceLock::new();
+static SELF_RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn self_restart_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Who will respawn this process if it exits, or `None` if nothing will -
+/// in which case self-restart stays off. Detected rather than configured so
+/// a hand-started host (`XPC_SERVICE_NAME=0` from a terminal) can't kill
+/// itself for good, and existing installs need no new plist entry. Both
+/// supervisors leave the process parented to pid 1; the env checks narrow
+/// that to the installer's own launchd label or a systemd unit.
+/// `BOTTOM_UP_SELF_RESTART=0`/`1` overrides detection either way.
+fn self_restart_supervisor() -> Option<String> {
+    match std::env::var(SELF_RESTART_ENV).as_deref() {
+        Ok("0") => return None,
+        Ok("1") => return Some(format!("{SELF_RESTART_ENV}=1")),
+        _ => {}
+    }
+    if std::os::unix::process::parent_id() != 1 {
+        return None;
+    }
+    if let Ok(label) = std::env::var("XPC_SERVICE_NAME") {
+        if label.starts_with("engineering.chassis.") {
+            return Some(format!("launchd job {label}"));
+        }
+    }
+    if std::env::var_os("INVOCATION_ID").is_some_and(|id| !id.is_empty()) {
+        return Some("systemd unit".to_string());
+    }
+    None
+}
+
+async fn load_self_restart_state(data_dir: &Path) {
+    let path = data_dir.join(SELF_RESTART_STATE_FILE);
+    let count = tokio::fs::read_to_string(&path)
+        .await
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    SELF_RESTART_COUNT.store(count, Ordering::Relaxed);
+    let _ = SELF_RESTART_STATE_PATH.set(path);
+    match self_restart_supervisor() {
+        Some(supervisor) => println!(
+            "self-restart on sustained isolation: enabled ({supervisor}), {count} consecutive self-restart(s) so far, next after {}s isolated",
+            self_restart_isolation_threshold(count).as_secs()
+        ),
+        None => println!("self-restart on sustained isolation: disabled (no supervisor detected)"),
+    }
+}
+
+fn self_restart_isolation_threshold(count: u32) -> Duration {
+    SELF_RESTART_BASE_ISOLATION
+        .checked_mul(1u32.checked_shl(count).unwrap_or(u32::MAX))
+        .unwrap_or(SELF_RESTART_MAX_ISOLATION)
+        .min(SELF_RESTART_MAX_ISOLATION)
+}
+
+fn reset_root_isolation() {
+    let mut isolation = ROOT_ISOLATION.lock().expect("root isolation lock poisoned");
+    isolation.since = None;
+    isolation.forced_reactivations = 0;
+}
+
+/// Starts the isolation clock on the first empty observation; any neighbor
+/// at all clears it and the self-restart backoff along with it.
+fn note_root_neighbor_count(count: usize) {
+    if count == 0 {
+        ROOT_ISOLATION
+            .lock()
+            .expect("root isolation lock poisoned")
+            .since
+            .get_or_insert_with(Instant::now);
+        return;
+    }
+    reset_root_isolation();
+    if SELF_RESTART_COUNT.swap(0, Ordering::Relaxed) > 0 {
+        if let Some(path) = SELF_RESTART_STATE_PATH.get() {
+            let _ = std::fs::remove_file(path);
+        }
+        println!("self-restart: root document has gossip neighbors again, backoff reset");
+    }
+}
+
+fn note_forced_root_reactivation() {
+    ROOT_ISOLATION
+        .lock()
+        .expect("root isolation lock poisoned")
+        .forced_reactivations += 1;
+}
+
+fn self_restart_reason(endpoint: &Endpoint) -> Option<String> {
+    let (isolated_for, forced_reactivations) = {
+        let isolation = ROOT_ISOLATION.lock().expect("root isolation lock poisoned");
+        (isolation.since?.elapsed(), isolation.forced_reactivations)
+    };
+    let count = SELF_RESTART_COUNT.load(Ordering::Relaxed);
+    let threshold = self_restart_isolation_threshold(count);
+    if isolated_for < threshold || forced_reactivations == 0 {
+        return None;
+    }
+    let supervisor = self_restart_supervisor()?;
+    if !endpoint
+        .home_relay_status()
+        .get()
+        .iter()
+        .any(|status| status.is_connected())
+    {
+        eprintln!(
+            "self-restart: root document isolated for {}s, but no home relay is connected (probably offline) - not restarting",
+            isolated_for.as_secs()
+        );
+        return None;
+    }
+    Some(format!(
+        "root document had zero gossip neighbors for {}s (threshold {}s) despite {forced_reactivations} forced reactivation(s); home relay connected; supervisor: {supervisor}",
+        isolated_for.as_secs(),
+        threshold.as_secs()
+    ))
+}
+
+/// Records the restart for the next process's backoff, then wakes the host's
+/// accept loop, which shuts down and returns an error from `main` (exit 1).
+async fn request_self_restart(reason: String) {
+    let count = SELF_RESTART_COUNT.load(Ordering::Relaxed).saturating_add(1);
+    if let Some(path) = SELF_RESTART_STATE_PATH.get() {
+        if let Err(error) = tokio::fs::write(path, count.to_string()).await {
+            eprintln!("self-restart: failed to record restart count: {error:?}");
+        }
+    }
+    eprintln!("self-restart #{count}: {reason} - shutting down for the supervisor to restart this process");
+    SELF_RESTART_REQUESTED.store(true, Ordering::Relaxed);
+    self_restart_notify().notify_one();
+}
+
 /// Ensures `namespace` has a live-sync task running, spawning one from its
 /// known ticket if it doesn't, and always records this as fresh activity
 /// (resetting the idle clock) whether or not a spawn was needed. A no-op for
@@ -2249,6 +2434,7 @@ fn resume_all_namespaces(
 /// exit, which is fine - it isn't a case worth adding a timeout deep inside
 /// presence's merge loop just to serve this one caller.
 async fn pause_presence() {
+    reset_root_isolation();
     let handle = presence_task()
         .lock()
         .expect("presence task lock poisoned")
@@ -2973,6 +3159,11 @@ async fn run_presence_once(
                 eprintln!(
                     "presence found zero gossip neighbors for root document {root_namespace} ({empty_neighbor_ticks} consecutive tick(s))"
                 );
+                note_root_neighbor_count(0);
+                if let Some(reason) = self_restart_reason(endpoint) {
+                    request_self_restart(reason).await;
+                    return Ok(());
+                }
                 if empty_neighbor_ticks >= 2 {
                     eprintln!(
                         "root document {root_namespace} gossip actor diagnostics: {:?}",
@@ -2981,6 +3172,7 @@ async fn run_presence_once(
                     eprintln!(
                         "root document {root_namespace} has had zero gossip neighbors for {empty_neighbor_ticks} consecutive ticks - forcing leave and reimport"
                     );
+                    note_forced_root_reactivation();
                     if let Err(error) = root_doc.leave().await {
                         eprintln!(
                             "root document leave failed during forced reactivation: {error:?}"
@@ -3016,7 +3208,10 @@ async fn run_presence_once(
                     );
                 }
             }
-            Ok(_) => empty_neighbor_ticks = 0,
+            Ok(neighbors) => {
+                empty_neighbor_ticks = 0;
+                note_root_neighbor_count(neighbors.len());
+            }
             Err(error) => {
                 eprintln!("presence neighbor check failed for root document: {error:?}");
             }
@@ -5072,6 +5267,7 @@ async fn serve_empty_host_until_ctrl_c(
                 result.context("waiting for Ctrl-C")?;
                 break;
             }
+            () = self_restart_notify().notified() => break,
         }
     }
     Ok(())
@@ -11464,8 +11660,20 @@ async fn start_iroh_services_client(
         return Ok(None);
     };
 
-    println!("waiting for Iroh endpoint to report online before starting iroh-services client");
-    endpoint.online().await;
+    println!(
+        "waiting up to {}s for Iroh endpoint to report online before starting iroh-services client",
+        IROH_SERVICES_ONLINE_TIMEOUT.as_secs()
+    );
+    if timeout(IROH_SERVICES_ONLINE_TIMEOUT, endpoint.online())
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "iroh-services relay not reachable after {}s - continuing without the iroh-services client",
+            IROH_SERVICES_ONLINE_TIMEOUT.as_secs()
+        );
+        return Ok(None);
+    }
 
     let client = iroh_services::Client::builder(endpoint)
         .api_secret_from_str(&key)?
@@ -11518,10 +11726,58 @@ async fn bind_endpoint_with_services(
         .await
         .context("binding Iroh endpoint with iroh-services preset")?;
 
-    println!("waiting for Iroh endpoint to report online before starting iroh-services client");
-    endpoint.online().await;
+    println!(
+        "waiting up to {}s for Iroh endpoint to report online before starting iroh-services client",
+        IROH_SERVICES_ONLINE_TIMEOUT.as_secs()
+    );
+    if timeout(IROH_SERVICES_ONLINE_TIMEOUT, endpoint.online())
+        .await
+        .is_err()
+    {
+        // Unbounded before 2026-10-26: with the relay unreachable, startup
+        // never got as far as binding the HTTP port. Keep the same endpoint
+        // (and its authenticated relay, which the fleet's peers home on -
+        // falling back to N0 here would leave them unreachable) and let the
+        // client come up whenever the relay does.
+        eprintln!(
+            "iroh-services relay not reachable after {}s - continuing startup; the iroh-services client will start in the background once it is",
+            IROH_SERVICES_ONLINE_TIMEOUT.as_secs()
+        );
+        let background_endpoint = endpoint.clone();
+        let endpoint_name = endpoint_name.to_string();
+        tokio::spawn(async move {
+            background_endpoint.online().await;
+            let services =
+                match start_services_preset_client(preset, &background_endpoint, &endpoint_name)
+                    .await
+                {
+                    Ok(services) => services,
+                    Err(error) => {
+                        eprintln!("background iroh-services client startup failed: {error:?}");
+                        return;
+                    }
+                };
+            if let Err(error) = setup_net_diagnostics(Some(&services)).await {
+                eprintln!("setting up iroh-services net diagnostics failed: {error:?}");
+            }
+            // Hold the client for the life of the process, as the
+            // foreground path's caller does.
+            let _services = services;
+            std::future::pending::<()>().await;
+        });
+        return Ok((endpoint, None));
+    }
+    let services = start_services_preset_client(preset, &endpoint, endpoint_name).await?;
+    Ok((endpoint, Some(services)))
+}
+
+async fn start_services_preset_client(
+    preset: iroh_services::IrohServicesPreset,
+    endpoint: &Endpoint,
+    endpoint_name: &str,
+) -> Result<IrohServicesHandle> {
     let client = preset
-        .client_builder(&endpoint)
+        .client_builder(endpoint)
         .name(endpoint_name)?
         .build()
         .await
@@ -11531,7 +11787,7 @@ async fn bind_endpoint_with_services(
         .await
         .context("pinging iroh-services after client startup")?;
     println!("iroh-services metrics client started as {endpoint_name}");
-    Ok((endpoint, Some((client, preset))))
+    Ok((client, preset))
 }
 
 /// Grants iroh-services' own platform endpoint (derived from the API
