@@ -5773,6 +5773,28 @@ struct CreateAppSession {
     /// `Date` constructor does the arithmetic, not a new chrono/time dep.
     created_at: Option<String>,
     timeout_at: Option<String>,
+    /// When the /create-app page last polled this session's status - the
+    /// dead-man switch behind `create_app_page_gone`.
+    #[serde(skip)]
+    last_client_poll: Instant,
+}
+
+/// How long the /create-app page may go without polling before chassis
+/// stops the sandbox on its own. The page polls every 3s; Chrome throttles
+/// a long-hidden tab's timers to about once a minute, hence the margin.
+const CREATE_APP_PAGE_GONE_AFTER: Duration = Duration::from_secs(180);
+
+/// The page's pagehide beacon is the fast path for stopping a session when
+/// its tab goes away, but a beacon can be lost (a crashed browser, a
+/// machine that slept, a confirmed-live orphan on 4950 whose stop never
+/// arrived), and a running sandbox bills until Tenki's own hard cutoff.
+fn create_app_page_gone(session: &Arc<StdMutex<CreateAppSession>>) -> bool {
+    session
+        .lock()
+        .expect("create-app session lock poisoned")
+        .last_client_poll
+        .elapsed()
+        > CREATE_APP_PAGE_GONE_AFTER
 }
 
 static CREATE_APP_SESSIONS: OnceLock<StdMutex<HashMap<String, Arc<StdMutex<CreateAppSession>>>>> =
@@ -5871,6 +5893,7 @@ fn start_create_app_session(
         budget_usd: None,
         created_at: None,
         timeout_at: None,
+        last_client_poll: Instant::now(),
     }));
     create_app_sessions()
         .lock()
@@ -5946,10 +5969,11 @@ fn create_app_status_json(session_id: &str) -> Result<Vec<u8>> {
     let session = sessions
         .get(session_id)
         .context("unknown create-app session id")?;
-    let snapshot = session
-        .lock()
-        .expect("create-app session lock poisoned")
-        .clone();
+    let snapshot = {
+        let mut session = session.lock().expect("create-app session lock poisoned");
+        session.last_client_poll = Instant::now();
+        session.clone()
+    };
     serde_json::to_vec(&snapshot).context("encoding create-app status")
 }
 
@@ -6183,6 +6207,10 @@ async fn run_create_app_session_inner(
             }
             _ = tokio::time::sleep(config.poll_interval) => {}
         }
+        if create_app_page_gone(session) {
+            update_create_app_session(session, |s| s.status = CreateAppStatus::Stopped);
+            anyhow::bail!("the /create-app page stopped checking in (closed without a stop request)");
+        }
     }
 
     let exposed = tenki_call(
@@ -6235,6 +6263,10 @@ async fn run_create_app_session_inner(
                 anyhow::bail!("stopped by user");
             }
             _ = tokio::time::sleep(config.poll_interval) => {}
+        }
+        if create_app_page_gone(session) {
+            update_create_app_session(session, |s| s.status = CreateAppStatus::Stopped);
+            anyhow::bail!("the /create-app page stopped checking in (closed without a stop request)");
         }
 
         let response = match http.get(format!("{preview_url}/status")).send().await {
@@ -10460,6 +10492,7 @@ async fn handle_empty_host_request(
             // browser tab's pagehide) has no way to see a response and no
             // need for one - stopping an already-finished session is not
             // an error, so this always just returns 200.
+            println!("create-app session {session_id}: stop requested");
             request_create_app_stop(session_id);
             return write_async_http_response(&mut stream, "200 OK", "application/json", b"{}")
                 .await;
