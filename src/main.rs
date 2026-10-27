@@ -5661,8 +5661,19 @@ async fn handle_tenki_proxy_request(
     };
     let caller = verify_tenki_proxy_request(&envelope, method, &whitelist)?;
     println!("{} tenki proxy: forwarding {method} for {caller}", unix_now_ms());
-    let inner_body: serde_json::Value =
+    let mut inner_body: serde_json::Value =
         serde_json::from_str(&envelope.body).context("parsing tenki proxy inner body")?;
+    // A caller can claim anything about itself; the verified signer can't.
+    if method == "CreateSession" {
+        if let Some(body) = inner_body.as_object_mut() {
+            let metadata = body
+                .entry("metadata")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(metadata) = metadata.as_object_mut() {
+                metadata.insert("chassis_endpoint".to_string(), caller.to_string().into());
+            }
+        }
+    }
     let http = tenki_http_client();
     let auth = TenkiAuth::Direct {
         api_key: api_key.clone(),
@@ -6083,6 +6094,7 @@ async fn run_create_app_session(
     // bakes in the literal placeholder "secrets://CLAUDE_KEY", and
     // secret_policies below is what lets this session's own outbound call
     // to api.anthropic.com get the real value substituted in.
+    let endpoint_hex = endpoint.id().to_string();
     let create_body = serde_json::json!({
         "owner_id": owner_id,
         "owner_type": "USER",
@@ -6092,6 +6104,16 @@ async fn run_create_app_session(
         "allow_outbound": true,
         "registry_ref": registry_ref,
         "secret_policies": [CLAUDE_SECRET_POLICY],
+        // So a sandbox left running can be traced to the chassis and the
+        // create-app session that started it (ListSessions shows all three;
+        // tags are filterable). The Tenki proxy overwrites chassis_endpoint
+        // with the caller it actually verified.
+        "name": format!("create-app-{}-{session_id}", &endpoint_hex[..8]),
+        "tags": ["create-app", format!("chassis-{}", &endpoint_hex[..8])],
+        "metadata": {
+            "chassis_endpoint": endpoint_hex,
+            "chassis_session": session_id,
+        },
         "env": {
             "BUDGET_USD": config.budget_usd.to_string(),
             "MODEL": config.model,
