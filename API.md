@@ -121,6 +121,49 @@ ship alongside the site's own files - prefer them over hand-writing either
 feature. They aren't part of chassis itself, so if you're building outside
 that sandbox, the raw patterns above are what you have.
 
+## Per-app origins and the chassis wallet
+
+On a local install (`BOTTOM_UP_APP_ORIGINS=1`, which the installer sets),
+each app is served on its own browser origin,
+`http://<label>.localhost:<port>/`, at the same paths as before
+(`/<name>/...`, `/documents/<ns>/...`). The label is the app's name as a
+DNS label (`nobody.news` becomes `nobody-news`). Browsers resolve
+`*.localhost` to loopback by themselves. Consequences for an app:
+
+- **Storage is per app.** localStorage, cookies and IndexedDB are
+  this app's alone. Data an app saved before this was on
+  `127.0.0.1:<port>` and stays there, so the app doesn't see it on its
+  new origin.
+- **Navigations get redirected, fetches don't.** A link to another
+  app's page goes to that app's origin. Fetching another namespace's
+  `/documents/<ns>/...` data from your own origin keeps working.
+- **Admin routes are landing-page only.** POSTs to `/apps`,
+  `/apps/<name>/delete`, `/imports/<ns>/delete` and `/create-app/...`
+  are refused from app origins. Any POST carrying a non-local `Origin`
+  is refused.
+
+**Chassis wallet.** Instead of a browser extension, an app can ask
+chassis's own wallet to pay one of its `pricing/<item-id>` entries:
+`POST wallet/pay/<item-id>` from the app's own origin. Then open the
+returned `approve_url` in a popup (synchronously in the click handler,
+for Safari) and poll `status_path`. The user approves on
+`http://wallet.localhost:<port>/`, a separate origin the app can't
+script or frame. The first time, they also allow the app to request
+payments at all. Chassis builds, signs and submits the payment, then
+verifies and redeems it through the same code as
+`/payment/verify/stellar`, so the receipt is identical.
+
+- **How it pays:** with XLM, converted on Stellar's exchange so the
+  destination receives exactly the priced USDC.
+- **Keys:** a 24-word BIP-39 phrase on SEP-0005's path, so the same
+  words open the same account in Freighter.
+- **Where it's stored:** sealed in DATA_DIR under a key in the macOS
+  Keychain.
+
+`payment-widget.js` already does all of this and offers it first when
+available. It's Stellar testnet only, and never active behind a reverse
+proxy.
+
 ## Known gotchas
 
 - **Relative asset paths need a real `pathPrefix()`, not "drop the last
@@ -186,6 +229,9 @@ if registered under a name, `/<name>/<path>`:
 | GET/HEAD | `/<bare-asset-name>` | Any other single-segment asset from `app.collection` (`.css`, `.js`, images, etc.) |
 | POST | `/payment/verify/stellar/<item-id>` | Verify a Stellar USDC payment against this namespace's own `pricing/<item-id>` entry - never the caller's claimed destination/amount |
 | POST | `/payment/verify/evm/<item-id>` | Verify an EVM USDC payment against this namespace's own `pricing/<item-id>` entry - never the caller's claimed destination/amount |
+| GET | `/wallet/available` | Whether the chassis wallet can pay for this app: `{available, wallet_origin?}`. Answers only on the app's own origin (per-app origins on) |
+| POST | `/wallet/pay/<item-id>` | Ask the chassis wallet to pay this app's own `pricing/<item-id>` (Stellar destination required). Must carry the app's own `Origin`. Returns `{request_id, approve_url, status_path}`; the user approves at `approve_url` |
+| GET | `/wallet/requests/<id>` | That pay request's state: `pending`, `processing`, `paid` (with `receipt`, same shape as `/payment/verify`), `rejected` or `failed` (with `error`) |
 | GET/HEAD | `/pricing` | Copy-paste-free form for setting `pricing/<item-id>` - same `/blob`+`/doc` writes as the pattern above, served regardless of write access (shows a read-only message if this sidecar lacks it) |
 
 For why each of these routes is shaped the way it is, and the history of

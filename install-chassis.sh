@@ -131,6 +131,10 @@ PLIST_ENV_DEFAULTS=(
   # src/main.rs). Without it, a sleep/wake can leave the sidecar stuck at
   # zero gossip neighbors until restarted - hit live on 4919 2026-10-24.
   "BOTTOM_UP_SLEEP_AWARE_SYNC=1"
+  # Serve each app on its own http://<app>.localhost:<port> origin, and
+  # enable the chassis wallet at http://wallet.localhost:<port>/ (see
+  # "Per-app browser origins" in src/main.rs). Local installs only.
+  "BOTTOM_UP_APP_ORIGINS=1"
 )
 
 ensure_plist_env() {
@@ -393,6 +397,8 @@ cat > "$PLIST" <<PLIST_EOF
         <key>BOTTOM_UP_TENKI_PROXY_URL</key>
         <string>$TENKI_PROXY_URL</string>
         <key>BOTTOM_UP_SLEEP_AWARE_SYNC</key>
+        <string>1</string>
+        <key>BOTTOM_UP_APP_ORIGINS</key>
         <string>1</string>
     </dict>
     <key>RunAtLoad</key>
