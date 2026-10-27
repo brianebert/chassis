@@ -8620,14 +8620,16 @@ async function poll(id) {
 // permission covered all of them at once. Browsers resolve any
 // `*.localhost` name to loopback on their own (no DNS, no certificates, and
 // still a secure context), so with BOTTOM_UP_APP_ORIGINS=1 each app is
-// served at http://<label>.localhost:<port>/ - the SAME paths as before
-// (/<name>/..., /documents/<ns>/...), so no app's own pathPrefix() logic
-// changes. What changes:
+// served at the root of http://<label>.localhost:<port>/. What changes:
 //
-// - Top-level navigations to an app page on any other host are redirected
-//   to that app's own origin. Fetches are never redirected: apps read other
-//   namespaces' documents (tss reads the root registry, chat reads each
-//   topic's document) and data access stays capability-based, as before.
+// - On its own origin, an app's namespace-scoped routes are at `/`, so an
+//   app that derives its API prefix from location.pathname gets '' and
+//   works unchanged. The old prefixed paths still answer for fetches.
+// - Top-level navigations to an app page (`/<name>/x`, `/documents/<ns>/x`,
+//   on any host) are redirected to `/x` on that app's own origin. Fetches
+//   are never redirected: apps read other namespaces' documents (tss reads
+//   the root registry, chat reads each topic's document) and data access
+//   stays capability-based, as before.
 // - POSTs carrying a foreign Origin are refused, and the landing page's
 //   admin routes refuse POSTs from any app origin.
 // - The browser-set Origin header is now an unforgeable app identity, which
@@ -8868,28 +8870,58 @@ fn app_origin_labels(info: &ProviderInfo) -> HashMap<String, String> {
     labels
 }
 
-fn route_namespace_for_path(info: &ProviderInfo, path: &str) -> Option<String> {
-    if let Some((namespace, _)) = document_route_path(path) {
-        return Some(namespace.to_string());
-    }
-    let (name, _) = top_level_named_path(path)?;
-    resolve_document_name(info, &percent_decode_form(name).ok()?).ok()
+/// The namespace whose own origin this request is on, if it's on one.
+fn app_origin_namespace(info: &ProviderInfo, local: &LocalRequest) -> Option<String> {
+    let LocalOrigin::App(label) = &local.kind else {
+        return None;
+    };
+    app_origin_labels(info)
+        .into_iter()
+        .find_map(|(namespace, candidate)| (&candidate == label).then_some(namespace))
 }
 
-/// Where a top-level navigation should go instead, if it isn't already on
-/// the origin that owns `path`.
-fn app_origin_redirect(info: &ProviderInfo, local: &LocalRequest, path: &str, raw_target: &str) -> Option<String> {
-    match route_namespace_for_path(info, path) {
-        Some(namespace) => {
-            let label = app_origin_labels(info).remove(&namespace)?;
-            (local.kind != LocalOrigin::App(label.clone()))
-                .then(|| format!("{}{raw_target}", app_origin_url(&label, &local.port)))
-        }
-        // The landing page and create-app are admin pages: keep them off
-        // app origins.
-        None => (matches!(local.kind, LocalOrigin::App(_)) && (path == "/" || path == "/create-app"))
-            .then(|| format!("http://127.0.0.1{}{raw_target}", local.port)),
+/// A path that names its app explicitly - `/documents/<ns>/...` or
+/// `/<name>/...` - split into (namespace, suffix). On an app's own origin
+/// the app lives at `/`, so a single-segment path there (`/chat.js`) is
+/// that app's own asset, never another app that happens to be named
+/// `chat.js`: the named form needs its trailing slash to count.
+fn explicit_app_route(info: &ProviderInfo, path: &str, on_app_origin: bool) -> Option<(String, String)> {
+    if let Some((namespace, suffix)) = document_route_path(path) {
+        return Some((namespace.to_string(), suffix.to_string()));
     }
+    if on_app_origin && !path[1..].contains('/') {
+        return None;
+    }
+    let (name, suffix) = top_level_named_path(path)?;
+    // The raw request path is still percent-encoded here (e.g. a space in
+    // a create-app-assigned name becomes %20) while registered names in
+    // `ProviderInfo` are plain decoded text - decode before matching, or
+    // any name with a space or other reserved character (previously
+    // impossible; now routine since create-app lets a user type an
+    // arbitrary name) 404s even though the app exists and its own href
+    // already points here. `percent_decode_form`'s `+`-means-space rule is
+    // technically form/query semantics, not path semantics, but no browser
+    // encodes a literal `+` in a path as bare `+`, so this is safe in
+    // practice without a separate path-decoder.
+    let namespace = resolve_document_name(info, &percent_decode_form(name).ok()?).ok()?;
+    Some((namespace, suffix.to_string()))
+}
+
+/// Where a top-level navigation should go instead. An app lives at the
+/// root of its own origin, so its old prefixed URLs (`/<name>/x`,
+/// `/documents/<ns>/x`) go to `/x` there - from any host, its own included.
+fn app_origin_redirect(info: &ProviderInfo, local: &LocalRequest, path: &str, raw_target: &str) -> Option<String> {
+    let query = raw_target.split_once('?').map(|(_, query)| format!("?{query}")).unwrap_or_default();
+    let own_namespace = app_origin_namespace(info, local);
+    if let Some((namespace, suffix)) = explicit_app_route(info, path, own_namespace.is_some()) {
+        let label = app_origin_labels(info).remove(&namespace)?;
+        return Some(format!("{}{suffix}{query}", app_origin_url(&label, &local.port)));
+    }
+    // The landing page and create-app are admin pages: keep them off app
+    // origins. (`/` on an app's own origin is that app.)
+    let admin_page = path == "/create-app" || (path == "/" && own_namespace.is_none());
+    (matches!(local.kind, LocalOrigin::App(_)) && admin_page)
+        .then(|| format!("http://127.0.0.1{}{raw_target}", local.port))
 }
 
 async fn write_async_http_redirect(stream: &mut tokio::net::TcpStream, location: &str) -> Result<()> {
@@ -9893,6 +9925,12 @@ async fn handle_empty_host_request(
             }
         }
     }
+    // Which app's own origin this is, if any. The fixed routes below still
+    // win on an app origin (/stats.json, /payment/networks, chat's
+    // topic-minting POST /doc, ...) - except `/`, which is the app itself.
+    let app_namespace = local
+        .as_ref()
+        .and_then(|local| app_origin_namespace(&provider_snapshot(&provider), local));
 
     if (method == "GET" || method == "HEAD") && path == "/stats.json" {
         let body =
@@ -10118,7 +10156,7 @@ async fn handle_empty_host_request(
         }
     }
 
-    if (method == "GET" || method == "HEAD") && path == "/" {
+    if (method == "GET" || method == "HEAD") && path == "/" && app_namespace.is_none() {
         let info = provider_snapshot(&provider);
         let body = landing_page(&info, &store, &docs, root_namespace).await;
         return write_async_http_response(
@@ -10270,30 +10308,15 @@ async fn handle_empty_host_request(
     }
 
     let info = provider_snapshot(&provider);
-    // Every app is reachable two ways: by its stable namespace hash
+    // Every app is reachable by its stable namespace hash
     // (/documents/<namespace>/...), or - if it's registered under a name -
-    // directly at /<name>/..., served with no redirect hop. This is how
-    // /tss/ has always worked; it's just not a special case of "tss"
-    // specifically anymore, any named app gets it for free.
-    let resolved = document_route_path(&path)
-        .map(|(namespace, suffix)| (namespace.to_string(), suffix))
-        .or_else(|| {
-            let (name, suffix) = top_level_named_path(&path)?;
-            // The raw request path is still percent-encoded here (e.g. a
-            // space in a create-app-assigned name becomes %20) while
-            // registered names in `ProviderInfo` are plain decoded text -
-            // decode before matching, or any name with a space or other
-            // reserved character (previously impossible; now routine since
-            // create-app lets a user type an arbitrary name) 404s even
-            // though the app exists and its own href already points here.
-            // `percent_decode_form`'s `+`-means-space rule is technically
-            // form/query semantics, not path semantics, but no browser
-            // encodes a literal `+` in a path as bare `+`, so this is safe
-            // in practice without a separate path-decoder.
-            let name = percent_decode_form(name).ok()?;
-            let namespace = resolve_document_name(&info, &name).ok()?;
-            Some((namespace, suffix))
-        });
+    // directly at /<name>/..., served with no redirect hop. On an app's own
+    // origin it is ALSO at the root: any path not naming an app explicitly
+    // is that app's own (`/` is its index, `/doc?prefix=` lists its own
+    // document), which is what lets an app that computes its API prefix
+    // from location.pathname work unchanged at `/`.
+    let resolved = explicit_app_route(&info, &path, app_namespace.is_some())
+        .or_else(|| app_namespace.clone().map(|namespace| (namespace, path.clone())));
     let Some((route_namespace, document_path)) = resolved else {
         return write_async_http_response(
             &mut stream,
@@ -10304,6 +10327,7 @@ async fn handle_empty_host_request(
         .await;
     };
     let route_namespace = route_namespace.as_str();
+    let document_path = document_path.as_str();
     // Navigate-triggered sync: every namespace-scoped route passes through
     // here, so this is the one place that needs to both mark the namespace
     // as recently requested and reactivate its live-sync task if the idle

@@ -124,11 +124,22 @@ that sandbox, the raw patterns above are what you have.
 ## Per-app origins and the chassis wallet
 
 On a local install (`BOTTOM_UP_APP_ORIGINS=1`, which the installer sets),
-each app is served on its own browser origin,
-`http://<label>.localhost:<port>/`, at the same paths as before
-(`/<name>/...`, `/documents/<ns>/...`). The label is the app's name as a
-DNS label (`nobody.news` becomes `nobody-news`). Browsers resolve
+each app is served at the root of its own browser origin,
+`http://<label>.localhost:<port>/`. The label is the app's name as a DNS
+label (`nobody.news` becomes `nobody-news`). Browsers resolve
 `*.localhost` to loopback by themselves. Consequences for an app:
+
+- **Its own routes are at the root.** On its own origin, `/` is its
+  `index.html`. Any path that doesn't name an app explicitly is that
+  app's own namespace-scoped route, so `/doc?prefix=` lists its own
+  document and `/wallet/available` is its own.
+- **Some fixed routes keep their meaning on every origin:**
+  `/payment/networks`, `/stats.json`, `/root-namespace`,
+  `/stats-chart.html`, and `POST /doc` (minting or importing a
+  document).
+- **Old prefixed paths still work.** `/<name>/...` and
+  `/documents/<ns>/...` still answer for fetches. A navigation to them
+  redirects to the root form on the app's own origin.
 
 - **Storage is per app.** localStorage, cookies and IndexedDB are
   this app's alone. Data an app saved before this was on
