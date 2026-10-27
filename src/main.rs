@@ -7318,9 +7318,11 @@ struct PaymentNetworkOption {
 struct PaymentOptionsResponse {
     price_usd: u64,
     networks: Vec<PaymentNetworkOption>,
+    /// This chassis's own wallet can pay (see `handle_create_app_wallet`).
+    chassis_wallet: bool,
 }
 
-fn handle_payment_options() -> Result<Vec<u8>> {
+fn handle_payment_options(chassis_wallet: bool) -> Result<Vec<u8>> {
     let mut networks = vec![PaymentNetworkOption {
         key: "stellar-testnet",
         chain: "stellar",
@@ -7346,6 +7348,7 @@ fn handle_payment_options() -> Result<Vec<u8>> {
     serde_json::to_vec(&PaymentOptionsResponse {
         price_usd: CREATE_APP_PRICE_USD_WHOLE,
         networks,
+        chassis_wallet,
     })
     .context("encoding payment options")
 }
@@ -7385,23 +7388,9 @@ struct EvmPaymentRequest {
     tx_hash: String,
 }
 
-/// Submits a user-signed Stellar payment transaction to Horizon and, only
-/// once Horizon itself confirms it actually succeeded, independently checks
-/// Horizon's own decoded operation list (not the client's claim) for a
-/// `payment` operation of at least `min_amount` of `asset_code`/
-/// `asset_issuer` to `destination`. Returns the confirmed transaction hash.
-/// Shared by /create-app's fixed-destination flow below and the generic
-/// payment-widget flow further down, which supplies its own destination/
-/// amount instead of `STELLAR_PAYMENT_DESTINATION`/`CREATE_APP_PRICE_USD_WHOLE`.
-async fn verify_stellar_payment(
-    destination: &str,
-    asset_code: &str,
-    asset_issuer: &str,
-    min_amount: f64,
-    xdr: &str,
-) -> Result<String> {
-    let http = reqwest::Client::new();
-
+/// Submits a signed transaction to Horizon and waits for its result.
+/// Returns the hash only if Horizon says the transaction succeeded.
+async fn submit_stellar_transaction(http: &reqwest::Client, xdr: &str) -> Result<String> {
     let submit_url = format!("{}/transactions", STELLAR_TESTNET.horizon_base);
     let response = http
         .post(&submit_url)
@@ -7418,11 +7407,30 @@ async fn verify_stellar_payment(
     if parsed.get("successful").and_then(|v| v.as_bool()) != Some(true) {
         anyhow::bail!("Stellar transaction did not succeed: {body_text}");
     }
-    let hash = parsed
+    Ok(parsed
         .get("hash")
         .and_then(|v| v.as_str())
         .context("Horizon response missing transaction hash")?
-        .to_string();
+        .to_string())
+}
+
+/// Submits a user-signed Stellar payment transaction to Horizon and, only
+/// once Horizon itself confirms it actually succeeded, independently checks
+/// Horizon's own decoded operation list (not the client's claim) for a
+/// `payment` operation of at least `min_amount` of `asset_code`/
+/// `asset_issuer` to `destination`. Returns the confirmed transaction hash.
+/// Shared by /create-app's fixed-destination flow below and the generic
+/// payment-widget flow further down, which supplies its own destination/
+/// amount instead of `STELLAR_PAYMENT_DESTINATION`/`CREATE_APP_PRICE_USD_WHOLE`.
+async fn verify_stellar_payment(
+    destination: &str,
+    asset_code: &str,
+    asset_issuer: &str,
+    min_amount: f64,
+    xdr: &str,
+) -> Result<String> {
+    let http = reqwest::Client::new();
+    let hash = submit_stellar_transaction(&http, xdr).await?;
 
     let ops_url = format!(
         "{}/transactions/{hash}/operations",
@@ -7528,6 +7536,96 @@ async fn handle_stellar_payment(
 
     serde_json::to_vec(&CreateAppStartResponse { session_id })
         .context("encoding create-app response")
+}
+
+/// `POST /create-app/pay/wallet` asks the chassis wallet to pay for one
+/// app-creation session; `POST /create-app/pay/wallet/<id>` reports that
+/// request's state and, the first time it's seen paid, starts the sandbox.
+/// Unlike the external-wallet flows above, the sandbox starts only after
+/// the payment is verified: the wallet already waits for Horizon's result
+/// before marking the request paid, so there's nothing left to overlap.
+#[allow(clippy::too_many_arguments)]
+fn handle_create_app_wallet(
+    store: FsStore,
+    endpoint: Endpoint,
+    docs: Docs,
+    gossip: Gossip,
+    presence_peers: SharedPresencePeers,
+    provider: SharedProviderInfo,
+    local: &LocalRequest,
+    headers: &RequestHeaders,
+    rest: &str,
+) -> (&'static str, Vec<u8>) {
+    // Same-origin only: the landing page's own origin, which no app can
+    // script under per-app origins.
+    let Some(origin) = headers
+        .origin
+        .clone()
+        .filter(|origin| origin_header_kind(origin, &local.port) == Some(LocalOrigin::Bare))
+    else {
+        return json_error("403 Forbidden", "create-app wallet requests must come from the /create-app page itself");
+    };
+    if rest.is_empty() {
+        if std::env::var_os(TENKI_PROXY_ONLY_ENV).is_some() {
+            return json_error("400 Bad Request", "create-app is not available directly on this host");
+        }
+        // Fail before the user pays, not after.
+        if let Err(error) = load_tenki_config(&endpoint) {
+            return json_error("400 Bad Request", format!("create-app is not configured here: {error:#}"));
+        }
+        let id = match wallet::generate_entropy() {
+            Ok(bytes) => hex::encode(&bytes[..16]),
+            Err(error) => return json_error("500 Internal Server Error", format!("{error:#}")),
+        };
+        wallet_requests().insert(
+            id.clone(),
+            WalletPayRequest {
+                namespace: String::new(),
+                app_name: "Create Yours".to_string(),
+                app_origin: origin,
+                item_id: "create-app".to_string(),
+                description: Some("One app-building session in a Tenki sandbox.".to_string()),
+                amount_usd: CREATE_APP_PRICE_USD_WHOLE as f64,
+                destination: STELLAR_PAYMENT_DESTINATION.to_string(),
+                created: Instant::now(),
+                state: WalletRequestState::Pending,
+                create_app: true,
+                create_app_session: None,
+            },
+        );
+        return (
+            "200 OK",
+            json_body(serde_json::json!({
+                "request_id": id,
+                "approve_url": format!("{}/approve/{id}", wallet_origin_url(&local.port)),
+            })),
+        );
+    }
+    let Some(id) = rest.strip_prefix('/').filter(|id| !id.is_empty()) else {
+        return json_error("404 Not Found", "not found");
+    };
+    let mut requests = wallet_requests();
+    let Some(request) = requests.get_mut(id).filter(|request| request.create_app) else {
+        return json_error("404 Not Found", "no such pay request (they expire after 15 minutes)");
+    };
+    let mut value = serde_json::to_value(&request.state).unwrap_or_default();
+    if matches!(request.state, WalletRequestState::Paid { .. }) {
+        if request.create_app_session.is_none() {
+            // Under the requests lock, so two polls can't both start one.
+            match start_create_app_session(store, endpoint, docs, gossip, presence_peers, provider) {
+                Ok(session_id) => {
+                    mark_payment_confirmed(&session_id);
+                    request.create_app_session = Some(session_id);
+                }
+                Err(error) => {
+                    eprintln!("create-app session for paid wallet request {id} failed to start: {error:#}");
+                    value["error"] = format!("paid, but the sandbox failed to start: {error:#}").into();
+                }
+            }
+        }
+        value["session_id"] = request.create_app_session.clone().into();
+    }
+    ("200 OK", json_body(value))
 }
 
 /// Polls the given EVM network's own RPC for `tx_hash`'s receipt until it's
@@ -8328,6 +8426,13 @@ function populateTokens() {
   try {
     const r = await fetch(pathPrefix() + '/create-app/payment-options');
     paymentOptions = await r.json();
+    // This chassis's own wallet, when it has one, comes first: no browser
+    // extension needed.
+    if (paymentOptions.chassis_wallet) {
+      paymentOptions.networks.unshift({
+        key: 'chassis-wallet', chain: 'chassis-wallet', label: 'Chassis wallet (Stellar Testnet)', tokens: ['USDC'],
+      });
+    }
     networkSelect.innerHTML = '';
     for (const network of paymentOptions.networks) {
       const opt = document.createElement('option');
@@ -8336,13 +8441,59 @@ function populateTokens() {
       networkSelect.appendChild(opt);
     }
     populateTokens();
-    payButton.textContent = 'Connect wallet and pay $' + paymentOptions.price_usd;
+    updatePayButton();
     payButton.disabled = false;
   } catch (err) {
     setPayStatus('Could not load payment options - reload the page to try again.');
   }
 })();
-networkSelect.addEventListener('change', populateTokens);
+networkSelect.addEventListener('change', () => { populateTokens(); updatePayButton(); });
+
+function updatePayButton() {
+  payButton.textContent = (currentNetwork().chain === 'chassis-wallet' ? 'Pay $' : 'Connect wallet and pay $')
+    + paymentOptions.price_usd;
+}
+
+// The approval page lives on the wallet's own origin (wallet.localhost),
+// isolated from this page, so the outcome comes only from chassis itself.
+// Chassis starts the sandbox the first time it sees the request paid.
+async function payWithChassisWallet(popup) {
+  try {
+    setPayStatus('Asking your chassis wallet...');
+    const r = await fetch(pathPrefix() + '/create-app/pay/wallet', { method: 'POST' });
+    const request = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(request.error || r.statusText);
+    if (popup) {
+      popup.location.href = request.approve_url;
+      setPayStatus('Approve the payment in the chassis wallet window...');
+    } else {
+      payStatusEl.replaceChildren('Your browser blocked the wallet window. ',
+        Object.assign(document.createElement('a'), {
+          href: request.approve_url, target: 'chassis-wallet', textContent: 'Open it to approve the payment',
+        }));
+    }
+    const deadline = Date.now() + 15 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      const pr = await fetch(pathPrefix() + '/create-app/pay/wallet/' + request.request_id, { method: 'POST' });
+      const state = await pr.json().catch(() => ({}));
+      if (!pr.ok) throw new Error(state.error || pr.statusText);
+      if (state.status === 'processing') setPayStatus('Paying...');
+      if (state.status === 'paid') {
+        if (state.session_id) return state.session_id;
+        throw new Error(state.error || 'paid, but no sandbox was started');
+      }
+      if (state.status === 'rejected') throw new Error('you rejected it in the wallet');
+      if (state.status === 'failed') throw new Error(state.error);
+    }
+    throw new Error('the request expired before it was approved');
+  } catch (err) {
+    if (popup && !popup.closed) {
+      try { popup.close(); } catch (_) {}
+    }
+    throw err;
+  }
+}
 
 // Loaded from a CDN as real ES modules, not bundled - this page is a plain
 // static string with no build step. Stellar Wallets Kit (the multi-wallet
@@ -8470,7 +8621,11 @@ payButton.addEventListener('click', async () => {
   payButton.disabled = true;
   try {
     const network = currentNetwork();
-    const sessionId = network.chain === 'stellar' ? await payOnStellar(network) : await payOnEvm(network);
+    // Opened before any await, while the click still counts as a user
+    // gesture, or the browser blocks it.
+    const sessionId = network.chain === 'chassis-wallet'
+      ? await payWithChassisWallet(window.open('', 'chassis-wallet', 'popup,width=460,height=700'))
+      : network.chain === 'stellar' ? await payOnStellar(network) : await payOnEvm(network);
     enterSandboxUi(sessionId);
   } catch (err) {
     setPayStatus('Payment failed: ' + (err && err.message ? err.message : String(err)));
@@ -8657,6 +8812,9 @@ const WALLET_SLIPPAGE: f64 = 1.02;
 const WALLET_MAX_FEE_STROOPS: u32 = 10_000;
 const WALLET_TX_VALID_SECS: u64 = 180;
 const FRIENDBOT_URL: &str = "https://friendbot.stellar.org/?addr=";
+// Circle's own faucet; it sends testnet USDC only to accounts that already
+// trust USDC, which is why every new wallet adds that trustline.
+const USDC_FAUCET_URL: &str = "https://faucet.circle.com/";
 const WALLET_ORIGIN_SECURITY_HEADERS: &str = "content-security-policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nx-frame-options: DENY\r\ncross-origin-opener-policy: same-origin\r\nreferrer-policy: no-referrer\r\ncache-control: no-store\r\n";
 
 static APP_ORIGINS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -9114,6 +9272,11 @@ struct WalletPayRequest {
     destination: String,
     created: Instant,
     state: WalletRequestState,
+    /// Paying for /create-app itself rather than an app's pricing entry.
+    create_app: bool,
+    /// The sandbox session a paid /create-app request was redeemed for, so
+    /// one payment can only ever start one session.
+    create_app_session: Option<String>,
 }
 
 fn wallet_requests() -> std::sync::MutexGuard<'static, HashMap<String, WalletPayRequest>> {
@@ -9244,6 +9407,8 @@ async fn handle_app_wallet_request(
                 destination,
                 created: Instant::now(),
                 state: WalletRequestState::Pending,
+                create_app: false,
+                create_app_session: None,
             },
         );
         return (
@@ -9334,7 +9499,8 @@ async fn wallet_api(
                 return Ok(serde_json::json!({ "exists": false, "network": "stellar-testnet" }));
             }
             let account_id = wallet_account_id(&load_wallet_entropy(config).await?);
-            let balance = stellar_xlm_balance(&http, &account_id).await;
+            let account = stellar_account(&http, &account_id).await;
+            let ledger = account.as_ref().ok().and_then(Option::as_ref);
             let connected: Vec<serde_json::Value> = load_connected_apps(config)
                 .into_iter()
                 .map(|(namespace, app)| {
@@ -9345,29 +9511,31 @@ async fn wallet_api(
                 "exists": true,
                 "network": "stellar-testnet",
                 "account_id": account_id,
-                "funded": balance.as_ref().map(|b| b.is_some()).unwrap_or(false),
-                "xlm_balance": balance.ok().flatten(),
+                "funded": ledger.is_some(),
+                "xlm_balance": ledger.and_then(xlm_balance),
+                "usdc_balance": ledger.and_then(usdc_balance),
+                "usdc_issuer": STELLAR_TESTNET.usdc_issuer,
+                "usdc_faucet": USDC_FAUCET_URL,
                 "connected_apps": connected,
             }))
         }
         "create" | "restore" => {
-            let _guard = wallet_lock().lock().await;
-            if wallet_exists(config) {
-                anyhow::bail!("this chassis already has a wallet");
-            }
-            let entropy = if route == "create" {
-                wallet::generate_entropy()?
-            } else {
-                let phrase = request.get("phrase").and_then(|v| v.as_str()).unwrap_or_default();
-                wallet::entropy_from_phrase(phrase)?
+            let entropy = {
+                let _guard = wallet_lock().lock().await;
+                if wallet_exists(config) {
+                    anyhow::bail!("this chassis already has a wallet");
+                }
+                let entropy = if route == "create" {
+                    wallet::generate_entropy()?
+                } else {
+                    let phrase = request.get("phrase").and_then(|v| v.as_str()).unwrap_or_default();
+                    wallet::entropy_from_phrase(phrase)?
+                };
+                store_new_wallet(config, entropy).await?;
+                entropy
             };
-            store_new_wallet(config, entropy).await?;
-            let account_id = wallet_account_id(&entropy);
-            let funded = fund_wallet_if_new(&http, &account_id).await;
-            let mut response = serde_json::json!({ "account_id": account_id, "funded": funded.is_ok() });
-            if let Err(error) = funded {
-                response["fund_error"] = format!("{error:#}").into();
-            }
+            let mut response = serde_json::json!({ "account_id": wallet_account_id(&entropy) });
+            prepare_wallet_account(&http, &entropy, &mut response).await;
             if route == "create" {
                 // The only time the phrase leaves chassis unasked.
                 response["phrase"] = wallet::mnemonic_phrase(&entropy).into();
@@ -9378,9 +9546,13 @@ async fn wallet_api(
             "phrase": wallet::mnemonic_phrase(&load_wallet_entropy(config).await?),
         })),
         "fund" => {
-            let account_id = wallet_account_id(&load_wallet_entropy(config).await?);
-            fund_wallet_if_new(&http, &account_id).await?;
-            Ok(serde_json::json!({ "funded": true }))
+            let entropy = load_wallet_entropy(config).await?;
+            let mut response = serde_json::json!({});
+            prepare_wallet_account(&http, &entropy, &mut response).await;
+            if let Some(error) = response.get("fund_error").or_else(|| response.get("trust_error")) {
+                anyhow::bail!("{}", error.as_str().unwrap_or_default());
+            }
+            Ok(response)
         }
         "disconnect" => {
             let namespace = request.get("namespace").and_then(|v| v.as_str()).unwrap_or_default();
@@ -9399,10 +9571,17 @@ async fn wallet_api(
                 .get(id)
                 .cloned()
                 .context("no such pay request (they expire after 15 minutes)")?;
-            let connected = load_connected_apps(config).contains_key(&request_snapshot.namespace);
+            // /create-app is chassis's own page, not an app, so it needs no
+            // standing permission - only the per-payment approval.
+            let connected = request_snapshot.create_app
+                || load_connected_apps(config).contains_key(&request_snapshot.namespace);
             match action {
                 "" => {
-                    let quote = quote_xlm_for_usdc(&http, request_snapshot.amount_usd).await;
+                    let account = match load_wallet_entropy(config).await {
+                        Ok(entropy) => stellar_account(&http, &wallet_account_id(&entropy)).await.ok().flatten(),
+                        Err(_) => None,
+                    };
+                    let pays_with_usdc = account.as_ref().is_some_and(|a| usdc_covers(a, request_snapshot.amount_usd));
                     let mut value = serde_json::to_value(&request_snapshot.state)?;
                     value["request_id"] = id.into();
                     value["app_name"] = request_snapshot.app_name.clone().into();
@@ -9414,12 +9593,16 @@ async fn wallet_api(
                     value["destination"] = request_snapshot.destination.clone().into();
                     value["connected"] = connected.into();
                     value["wallet_exists"] = wallet_exists(config).into();
-                    match quote {
-                        Ok(xlm) => {
-                            value["quote_xlm"] = xlm.into();
-                            value["max_xlm"] = (xlm * WALLET_SLIPPAGE).into();
+                    value["usdc_balance"] = account.as_ref().and_then(usdc_balance).into();
+                    value["pays_with"] = if pays_with_usdc { "USDC" } else { "XLM" }.into();
+                    if !pays_with_usdc {
+                        match quote_xlm_for_usdc(&http, request_snapshot.amount_usd).await {
+                            Ok(xlm) => {
+                                value["quote_xlm"] = xlm.into();
+                                value["max_xlm"] = (xlm * WALLET_SLIPPAGE).into();
+                            }
+                            Err(error) => value["quote_error"] = format!("{error:#}").into(),
                         }
-                        Err(error) => value["quote_error"] = format!("{error:#}").into(),
                     }
                     Ok(value)
                 }
@@ -9485,8 +9668,9 @@ async fn wallet_api(
     }
 }
 
-/// `Ok(None)`: the account doesn't exist on the ledger yet (unfunded).
-async fn stellar_xlm_balance(http: &reqwest::Client, account_id: &str) -> Result<Option<String>> {
+/// The wallet account as Horizon reports it. `Ok(None)`: it doesn't exist
+/// on the ledger yet (unfunded).
+async fn stellar_account(http: &reqwest::Client, account_id: &str) -> Result<Option<serde_json::Value>> {
     let response = http
         .get(format!("{}/accounts/{account_id}", STELLAR_TESTNET.horizon_base))
         .send()
@@ -9495,23 +9679,46 @@ async fn stellar_xlm_balance(http: &reqwest::Client, account_id: &str) -> Result
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    let account: serde_json::Value = response
+    let account = response
         .error_for_status()
         .context("Horizon account request failed")?
         .json()
         .await
         .context("parsing Horizon account")?;
-    Ok(account["balances"]
-        .as_array()
-        .and_then(|balances| balances.iter().find(|b| b["asset_type"] == "native"))
-        .and_then(|b| b["balance"].as_str())
-        .map(str::to_string))
+    Ok(Some(account))
+}
+
+fn xlm_balance(account: &serde_json::Value) -> Option<String> {
+    account["balances"]
+        .as_array()?
+        .iter()
+        .find(|b| b["asset_type"] == "native")?["balance"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// `None`: the account has no trustline to Circle's testnet USDC, so it
+/// can't hold any.
+fn usdc_balance(account: &serde_json::Value) -> Option<String> {
+    account["balances"]
+        .as_array()?
+        .iter()
+        .find(|b| b["asset_code"] == "USDC" && b["asset_issuer"] == STELLAR_TESTNET.usdc_issuer)?["balance"]
+        .as_str()
+        .map(str::to_string)
+}
+
+fn wallet_usdc_asset() -> wallet::StellarAsset {
+    wallet::StellarAsset::Credit4 {
+        code: "USDC".to_string(),
+        issuer: STELLAR_TESTNET.usdc_issuer.to_string(),
+    }
 }
 
 /// Testnet only: Friendbot creates and funds a brand-new account with
 /// 10,000 XLM. A no-op for an account that already exists.
 async fn fund_wallet_if_new(http: &reqwest::Client, account_id: &str) -> Result<()> {
-    if stellar_xlm_balance(http, account_id).await?.is_some() {
+    if stellar_account(http, account_id).await?.is_some() {
         return Ok(());
     }
     let response = http
@@ -9525,6 +9732,83 @@ async fn fund_wallet_if_new(http: &reqwest::Client, account_id: &str) -> Result<
         anyhow::bail!("Friendbot funding failed ({status}): {body}");
     }
     Ok(())
+}
+
+/// The wallet's key and its live ledger account, ready to sign one
+/// transaction against the account's current sequence number.
+struct WalletAccount {
+    secret: [u8; 32],
+    public: [u8; 32],
+    account_id: String,
+    ledger: serde_json::Value,
+}
+
+impl WalletAccount {
+    async fn load(http: &reqwest::Client, entropy: &[u8; 32]) -> Result<Self> {
+        let secret = wallet::stellar_secret(entropy, 0);
+        let public = wallet::stellar_public(&secret);
+        let account_id = wallet::stellar_account_id(&public);
+        let ledger = stellar_account(http, &account_id)
+            .await?
+            .with_context(|| format!("the wallet account {account_id} isn't funded yet"))?;
+        Ok(Self { secret, public, account_id, ledger })
+    }
+
+    fn sign(&self, operation: wallet::StellarOperation) -> Result<String> {
+        let sequence: i64 = self.ledger["sequence"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .context("Horizon account has no sequence number")?;
+        let max_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() + WALLET_TX_VALID_SECS;
+        wallet::StellarTransaction {
+            source_public: self.public,
+            fee_stroops: WALLET_MAX_FEE_STROOPS,
+            sequence: sequence + 1,
+            max_time,
+            memo_text: None,
+            operation,
+        }
+        .sign_to_envelope_base64(&self.secret, wallet::STELLAR_TESTNET_PASSPHRASE)
+    }
+}
+
+/// Adds the trustline that lets the wallet hold Circle's testnet USDC (and
+/// so receive it from Circle's faucet). True if it was just added, false if
+/// the account already had it.
+async fn ensure_usdc_trustline(http: &reqwest::Client, entropy: &[u8; 32]) -> Result<bool> {
+    let _guard = wallet_lock().lock().await;
+    let account = WalletAccount::load(http, entropy).await?;
+    if usdc_balance(&account.ledger).is_some() {
+        return Ok(false);
+    }
+    let xdr = account.sign(wallet::StellarOperation::ChangeTrust {
+        asset: wallet_usdc_asset(),
+        limit_stroops: i64::MAX,
+    })?;
+    let hash = submit_stellar_transaction(http, &xdr).await?;
+    println!("chassis wallet {} now trusts USDC ({}): {hash}", account.account_id, STELLAR_TESTNET.usdc_issuer);
+    Ok(true)
+}
+
+/// Funds a new account and adds its USDC trustline, reporting either
+/// step's failure in `response` rather than failing the whole call - the
+/// wallet itself already exists by then, and both steps can be retried
+/// from the wallet page.
+async fn prepare_wallet_account(http: &reqwest::Client, entropy: &[u8; 32], response: &mut serde_json::Value) {
+    let account_id = wallet_account_id(entropy);
+    if let Err(error) = fund_wallet_if_new(http, &account_id).await {
+        response["funded"] = false.into();
+        response["fund_error"] = format!("{error:#}").into();
+        return;
+    }
+    response["funded"] = true.into();
+    match ensure_usdc_trustline(http, entropy).await {
+        Ok(_) => response["usdc_trusted"] = true.into(),
+        Err(error) => {
+            response["usdc_trusted"] = false.into();
+            response["trust_error"] = format!("{error:#}").into();
+        }
+    }
 }
 
 /// What `amount_usd` USDC costs in XLM right now, over a direct XLM->USDC
@@ -9559,9 +9843,18 @@ async fn quote_xlm_for_usdc(http: &reqwest::Client, amount_usd: f64) -> Result<f
         .context("there is no direct XLM->USDC market on Stellar testnet for this amount right now")
 }
 
-/// Builds, signs and submits one path payment (XLM in, exactly the priced
-/// USDC out), then verifies and redeems it through the same code an
-/// external wallet's payment goes through.
+/// Whether the wallet's own USDC covers `amount_usd`; if not, it pays in XLM
+/// converted on the exchange instead.
+fn usdc_covers(account: &serde_json::Value, amount_usd: f64) -> bool {
+    usdc_balance(account)
+        .and_then(|balance| balance.parse::<f64>().ok())
+        .is_some_and(|balance| balance >= amount_usd)
+}
+
+/// Builds, signs and submits one payment of exactly the priced USDC - from
+/// the wallet's own USDC when it has enough, otherwise a path payment from
+/// XLM - then verifies and redeems it through the same code an external
+/// wallet's payment goes through.
 async fn pay_from_wallet(
     endpoint: &Endpoint,
     config: &'static WalletConfig,
@@ -9569,54 +9862,29 @@ async fn pay_from_wallet(
 ) -> Result<serde_json::Value> {
     let _guard = wallet_lock().lock().await;
     let entropy = load_wallet_entropy(config).await?;
-    let secret = wallet::stellar_secret(&entropy, 0);
-    let public = wallet::stellar_public(&secret);
-    let account_id = wallet::stellar_account_id(&public);
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
         .context("building HTTP client")?;
-
-    let account_response = http
-        .get(format!("{}/accounts/{account_id}", STELLAR_TESTNET.horizon_base))
-        .send()
-        .await
-        .context("loading the wallet account from Horizon")?;
-    if account_response.status() == reqwest::StatusCode::NOT_FOUND {
-        anyhow::bail!("the wallet account {account_id} isn't funded yet");
-    }
-    let account: serde_json::Value = account_response
-        .error_for_status()
-        .context("Horizon account request failed")?
-        .json()
-        .await
-        .context("parsing Horizon account")?;
-    let sequence: i64 = account["sequence"]
-        .as_str()
-        .and_then(|s| s.parse().ok())
-        .context("Horizon account has no sequence number")?;
-
-    let quote = quote_xlm_for_usdc(&http, request.amount_usd).await?;
-    let max_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() + WALLET_TX_VALID_SECS;
-    let usdc = wallet::StellarAsset::Credit4 {
-        code: "USDC".to_string(),
-        issuer: STELLAR_TESTNET.usdc_issuer.to_string(),
-    };
-    let transaction = wallet::StellarTransaction {
-        source_public: public,
-        fee_stroops: WALLET_MAX_FEE_STROOPS,
-        sequence: sequence + 1,
-        max_time,
-        memo_text: None,
-        operation: wallet::StellarOperation::PathPaymentStrictReceive {
+    let account = WalletAccount::load(&http, &entropy).await?;
+    let amount_stroops = wallet::to_stroops(request.amount_usd)?;
+    let operation = if usdc_covers(&account.ledger, request.amount_usd) {
+        wallet::StellarOperation::Payment {
+            destination: request.destination.clone(),
+            asset: wallet_usdc_asset(),
+            amount_stroops,
+        }
+    } else {
+        let quote = quote_xlm_for_usdc(&http, request.amount_usd).await?;
+        wallet::StellarOperation::PathPaymentStrictReceive {
             send_asset: wallet::StellarAsset::Native,
             send_max_stroops: wallet::to_stroops(quote * WALLET_SLIPPAGE)?,
             destination: request.destination.clone(),
-            dest_asset: usdc,
-            dest_amount_stroops: wallet::to_stroops(request.amount_usd)?,
-        },
+            dest_asset: wallet_usdc_asset(),
+            dest_amount_stroops: amount_stroops,
+        }
     };
-    let xdr = transaction.sign_to_envelope_base64(&secret, wallet::STELLAR_TESTNET_PASSPHRASE)?;
+    let xdr = account.sign(operation)?;
     let hash = verify_stellar_payment(
         &request.destination,
         "USDC",
@@ -9714,7 +9982,7 @@ function setupCard(onReady) {
   return el('div', { class: 'card' },
     el('p', {}, 'This chassis has no wallet yet.'),
     el('button', { class: 'primary', onclick: async () => {
-      status.textContent = 'Creating your wallet and getting test XLM...';
+      status.textContent = 'Creating your wallet, getting test XLM and adding USDC...';
       try {
         const r = await api('create');
         show(phraseCard(r.phrase, () => onReady(r)));
@@ -9729,7 +9997,22 @@ async function walletHome() {
   try { s = await api('status'); } catch (e) { return fail(main, e); }
   if (!s.exists) return show(setupCard(walletHome));
   const status = el('p', { class: 'muted' });
-  const balance = s.funded ? s.xlm_balance + ' XLM' : 'not funded yet';
+  const trusted = s.usdc_balance !== null && s.usdc_balance !== undefined;
+  const balance = !s.funded ? 'not funded yet'
+    : s.xlm_balance + ' XLM' + (trusted ? ', ' + s.usdc_balance + ' USDC' : '');
+  const copy = el('button', { onclick: async () => {
+    try { await navigator.clipboard.writeText(s.account_id); copy.textContent = 'Copied'; }
+    catch (e) { fail(status, e); }
+  } }, 'Copy address');
+  const usdc = !s.funded ? ''
+    : trusted ? el('p', { class: 'muted' }, 'Need test USDC? Copy your address, then open ',
+        el('a', { href: s.usdc_faucet, target: '_blank', rel: 'noopener noreferrer' }, "Circle's USDC faucet"),
+        ', choose Stellar Testnet and paste it. Payments use your USDC first, and XLM converted on the exchange when it runs out.')
+    : el('p', { class: 'muted' }, 'This wallet can\'t hold USDC yet. ',
+        el('button', { onclick: async () => {
+          status.textContent = 'Adding the USDC trustline...';
+          try { await api('fund'); walletHome(); } catch (e) { fail(status, e); }
+        } }, 'Add USDC'));
   const apps = s.connected_apps.length
     ? el('ul', {}, ...s.connected_apps.map((app) => el('li', {},
         app.name + ' ', el('span', { class: 'muted' }, app.origin), ' ',
@@ -9737,8 +10020,9 @@ async function walletHome() {
     : el('p', { class: 'muted' }, 'No apps can request payments yet. An app asks the first time it needs to.');
   show(
     el('div', { class: 'card' },
-      el('p', { class: 'muted' }, 'Address'), el('p', { class: 'mono' }, s.account_id),
+      el('p', { class: 'muted' }, 'Address'), el('p', { class: 'mono' }, s.account_id), copy,
       el('p', { class: 'muted' }, 'Balance'), el('p', {}, balance),
+      usdc,
       s.funded ? '' : el('button', { onclick: async () => {
         status.textContent = 'Asking Friendbot for test XLM...';
         try { await api('fund'); walletHome(); } catch (e) { fail(status, e); }
@@ -9770,7 +10054,9 @@ async function approvePage() {
     await api('request/' + approveId + '/reject').catch(() => {});
     show(el('div', { class: 'card' }, el('p', {}, 'Payment rejected. You can close this window.')));
   } }, 'Reject');
-  const cost = r.quote_xlm !== undefined
+  const cost = r.pays_with === 'USDC'
+    ? 'Paid from your USDC (' + r.usdc_balance + ' USDC available).'
+    : r.quote_xlm !== undefined
     ? 'Paid from your XLM: about ' + r.quote_xlm.toFixed(2) + ' XLM (at most ' + r.max_xlm.toFixed(2) + '), converted on the Stellar exchange.'
     : 'Could not get an XLM price right now: ' + r.quote_error;
   show(el('div', { class: 'card' },
@@ -10000,8 +10286,32 @@ async fn handle_empty_host_request(
         };
     }
 
+    // Only offered on the bare loopback origin: the wallet itself is never
+    // reachable through a proxy or from another host.
+    let create_app_wallet_origin = local.as_ref().filter(|local| {
+        local.kind == LocalOrigin::Bare && wallet_config().is_some()
+    });
+    if let Some(rest) = path.strip_prefix("/create-app/pay/wallet") {
+        let (status, body) = match create_app_wallet_origin {
+            None => json_error("404 Not Found", "this chassis has no wallet"),
+            Some(_) if method != "POST" => json_error("405 Method Not Allowed", "POST only"),
+            Some(local) => handle_create_app_wallet(
+                store.clone(),
+                endpoint.clone(),
+                docs.clone(),
+                gossip.clone(),
+                presence_peers.clone(),
+                provider.clone(),
+                local,
+                &headers,
+                rest,
+            ),
+        };
+        return write_async_http_response(&mut stream, status, "application/json", &body).await;
+    }
+
     if (method == "GET" || method == "HEAD") && path == "/create-app/payment-options" {
-        return match handle_payment_options() {
+        return match handle_payment_options(create_app_wallet_origin.is_some()) {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
             }

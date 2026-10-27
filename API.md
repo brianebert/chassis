@@ -164,15 +164,21 @@ payments at all. Chassis builds, signs and submits the payment, then
 verifies and redeems it through the same code as
 `/payment/verify/stellar`, so the receipt is identical.
 
-- **How it pays:** with XLM, converted on Stellar's exchange so the
-  destination receives exactly the priced USDC.
+- **How it pays:** from its own USDC when that covers the price,
+  otherwise with XLM converted on Stellar's exchange, so the destination
+  receives exactly the priced USDC either way.
+- **USDC:** every new wallet is funded by Friendbot and trusts Circle's
+  testnet USDC (`GBBD47IF…LLFLA5`), so it can receive test USDC from
+  [Circle's faucet](https://faucet.circle.com/). The wallet page links
+  there.
 - **Keys:** a 24-word BIP-39 phrase on SEP-0005's path, so the same
   words open the same account in Freighter.
 - **Where it's stored:** sealed in DATA_DIR under a key in the macOS
   Keychain.
 
 `payment-widget.js` already does all of this and offers it first when
-available. It's Stellar testnet only, and never active behind a reverse
+available. `/create-app` offers the chassis wallet first too, through
+`/create-app/pay/wallet`. It's Stellar testnet only, and never active behind a reverse
 proxy.
 
 ## Known gotchas
@@ -221,6 +227,8 @@ through `create-app`. There is no app-specific API surface anywhere.
 | POST | `/create-app` | Body `{"agree_to_pay": bool}`. Spawns a background task that launches a real sandbox and returns immediately with `{"session_id"}` |
 | GET/HEAD | `/create-app/<id>/status` | `{status, preview_url, namespace, name, error}` |
 | POST | `/create-app/<id>/stop` | Interrupts a running session early |
+| POST | `/create-app/pay/wallet` | Ask the chassis wallet to pay for one /create-app session ($1 USDC, Stellar testnet). Bare loopback origin only, and its `Origin` must be that origin. Returns `{request_id, approve_url}` |
+| POST | `/create-app/pay/wallet/<id>` | That request's state, as `/wallet/requests/<id>`; once `paid`, also `session_id`. The first poll that sees it paid starts the sandbox, so one payment starts one session |
 
 **Namespace-scoped**, reachable both as `/documents/<namespace>/<path>` and,
 if registered under a name, `/<name>/<path>`:

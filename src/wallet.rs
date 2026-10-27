@@ -151,7 +151,9 @@ const KEY_TYPE_ED25519: u32 = 0;
 const PRECOND_TIME: u32 = 1;
 const MEMO_NONE: u32 = 0;
 const MEMO_TEXT: u32 = 1;
+const OP_PAYMENT: u32 = 1;
 const OP_PATH_PAYMENT_STRICT_RECEIVE: u32 = 2;
+const OP_CHANGE_TRUST: u32 = 6;
 const ASSET_TYPE_NATIVE: u32 = 0;
 const ASSET_TYPE_CREDIT_ALPHANUM4: u32 = 1;
 
@@ -164,6 +166,13 @@ pub enum StellarAsset {
 
 #[derive(Clone, Debug)]
 pub enum StellarOperation {
+    /// `destination` receives exactly `amount_stroops` of `asset`, paid from
+    /// the same asset.
+    Payment {
+        destination: String,
+        asset: StellarAsset,
+        amount_stroops: i64,
+    },
     /// Spend at most `send_max_stroops` of `send_asset`; `destination`
     /// receives exactly `dest_amount_stroops` of `dest_asset`, converted
     /// through Stellar's own order books.
@@ -174,6 +183,9 @@ pub enum StellarOperation {
         dest_asset: StellarAsset,
         dest_amount_stroops: i64,
     },
+    /// Creates (or resizes) a trustline so the account can hold `asset`;
+    /// `i64::MAX` is the conventional "no limit".
+    ChangeTrust { asset: StellarAsset, limit_stroops: i64 },
 }
 
 #[derive(Clone, Debug)]
@@ -257,6 +269,25 @@ impl StellarTransaction {
         xdr.u32(1); // one operation
         xdr.u32(0); // no per-operation source account
         match &self.operation {
+            StellarOperation::Payment {
+                destination,
+                asset,
+                amount_stroops,
+            } => {
+                xdr.u32(OP_PAYMENT);
+                xdr.account_id(destination)?;
+                xdr.asset(asset)?;
+                xdr.i64(*amount_stroops);
+            }
+            StellarOperation::ChangeTrust { asset, limit_stroops } => {
+                if matches!(asset, StellarAsset::Native) {
+                    anyhow::bail!("an account can't add a trustline to XLM");
+                }
+                xdr.u32(OP_CHANGE_TRUST);
+                // ChangeTrustAsset shares Asset's arms for credit assets.
+                xdr.asset(asset)?;
+                xdr.i64(*limit_stroops);
+            }
             StellarOperation::PathPaymentStrictReceive {
                 send_asset,
                 send_max_stroops,
