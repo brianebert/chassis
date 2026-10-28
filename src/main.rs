@@ -8856,7 +8856,9 @@ async function poll(id) {
 
 const APP_ORIGIN_RESERVED_LABELS: &[&str] = &["wallet", "www"];
 const WALLET_KEYCHAIN_SERVICE: &str = "engineering.chassis.wallet";
-const WALLET_SEALED_FILE: &str = "stellar-wallet.sealed";
+// Holds the sealed BIP-39 seed. (Before 2026-10-28 it was
+// stellar-wallet.sealed holding the phrase's entropy - no longer read.)
+const WALLET_SEALED_FILE: &str = "stellar-wallet-seed.sealed";
 const WALLET_KEY_FILE: &str = "wallet-sealing.key";
 const WALLET_CONNECTED_APPS_FILE: &str = "connected-apps.json";
 const WALLET_REQUEST_TTL: Duration = Duration::from_secs(15 * 60);
@@ -9249,14 +9251,13 @@ fn wallet_exists(config: &WalletConfig) -> bool {
     config.dir.join(WALLET_SEALED_FILE).exists()
 }
 
-async fn load_wallet_entropy(config: &'static WalletConfig) -> Result<[u8; 32]> {
+async fn load_wallet_seed(config: &'static WalletConfig) -> Result<wallet::Seed> {
     tokio::task::spawn_blocking(move || {
         let sealed = std::fs::read(config.dir.join(WALLET_SEALED_FILE)).context("reading the wallet file")?;
         let key = wallet_sealing_key_blocking(config, false)?
             .context("the wallet file exists but its key is missing from the key store")?;
-        let entropy = wallet::open(&key, &sealed)?;
-        entropy
-            .as_slice()
+        let seed = wallet::open(&key, &sealed)?;
+        seed.as_slice()
             .try_into()
             .map_err(|_| anyhow::anyhow!("wallet file holds the wrong amount of key material"))
     })
@@ -9264,7 +9265,7 @@ async fn load_wallet_entropy(config: &'static WalletConfig) -> Result<[u8; 32]> 
     .context("wallet key task panicked")?
 }
 
-async fn store_new_wallet(config: &'static WalletConfig, entropy: [u8; 32]) -> Result<()> {
+async fn store_new_wallet(config: &'static WalletConfig, seed: wallet::Seed) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
@@ -9276,14 +9277,14 @@ async fn store_new_wallet(config: &'static WalletConfig, entropy: [u8; 32]) -> R
             anyhow::bail!("this chassis already has a wallet");
         }
         let key = wallet_sealing_key_blocking(config, true)?.context("no wallet key")?;
-        write_private_file(&config.dir.join(WALLET_SEALED_FILE), &wallet::seal(&key, &entropy)?)
+        write_private_file(&config.dir.join(WALLET_SEALED_FILE), &wallet::seal(&key, &seed)?)
     })
     .await
     .context("wallet key task panicked")?
 }
 
-fn wallet_account_id(entropy: &[u8; 32]) -> String {
-    wallet::stellar_account_id(&wallet::stellar_public(&wallet::stellar_secret(entropy, 0)))
+fn wallet_account_id(seed: &wallet::Seed) -> String {
+    wallet::stellar_account_id(&wallet::stellar_public(&wallet::stellar_secret(seed, 0)))
 }
 
 // ----- connected apps (the per-app permission) -----
@@ -9558,7 +9559,7 @@ async fn wallet_api(
             if !wallet_exists(config) {
                 return Ok(serde_json::json!({ "exists": false, "network": "stellar-testnet" }));
             }
-            let account_id = wallet_account_id(&load_wallet_entropy(config).await?);
+            let account_id = wallet_account_id(&load_wallet_seed(config).await?);
             let account = stellar_account(&http, &account_id).await;
             let ledger = account.as_ref().ok().and_then(Option::as_ref);
             let connected: Vec<serde_json::Value> = load_connected_apps(config)
@@ -9581,48 +9582,47 @@ async fn wallet_api(
             }))
         }
         "create" | "restore" => {
-            let entropy = {
+            let passphrase = request.get("passphrase").and_then(|v| v.as_str()).unwrap_or_default();
+            let (phrase, seed) = {
                 let _guard = wallet_lock().lock().await;
                 if wallet_exists(config) {
                     anyhow::bail!("this chassis already has a wallet");
                 }
-                let entropy = if route == "create" {
-                    wallet::generate_entropy()?
+                let phrase = if route == "create" {
+                    wallet::new_phrase()?
                 } else {
-                    let phrase = request.get("phrase").and_then(|v| v.as_str()).unwrap_or_default();
-                    wallet::entropy_from_phrase(phrase)?
+                    request.get("phrase").and_then(|v| v.as_str()).unwrap_or_default().to_string()
                 };
-                store_new_wallet(config, entropy).await?;
-                entropy
+                let seed = wallet::seed_from_phrase(&phrase, passphrase)?;
+                store_new_wallet(config, seed).await?;
+                (phrase, seed)
             };
-            let mut response = serde_json::json!({ "account_id": wallet_account_id(&entropy) });
-            prepare_wallet_account(&http, &entropy, &mut response).await;
+            let mut response = serde_json::json!({ "account_id": wallet_account_id(&seed) });
+            prepare_wallet_account(&http, &seed, &mut response).await;
             if route == "create" {
-                // The only time the phrase leaves chassis unasked.
-                response["phrase"] = wallet::mnemonic_phrase(&entropy).into();
+                // The only time the words ever leave chassis: only the seed
+                // is stored, and it can't be turned back into them.
+                response["phrase"] = phrase.into();
             }
             Ok(response)
         }
-        "reveal" => Ok(serde_json::json!({
-            "phrase": wallet::mnemonic_phrase(&load_wallet_entropy(config).await?),
-        })),
         "fund" => {
-            let entropy = load_wallet_entropy(config).await?;
+            let seed = load_wallet_seed(config).await?;
             let mut response = serde_json::json!({});
-            prepare_wallet_account(&http, &entropy, &mut response).await;
+            prepare_wallet_account(&http, &seed, &mut response).await;
             if let Some(error) = response.get("fund_error").or_else(|| response.get("trust_error")) {
                 anyhow::bail!("{}", error.as_str().unwrap_or_default());
             }
             Ok(response)
         }
         "topup" => {
-            let entropy = load_wallet_entropy(config).await?;
+            let seed = load_wallet_seed(config).await?;
             let mut response = serde_json::json!({});
-            prepare_wallet_account(&http, &entropy, &mut response).await;
+            prepare_wallet_account(&http, &seed, &mut response).await;
             if let Some(error) = response.get("fund_error").or_else(|| response.get("trust_error")) {
                 anyhow::bail!("{}", error.as_str().unwrap_or_default());
             }
-            let hash = top_up_usdc(&http, &entropy, WALLET_TOPUP_USDC).await?;
+            let hash = top_up_usdc(&http, &seed, WALLET_TOPUP_USDC).await?;
             Ok(serde_json::json!({ "usdc_added": WALLET_TOPUP_USDC, "hash": hash }))
         }
         "disconnect" => {
@@ -9648,8 +9648,8 @@ async fn wallet_api(
                 || load_connected_apps(config).contains_key(&request_snapshot.namespace);
             match action {
                 "" => {
-                    let account = match load_wallet_entropy(config).await {
-                        Ok(entropy) => stellar_account(&http, &wallet_account_id(&entropy)).await.ok().flatten(),
+                    let account = match load_wallet_seed(config).await {
+                        Ok(seed) => stellar_account(&http, &wallet_account_id(&seed)).await.ok().flatten(),
                         Err(_) => None,
                     };
                     let pays_with_usdc = account.as_ref().is_some_and(|a| usdc_covers(a, request_snapshot.amount_usd));
@@ -9821,8 +9821,8 @@ struct WalletAccount {
 }
 
 impl WalletAccount {
-    async fn load(http: &reqwest::Client, entropy: &[u8; 32]) -> Result<Self> {
-        let secret = wallet::stellar_secret(entropy, 0);
+    async fn load(http: &reqwest::Client, seed: &wallet::Seed) -> Result<Self> {
+        let secret = wallet::stellar_secret(seed, 0);
         let public = wallet::stellar_public(&secret);
         let account_id = wallet::stellar_account_id(&public);
         let ledger = stellar_account(http, &account_id)
@@ -9852,9 +9852,9 @@ impl WalletAccount {
 /// Adds the trustline that lets the wallet hold Circle's testnet USDC (and
 /// so receive it from Circle's faucet). True if it was just added, false if
 /// the account already had it.
-async fn ensure_usdc_trustline(http: &reqwest::Client, entropy: &[u8; 32]) -> Result<bool> {
+async fn ensure_usdc_trustline(http: &reqwest::Client, seed: &wallet::Seed) -> Result<bool> {
     let _guard = wallet_lock().lock().await;
-    let account = WalletAccount::load(http, entropy).await?;
+    let account = WalletAccount::load(http, seed).await?;
     if usdc_balance(&account.ledger).is_some() {
         return Ok(false);
     }
@@ -9871,15 +9871,15 @@ async fn ensure_usdc_trustline(http: &reqwest::Client, entropy: &[u8; 32]) -> Re
 /// step's failure in `response` rather than failing the whole call - the
 /// wallet itself already exists by then, and both steps can be retried
 /// from the wallet page.
-async fn prepare_wallet_account(http: &reqwest::Client, entropy: &[u8; 32], response: &mut serde_json::Value) {
-    let account_id = wallet_account_id(entropy);
+async fn prepare_wallet_account(http: &reqwest::Client, seed: &wallet::Seed, response: &mut serde_json::Value) {
+    let account_id = wallet_account_id(seed);
     if let Err(error) = fund_wallet_if_new(http, &account_id).await {
         response["funded"] = false.into();
         response["fund_error"] = format!("{error:#}").into();
         return;
     }
     response["funded"] = true.into();
-    match ensure_usdc_trustline(http, entropy).await {
+    match ensure_usdc_trustline(http, seed).await {
         Ok(_) => response["usdc_trusted"] = true.into(),
         Err(error) => {
             response["usdc_trusted"] = false.into();
@@ -9892,15 +9892,15 @@ async fn prepare_wallet_account(http: &reqwest::Client, entropy: &[u8; 32], resp
 /// swaps its own XLM for exactly `amount_usd` USDC on the exchange (a path
 /// payment to itself), asking Friendbot for more XLM first if it's running
 /// low.
-async fn top_up_usdc(http: &reqwest::Client, entropy: &[u8; 32], amount_usd: f64) -> Result<String> {
+async fn top_up_usdc(http: &reqwest::Client, seed: &wallet::Seed, amount_usd: f64) -> Result<String> {
     let _guard = wallet_lock().lock().await;
     let quote = quote_xlm_for_usdc(http, amount_usd).await?;
     let send_max = quote * WALLET_SLIPPAGE;
-    let mut account = WalletAccount::load(http, entropy).await?;
+    let mut account = WalletAccount::load(http, seed).await?;
     let xlm = xlm_balance(&account.ledger).and_then(|b| b.parse::<f64>().ok()).unwrap_or(0.0);
     if xlm < send_max + WALLET_XLM_RESERVE_MARGIN {
         call_friendbot(http, &account.account_id).await?;
-        account = WalletAccount::load(http, entropy).await?;
+        account = WalletAccount::load(http, seed).await?;
     }
     let xdr = account.sign(wallet::StellarOperation::PathPaymentStrictReceive {
         send_asset: wallet::StellarAsset::Native,
@@ -9964,12 +9964,12 @@ async fn pay_from_wallet(
     request: &WalletPayRequest,
 ) -> Result<serde_json::Value> {
     let _guard = wallet_lock().lock().await;
-    let entropy = load_wallet_entropy(config).await?;
+    let seed = load_wallet_seed(config).await?;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
         .context("building HTTP client")?;
-    let account = WalletAccount::load(&http, &entropy).await?;
+    let account = WalletAccount::load(&http, &seed).await?;
     let amount_stroops = wallet::to_stroops(request.amount_usd)?;
     let operation = if usdc_covers(&account.ledger, request.amount_usd) {
         wallet::StellarOperation::Payment {
@@ -10025,6 +10025,7 @@ const WALLET_PAGE: &str = r##"<!doctype html>
   button { padding: 8px 16px; font: inherit; margin: 0.25rem 0.5rem 0.25rem 0; cursor: pointer; }
   button.primary { font-weight: 600; }
   textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; }
+  input[type=password] { width: 100%; box-sizing: border-box; padding: 6px; font: inherit; }
   label { display: block; margin: 0.75rem 0; }
   ul { padding-left: 1.2rem; }
   .ok { color: var(--ok); } .bad { color: var(--bad); }
@@ -10064,31 +10065,44 @@ function el(tag, attrs, ...children) {
 function show(...nodes) { main.replaceChildren(...nodes); }
 function fail(where, error) { where.replaceChildren(el('span', { class: 'bad' }, error.message || String(error))); }
 
-function phraseCard(phrase, onDone) {
+function phraseCard(phrase, withPassphrase, onDone) {
   const words = phrase.split(' ');
   return el('div', { class: 'card' },
-    el('p', {}, el('strong', {}, 'Write down these 24 words, in order.')),
-    el('p', { class: 'muted' }, 'They are the only way to recover this wallet. Anyone who has them can spend from it. Freighter and other Stellar wallets accept the same words, so you can move to one any time.'),
+    el('p', {}, el('strong', {}, 'Write down these 24 words, in order. This is the only time they will be shown.')),
+    el('p', { class: 'muted' }, 'Chassis does not keep them, so it can never show them again. They' +
+      (withPassphrase ? ', together with your passphrase,' : '') +
+      ' are the only way to recover this wallet, and anyone who has them can spend from it. Freighter and other Stellar wallets accept the same words' +
+      (withPassphrase ? ' and passphrase' : '') + ', so you can move to one any time.'),
     el('div', { class: 'phrase' }, ...words.map((w, i) => el('span', {}, (i + 1) + '. ' + w))),
     el('button', { class: 'primary', onclick: onDone }, "I've written them down"));
 }
 
+function passphraseField() {
+  const input = el('input', { type: 'password', autocomplete: 'off', placeholder: 'BIP-39 passphrase (optional)' });
+  const label = el('label', {}, input, el('br'),
+    el('span', { class: 'muted' }, 'Leave empty unless you want one. It is used exactly as typed, and a different passphrase opens a different, empty wallet. Chassis does not store it, so write it down too.'));
+  return { input, label };
+}
+
 function setupCard(onReady) {
   const status = el('p', { class: 'muted' });
+  const createPass = passphraseField();
   const restoreBox = el('textarea', { rows: '3', placeholder: '24 recovery words' });
-  const restoreArea = el('div', { hidden: '' }, restoreBox,
+  const restorePass = passphraseField();
+  const restoreArea = el('div', { hidden: '' }, restoreBox, restorePass.label,
     el('button', { onclick: async () => {
       status.textContent = 'Restoring...';
-      try { const r = await api('restore', { phrase: restoreBox.value }); onReady(r); }
+      try { const r = await api('restore', { phrase: restoreBox.value, passphrase: restorePass.input.value }); onReady(r); }
       catch (e) { fail(status, e); }
     } }, 'Restore'));
   return el('div', { class: 'card' },
     el('p', {}, 'This chassis has no wallet yet.'),
+    createPass.label,
     el('button', { class: 'primary', onclick: async () => {
       status.textContent = 'Creating your wallet, getting test XLM and adding USDC...';
       try {
-        const r = await api('create');
-        show(phraseCard(r.phrase, () => onReady(r)));
+        const r = await api('create', { passphrase: createPass.input.value });
+        show(phraseCard(r.phrase, createPass.input.value !== '', () => onReady(r)));
       } catch (e) { fail(status, e); }
     } }, 'Create wallet'),
     el('button', { onclick: () => { restoreArea.hidden = false; } }, 'Restore from recovery words'),
@@ -10136,9 +10150,6 @@ async function walletHome() {
         status.textContent = 'Asking Friendbot for test XLM...';
         try { await api('fund'); walletHome(); } catch (e) { fail(status, e); }
       } }, 'Get test XLM'),
-      el('button', { onclick: async () => {
-        try { const r = await api('reveal'); show(phraseCard(r.phrase, walletHome)); } catch (e) { fail(status, e); }
-      } }, 'Show recovery words'),
       status),
     el('div', { class: 'card' }, el('p', {}, el('strong', {}, 'Apps allowed to request payments')), apps));
 }

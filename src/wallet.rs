@@ -6,11 +6,16 @@
 // against published vectors below.
 //
 // Keys follow the same standards external wallets use, on purpose, so a
-// user can always leave: one 24-word BIP-39 phrase (empty BIP-39
-// passphrase), the FULL 64-byte BIP-39 seed (not a truncated 32 bytes), and
+// user can always leave: one 24-word BIP-39 phrase plus an optional BIP-39
+// passphrase, the FULL 64-byte BIP-39 seed (not a truncated 32 bytes), and
 // SEP-0005's SLIP-0010 ed25519 path m/44'/148'/<account>' for Stellar - the
 // same derivation Freighter, Lobstr etc. use, so typing the same 24 words
-// into Freighter shows the same account.
+// (and passphrase) into Freighter shows the same account.
+//
+// Chassis keeps only the seed, never the phrase or its entropy. PBKDF2 is
+// one-way, so nothing chassis stores can give the words back: they're shown
+// once, at creation, and a stolen wallet file can't reveal them (or open any
+// wallet behind a different passphrase).
 
 use anyhow::{Context, Result};
 use chacha20poly1305::{
@@ -23,38 +28,38 @@ use sha2::{Digest, Sha256, Sha512};
 pub const STELLAR_TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 const HARDENED: u32 = 0x8000_0000;
 
-/// 256 bits of fresh OS randomness - the whole wallet is derived from this
-/// (it IS the 24-word phrase, just not yet rendered as words).
+/// The 64-byte BIP-39 seed - everything chassis stores about a wallet.
+pub type Seed = [u8; 64];
+
+/// 256 bits of fresh OS randomness.
 pub fn generate_entropy() -> Result<[u8; 32]> {
     let mut entropy = [0u8; 32];
-    getrandom::getrandom(&mut entropy).map_err(|error| anyhow::anyhow!("reading OS randomness for a new wallet: {error}"))?;
+    getrandom::getrandom(&mut entropy).map_err(|error| anyhow::anyhow!("reading OS randomness: {error}"))?;
     Ok(entropy)
 }
 
-pub fn mnemonic_phrase(entropy: &[u8; 32]) -> String {
-    bip39::Mnemonic::from_entropy(entropy)
+/// A brand-new random 24-word phrase. Its entropy is dropped here; the
+/// caller turns the phrase into a seed and shows the words to the user once.
+pub fn new_phrase() -> Result<String> {
+    Ok(bip39::Mnemonic::from_entropy(&generate_entropy()?)
         .expect("32 bytes is valid BIP-39 entropy")
-        .to_string()
+        .to_string())
 }
 
-/// Parses a user-supplied 24-word English phrase back into its entropy.
-/// 12-word phrases are rejected rather than silently accepted with less
-/// security than a freshly generated wallet would have.
-pub fn entropy_from_phrase(phrase: &str) -> Result<[u8; 32]> {
+/// The BIP-39 seed for a user-supplied 24-word English phrase and
+/// passphrase (empty for none). The words are case- and spacing-
+/// insensitive; the passphrase is used exactly as typed (NFKD-normalized,
+/// per BIP-39), since any difference opens a different, valid wallet. 12-word
+/// phrases are rejected rather than silently accepted with less security
+/// than a freshly generated wallet would have.
+pub fn seed_from_phrase(phrase: &str, passphrase: &str) -> Result<Seed> {
     let normalized = phrase.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let mnemonic = bip39::Mnemonic::parse_in_normalized(bip39::Language::English, &normalized)
         .map_err(|error| anyhow::anyhow!("not a valid BIP-39 phrase: {error}"))?;
-    let entropy = mnemonic.to_entropy();
-    entropy
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("expected a 24-word phrase, got {} words", mnemonic.word_count()))
-}
-
-fn bip39_seed(entropy: &[u8; 32]) -> [u8; 64] {
-    bip39::Mnemonic::from_entropy(entropy)
-        .expect("32 bytes is valid BIP-39 entropy")
-        .to_seed("")
+    if mnemonic.word_count() != 24 {
+        anyhow::bail!("expected a 24-word phrase, got {} words", mnemonic.word_count());
+    }
+    Ok(mnemonic.to_seed(passphrase))
 }
 
 /// SLIP-0010 ed25519 derivation. ed25519 only supports hardened children,
@@ -76,8 +81,8 @@ fn slip10_ed25519(seed: &[u8], path: &[u32]) -> [u8; 32] {
 
 /// The ed25519 secret for SEP-0005 Stellar account `account`
 /// (m/44'/148'/<account>').
-pub fn stellar_secret(entropy: &[u8; 32], account: u32) -> [u8; 32] {
-    slip10_ed25519(&bip39_seed(entropy), &[44, 148, account])
+pub fn stellar_secret(seed: &Seed, account: u32) -> [u8; 32] {
+    slip10_ed25519(seed, &[44, 148, account])
 }
 
 pub fn stellar_public(secret: &[u8; 32]) -> [u8; 32] {
@@ -348,7 +353,7 @@ pub fn to_stroops(amount: f64) -> Result<i64> {
 
 // ----- Sealed storage -----
 //
-// The wallet file holds only the 32 bytes of entropy, sealed with
+// The wallet file holds only the 64-byte BIP-39 seed, sealed with
 // XChaCha20-Poly1305 under a 32-byte key that lives somewhere else (the
 // macOS login Keychain, or a separate 0600 file - see main.rs's key store).
 // Format: version byte 1 || 24-byte random nonce || ciphertext+tag.
@@ -385,7 +390,7 @@ mod tests {
 
     // SEP-0005 test 1 (12 words): exercises the full BIP-39 seed ->
     // SLIP-0010 -> StrKey chain against the standard's own published
-    // values. entropy_from_phrase rejects 12 words by design, so this goes
+    // values. seed_from_phrase rejects 12 words by design, so this goes
     // through bip39 directly.
     #[test]
     fn sep0005_vector_matches() {
@@ -416,14 +421,42 @@ mod tests {
         );
     }
 
+    fn account0(seed: &Seed) -> String {
+        stellar_account_id(&stellar_public(&stellar_secret(seed, 0)))
+    }
+
+    // SEP-0005 tests 3 (24 words) and 4 (24 words + passphrase), through
+    // the same seed_from_phrase restore uses.
     #[test]
-    fn phrase_round_trips_and_rejects_bad_input() {
-        let entropy = generate_entropy().unwrap();
-        let phrase = mnemonic_phrase(&entropy);
+    fn sep0005_24_word_vectors_match() {
+        let seed = seed_from_phrase(
+            "bench hurt jump file august wise shallow faculty impulse spring exact slush thunder author capable act festival slice deposit sauce coconut afford frown better",
+            "",
+        )
+        .unwrap();
+        assert_eq!(hex::encode(seed), "937ae91f6ab6f12461d9936dfc1375ea5312d097f3f1eb6fed6a82fbe38c85824da8704389831482db0433e5f6c6c9700ff1946aa75ad8cc2654d6e40f567866");
+        assert_eq!(account0(&seed), "GC3MMSXBWHL6CPOAVERSJITX7BH76YU252WGLUOM5CJX3E7UCYZBTPJQ");
+
+        let seed = seed_from_phrase(
+            "cable spray genius state float twenty onion head street palace net private method loan turn phrase state blanket interest dry amazing dress blast tube",
+            "p4ssphr4se",
+        )
+        .unwrap();
+        assert_eq!(hex::encode(seed), "d425d39998fb42ce4cf31425f0eaec2f0a68f47655ea030d6d26e70200d8ff8bd4326b4bdf562ea8640a1501ae93ccd0fd7992116da5dfa24900e570a742a489");
+        assert_eq!(account0(&seed), "GDAHPZ2NSYIIHZXM56Y36SBVTV5QKFIZGYMMBHOU53ETUSWTP62B63EQ");
+    }
+
+    #[test]
+    fn phrase_parsing_and_passphrase() {
+        let phrase = new_phrase().unwrap();
         assert_eq!(phrase.split(' ').count(), 24);
-        assert_eq!(entropy_from_phrase(&format!("  {}  ", phrase.to_uppercase())).unwrap(), entropy);
-        assert!(entropy_from_phrase("illness spike retreat truth genius clock brain pass fit cave bargain toe").is_err());
-        assert!(entropy_from_phrase("not a phrase").is_err());
+        let seed = seed_from_phrase(&phrase, "").unwrap();
+        assert_eq!(seed_from_phrase(&format!("  {}  ", phrase.to_uppercase()), "").unwrap(), seed);
+        // Any passphrase difference, even case, is a different wallet.
+        assert_ne!(seed_from_phrase(&phrase, "Secret").unwrap(), seed);
+        assert_ne!(seed_from_phrase(&phrase, "Secret").unwrap(), seed_from_phrase(&phrase, "secret").unwrap());
+        assert!(seed_from_phrase("illness spike retreat truth genius clock brain pass fit cave bargain toe", "").is_err());
+        assert!(seed_from_phrase("not a phrase", "").is_err());
     }
 
     #[test]

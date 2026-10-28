@@ -172,10 +172,13 @@ verifies and redeems it through the same code as
   button swaps the wallet's own XLM for 10 USDC on the exchange, asking
   Friendbot for more XLM first when it runs low. It also links [Circle's faucet](https://faucet.circle.com/), which
   needs a captcha.
-- **Keys:** a 24-word BIP-39 phrase on SEP-0005's path, so the same
-  words open the same account in Freighter.
-- **Where it's stored:** sealed in DATA_DIR under a key in the macOS
-  Keychain.
+- **Keys:** a 24-word BIP-39 phrase plus an optional BIP-39 passphrase,
+  on SEP-0005's path, so the same words and passphrase open the same
+  account in Freighter.
+- **Where it's stored:** only the 64-byte BIP-39 seed, sealed in DATA_DIR
+  under a key in the macOS Keychain. The words and passphrase are never
+  stored, so the words are shown once, at creation, and can't be shown
+  again.
 
 `payment-widget.js` already does all of this and offers it first when
 available. `/create-app` offers the chassis wallet first too, through
