@@ -8924,7 +8924,13 @@ fn configure_app_origins(bottom_up_dir: &Path) {
             return;
         }
     };
-    let dir = bottom_up_dir.join("wallet");
+    // Absolute and symlink-free, because the Keychain item is named after
+    // it: a relative DATA_DIR would let two chassis started from different
+    // directories share one sealing key.
+    let dir = std::fs::canonicalize(bottom_up_dir)
+        .or_else(|_| std::path::absolute(bottom_up_dir))
+        .unwrap_or_else(|_| bottom_up_dir.to_path_buf())
+        .join("wallet");
     println!(
         "chassis wallet: enabled (Stellar testnet, key in {}) at http://wallet.localhost:<port>/",
         match key_store {
