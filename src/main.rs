@@ -8869,6 +8869,8 @@ const FRIENDBOT_URL: &str = "https://friendbot.stellar.org/?addr=";
 // Circle's own faucet; it sends testnet USDC only to accounts that already
 // trust USDC, which is why every new wallet adds that trustline.
 const USDC_FAUCET_URL: &str = "https://faucet.circle.com/";
+// What one click of the wallet page's "Get test USDC" button delivers.
+const WALLET_TOPUP_USDC: f64 = 10.0;
 const WALLET_ORIGIN_SECURITY_HEADERS: &str = "content-security-policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nx-frame-options: DENY\r\ncross-origin-opener-policy: same-origin\r\nreferrer-policy: no-referrer\r\ncache-control: no-store\r\n";
 
 static APP_ORIGINS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -9570,6 +9572,7 @@ async fn wallet_api(
                 "usdc_balance": ledger.and_then(usdc_balance),
                 "usdc_issuer": STELLAR_TESTNET.usdc_issuer,
                 "usdc_faucet": USDC_FAUCET_URL,
+                "usdc_topup": WALLET_TOPUP_USDC,
                 "connected_apps": connected,
             }))
         }
@@ -9607,6 +9610,16 @@ async fn wallet_api(
                 anyhow::bail!("{}", error.as_str().unwrap_or_default());
             }
             Ok(response)
+        }
+        "topup" => {
+            let entropy = load_wallet_entropy(config).await?;
+            let mut response = serde_json::json!({});
+            prepare_wallet_account(&http, &entropy, &mut response).await;
+            if let Some(error) = response.get("fund_error").or_else(|| response.get("trust_error")) {
+                anyhow::bail!("{}", error.as_str().unwrap_or_default());
+            }
+            let hash = top_up_usdc(&http, &wallet_account_id(&entropy), WALLET_TOPUP_USDC).await?;
+            Ok(serde_json::json!({ "usdc_added": WALLET_TOPUP_USDC, "hash": hash }))
         }
         "disconnect" => {
             let namespace = request.get("namespace").and_then(|v| v.as_str()).unwrap_or_default();
@@ -9865,6 +9878,28 @@ async fn prepare_wallet_account(http: &reqwest::Client, entropy: &[u8; 32], resp
     }
 }
 
+/// Testnet only, in place of Circle's captcha-gated faucet: a brand-new
+/// throwaway account, funded by Friendbot, buys exactly `amount_usd` USDC
+/// with its own XLM on the exchange and sends it to `account_id`. The
+/// wallet's own XLM and keys aren't touched; the throwaway key is dropped
+/// once the payment lands.
+async fn top_up_usdc(http: &reqwest::Client, account_id: &str, amount_usd: f64) -> Result<String> {
+    let donor_entropy = wallet::generate_entropy()?;
+    fund_wallet_if_new(http, &wallet_account_id(&donor_entropy)).await?;
+    let donor = WalletAccount::load(http, &donor_entropy).await?;
+    let quote = quote_xlm_for_usdc(http, amount_usd).await?;
+    let xdr = donor.sign(wallet::StellarOperation::PathPaymentStrictReceive {
+        send_asset: wallet::StellarAsset::Native,
+        send_max_stroops: wallet::to_stroops(quote * WALLET_SLIPPAGE)?,
+        destination: account_id.to_string(),
+        dest_asset: wallet_usdc_asset(),
+        dest_amount_stroops: wallet::to_stroops(amount_usd)?,
+    })?;
+    let hash = submit_stellar_transaction(http, &xdr).await?;
+    println!("chassis wallet {account_id} topped up with {amount_usd} test USDC from {}: {hash}", donor.account_id);
+    Ok(hash)
+}
+
 /// What `amount_usd` USDC costs in XLM right now, over a direct XLM->USDC
 /// market (the only route the wallet's transaction uses).
 async fn quote_xlm_for_usdc(http: &reqwest::Client, amount_usd: f64) -> Result<f64> {
@@ -10058,10 +10093,16 @@ async function walletHome() {
     try { await navigator.clipboard.writeText(s.account_id); copy.textContent = 'Copied'; }
     catch (e) { fail(status, e); }
   } }, 'Copy address');
+  const topup = el('button', { onclick: async () => {
+    topup.disabled = true;
+    status.textContent = 'Getting ' + s.usdc_topup + ' test USDC...';
+    try { await api('topup'); walletHome(); } catch (e) { topup.disabled = false; fail(status, e); }
+  } }, 'Get ' + s.usdc_topup + ' test USDC');
   const usdc = !s.funded ? ''
-    : trusted ? el('p', { class: 'muted' }, 'Need test USDC? Copy your address, then open ',
+    : trusted ? el('p', { class: 'muted' }, topup, el('br'),
+        'Payments use your USDC first, and XLM converted on the exchange when it runs out. You can also copy your address into ',
         el('a', { href: s.usdc_faucet, target: '_blank', rel: 'noopener noreferrer' }, "Circle's USDC faucet"),
-        ', choose Stellar Testnet and paste it. Payments use your USDC first, and XLM converted on the exchange when it runs out.')
+        ' (choose Stellar Testnet).')
     : el('p', { class: 'muted' }, 'This wallet can\'t hold USDC yet. ',
         el('button', { onclick: async () => {
           status.textContent = 'Adding the USDC trustline...';

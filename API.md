@@ -168,9 +168,11 @@ verifies and redeems it through the same code as
   otherwise with XLM converted on Stellar's exchange, so the destination
   receives exactly the priced USDC either way.
 - **USDC:** every new wallet is funded by Friendbot and trusts Circle's
-  testnet USDC (`GBBD47IF…LLFLA5`), so it can receive test USDC from
-  [Circle's faucet](https://faucet.circle.com/). The wallet page links
-  there.
+  testnet USDC (`GBBD47IF…LLFLA5`). The wallet page's "Get 10 test USDC"
+  button has a throwaway Friendbot-funded account buy 10 USDC on the
+  exchange and send it to the wallet, without touching the wallet's own
+  XLM. It also links [Circle's faucet](https://faucet.circle.com/), which
+  needs a captcha.
 - **Keys:** a 24-word BIP-39 phrase on SEP-0005's path, so the same
   words open the same account in Freighter.
 - **Where it's stored:** sealed in DATA_DIR under a key in the macOS
