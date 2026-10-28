@@ -169,9 +169,8 @@ verifies and redeems it through the same code as
   receives exactly the priced USDC either way.
 - **USDC:** every new wallet is funded by Friendbot and trusts Circle's
   testnet USDC (`GBBD47IF…LLFLA5`). The wallet page's "Get 10 test USDC"
-  button has a throwaway Friendbot-funded account buy 10 USDC on the
-  exchange and send it to the wallet, without touching the wallet's own
-  XLM. It also links [Circle's faucet](https://faucet.circle.com/), which
+  button swaps the wallet's own XLM for 10 USDC on the exchange, asking
+  Friendbot for more XLM first when it runs low. It also links [Circle's faucet](https://faucet.circle.com/), which
   needs a captcha.
 - **Keys:** a 24-word BIP-39 phrase on SEP-0005's path, so the same
   words open the same account in Freighter.

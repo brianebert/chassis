@@ -8871,6 +8871,10 @@ const FRIENDBOT_URL: &str = "https://friendbot.stellar.org/?addr=";
 const USDC_FAUCET_URL: &str = "https://faucet.circle.com/";
 // What one click of the wallet page's "Get test USDC" button delivers.
 const WALLET_TOPUP_USDC: f64 = 10.0;
+// XLM the wallet keeps beyond a top-up's cost - its minimum balance
+// (base reserve plus the USDC trustline) and fees - before it asks
+// Friendbot for more.
+const WALLET_XLM_RESERVE_MARGIN: f64 = 5.0;
 const WALLET_ORIGIN_SECURITY_HEADERS: &str = "content-security-policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nx-frame-options: DENY\r\ncross-origin-opener-policy: same-origin\r\nreferrer-policy: no-referrer\r\ncache-control: no-store\r\n";
 
 static APP_ORIGINS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -9618,7 +9622,7 @@ async fn wallet_api(
             if let Some(error) = response.get("fund_error").or_else(|| response.get("trust_error")) {
                 anyhow::bail!("{}", error.as_str().unwrap_or_default());
             }
-            let hash = top_up_usdc(&http, &wallet_account_id(&entropy), WALLET_TOPUP_USDC).await?;
+            let hash = top_up_usdc(&http, &entropy, WALLET_TOPUP_USDC).await?;
             Ok(serde_json::json!({ "usdc_added": WALLET_TOPUP_USDC, "hash": hash }))
         }
         "disconnect" => {
@@ -9788,6 +9792,12 @@ async fn fund_wallet_if_new(http: &reqwest::Client, account_id: &str) -> Result<
     if stellar_account(http, account_id).await?.is_some() {
         return Ok(());
     }
+    call_friendbot(http, account_id).await
+}
+
+/// Testnet only: 10,000 XLM from Friendbot - creating the account if it
+/// doesn't exist yet, or as a plain payment if it does.
+async fn call_friendbot(http: &reqwest::Client, account_id: &str) -> Result<()> {
     let response = http
         .get(format!("{FRIENDBOT_URL}{account_id}"))
         .send()
@@ -9878,25 +9888,29 @@ async fn prepare_wallet_account(http: &reqwest::Client, entropy: &[u8; 32], resp
     }
 }
 
-/// Testnet only, in place of Circle's captcha-gated faucet: a brand-new
-/// throwaway account, funded by Friendbot, buys exactly `amount_usd` USDC
-/// with its own XLM on the exchange and sends it to `account_id`. The
-/// wallet's own XLM and keys aren't touched; the throwaway key is dropped
-/// once the payment lands.
-async fn top_up_usdc(http: &reqwest::Client, account_id: &str, amount_usd: f64) -> Result<String> {
-    let donor_entropy = wallet::generate_entropy()?;
-    fund_wallet_if_new(http, &wallet_account_id(&donor_entropy)).await?;
-    let donor = WalletAccount::load(http, &donor_entropy).await?;
+/// Testnet only, in place of Circle's captcha-gated faucet: the wallet
+/// swaps its own XLM for exactly `amount_usd` USDC on the exchange (a path
+/// payment to itself), asking Friendbot for more XLM first if it's running
+/// low.
+async fn top_up_usdc(http: &reqwest::Client, entropy: &[u8; 32], amount_usd: f64) -> Result<String> {
+    let _guard = wallet_lock().lock().await;
     let quote = quote_xlm_for_usdc(http, amount_usd).await?;
-    let xdr = donor.sign(wallet::StellarOperation::PathPaymentStrictReceive {
+    let send_max = quote * WALLET_SLIPPAGE;
+    let mut account = WalletAccount::load(http, entropy).await?;
+    let xlm = xlm_balance(&account.ledger).and_then(|b| b.parse::<f64>().ok()).unwrap_or(0.0);
+    if xlm < send_max + WALLET_XLM_RESERVE_MARGIN {
+        call_friendbot(http, &account.account_id).await?;
+        account = WalletAccount::load(http, entropy).await?;
+    }
+    let xdr = account.sign(wallet::StellarOperation::PathPaymentStrictReceive {
         send_asset: wallet::StellarAsset::Native,
-        send_max_stroops: wallet::to_stroops(quote * WALLET_SLIPPAGE)?,
-        destination: account_id.to_string(),
+        send_max_stroops: wallet::to_stroops(send_max)?,
+        destination: account.account_id.clone(),
         dest_asset: wallet_usdc_asset(),
         dest_amount_stroops: wallet::to_stroops(amount_usd)?,
     })?;
     let hash = submit_stellar_transaction(http, &xdr).await?;
-    println!("chassis wallet {account_id} topped up with {amount_usd} test USDC from {}: {hash}", donor.account_id);
+    println!("chassis wallet {} swapped XLM for {amount_usd} test USDC: {hash}", account.account_id);
     Ok(hash)
 }
 
