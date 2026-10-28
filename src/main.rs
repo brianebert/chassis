@@ -10020,12 +10020,13 @@ const WALLET_PAGE: &str = r##"<!doctype html>
 <style>
   :root { color-scheme: light dark; --muted: #666; --line: #ccc; --ok: #1a7f37; --bad: #b42318; }
   @media (prefers-color-scheme: dark) { :root { --muted: #aaa; --line: #444; --ok: #4ac26b; --bad: #ff7b72; } }
-  body { font-family: system-ui, sans-serif; max-width: 480px; margin: 2rem auto; padding: 0 1rem; line-height: 1.45; }
+  body { font-family: system-ui, sans-serif; max-width: 540px; margin: 2rem auto; padding: 0 1rem; line-height: 1.45; }
   h1 { font-size: 1.3rem; margin: 0 0 0.25rem; }
   .net { color: var(--muted); font-size: 0.85rem; margin: 0 0 1.5rem; }
   .card { border: 1px solid var(--line); border-radius: 8px; padding: 1rem; margin: 0 0 1rem; }
   .muted { color: var(--muted); font-size: 0.9rem; }
   code, .mono { font-family: ui-monospace, monospace; font-size: 0.85rem; word-break: break-all; }
+  .mono.address { word-break: normal; white-space: nowrap; overflow-x: auto; }
   .amount { font-size: 1.6rem; font-weight: 600; margin: 0.25rem 0; }
   .phrase { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.25rem 0.75rem; font-family: ui-monospace, monospace; font-size: 0.9rem; margin: 0.75rem 0; }
   button { padding: 8px 16px; font: inherit; margin: 0.25rem 0.5rem 0.25rem 0; cursor: pointer; }
@@ -10133,10 +10134,7 @@ async function walletHome() {
     try { await api('topup'); walletHome(); } catch (e) { topup.disabled = false; fail(status, e); }
   } }, 'Get ' + s.usdc_topup + ' test USDC');
   const usdc = !s.funded ? ''
-    : trusted ? el('p', { class: 'muted' }, topup, el('br'),
-        'Payments use your USDC first, and XLM converted on the exchange when it runs out. You can also copy your address into ',
-        el('a', { href: s.usdc_faucet, target: '_blank', rel: 'noopener noreferrer' }, "Circle's USDC faucet"),
-        ' (choose Stellar Testnet).')
+    : trusted ? el('p', {}, topup)
     : el('p', { class: 'muted' }, 'This wallet can\'t hold USDC yet. ',
         el('button', { onclick: async () => {
           status.textContent = 'Adding the USDC trustline...';
@@ -10149,7 +10147,7 @@ async function walletHome() {
     : el('p', { class: 'muted' }, 'No apps can request payments yet. An app asks the first time it needs to.');
   show(
     el('div', { class: 'card' },
-      el('p', { class: 'muted' }, 'Address'), el('p', { class: 'mono' }, s.account_id), copy,
+      el('p', { class: 'muted' }, 'Address'), el('p', { class: 'mono address' }, s.account_id), copy,
       el('p', { class: 'muted' }, 'Balance'), el('p', {}, balance),
       usdc,
       s.funded ? '' : el('button', { onclick: async () => {
@@ -10191,7 +10189,7 @@ async function approvePage() {
     el('p', { class: 'amount' }, r.amount_usd + ' ' + r.asset),
     r.description ? el('p', {}, r.description) : '',
     el('p', { class: 'muted' }, 'For item ', el('code', {}, r.item_id), ', to'),
-    el('p', { class: 'mono' }, r.destination),
+    el('p', { class: 'mono address' }, r.destination),
     el('p', { class: 'muted' }, cost),
     r.connected ? '' : el('label', {}, connect, ' Allow ', el('strong', {}, r.app_name), ' to request payments from this wallet. You will still approve each one.'),
     approve, reject, status));
