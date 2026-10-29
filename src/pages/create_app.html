@@ -1,0 +1,455 @@
+<!doctype html>
+<title>Create Yours</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 3rem auto; padding: 0 1rem; }
+  .subtext { color: #555; margin-top: -0.5rem; }
+  #status-line { color: #666; font-size: 14px; margin-top: 1rem; }
+  #last-message { display: block; color: #222; font-weight: 600; font-size: 15px; margin-top: 0.35rem; min-height: 1.2em; }
+  #last-message.stale { color: #a15c00; }
+  #preview { width: 100%; height: 70vh; border: 1px solid #ccc; margin-top: 1rem; }
+  button { padding: 8px 16px; }
+  #whitelist-status { background: #fff3cd; border: 1px solid #e0c46c; padding: 0.75rem 1rem; border-radius: 4px; margin-top: 1rem; }
+  #whitelist-status code { user-select: all; }
+  #pay label { display: block; margin: 0.75rem 0 0.25rem; font-weight: 600; font-size: 14px; }
+  #pay select { padding: 6px; font: inherit; }
+  #pay-status { color: #666; font-size: 14px; min-height: 1.2em; margin-top: 0.75rem; }
+  #toast { font-size: 12px; background: #fff3cd; border: 1px solid #e0c46c; border-radius: 4px; padding: 6px 10px; margin-top: 0.75rem; display: none; }
+</style>
+<h1>Create Yours</h1>
+<p class="subtext">Spend a half hour and a dollar to build your own bespoke app. You can charge users for goods and services and negotiate with in app peer to peer chat.</p>
+<div id="whitelist-status" hidden></div>
+<div id="form">
+  <div id="pay">
+    <label for="network">Pay with</label>
+    <select id="network"></select>
+    <select id="token"></select>
+    <p><button id="pay-button" disabled>Loading payment options...</button></p>
+    <p id="pay-status"></p>
+  </div>
+</div>
+<div id="working" hidden>
+  <div id="status-line">status: <span id="status">submitting payment...</span></div>
+  <span id="last-message"></span>
+  <div id="toast"></div>
+  <iframe id="preview" hidden></iframe>
+</div>
+<script>
+// This page is served unchanged regardless of which sidecar or reverse-
+// proxy prefix loaded it (e.g. nobody.news fronts chassis at /apps/...),
+// so a hardcoded absolute path like '/create-app' silently breaks under
+// any such prefix - exactly the bug that already broke chat's Send button
+// on nobody.news once (see chat.js's own pathPrefix()). This page is always
+// mounted at a fixed, known trailing segment ('/create-app'), so the prefix
+// is just whatever comes before that in the current URL.
+function pathPrefix() {
+  const path = window.location.pathname;
+  const idx = path.indexOf('/create-app');
+  return idx > 0 ? path.slice(0, idx) : '';
+}
+
+// Checked once on load, not polled - whitelist status doesn't change while
+// this tab is open, and an admin adding this endpoint id happens entirely
+// out of band (see [[project_ios_chassis_architecture]]).
+(async () => {
+  try {
+    const r = await fetch(pathPrefix() + '/create-app/whitelist-status');
+    const j = await r.json();
+    const el = document.getElementById('whitelist-status');
+    if (j.mode === 'disabled') {
+      el.hidden = false;
+      el.textContent = j.message || 'App creation is not configured on this sidecar.';
+      document.getElementById('form').hidden = true;
+    } else if (j.mode === 'proxied' && j.whitelisted === false) {
+      el.hidden = false;
+      el.innerHTML = 'Not yet whitelisted for app creation. Post this ID on the '
+        + '<b>chassis</b> chat topic to request access: <code>' + j.endpoint_id + '</code>';
+      document.getElementById('form').hidden = true;
+    } else if (j.mode === 'proxied' && j.whitelisted === null) {
+      el.hidden = false;
+      el.textContent = 'Could not reach the app-creation proxy to check whitelist status - try again shortly.';
+    }
+    // mode === 'direct', or mode === 'proxied' with whitelisted === true:
+    // no message needed, the form stays visible as normal.
+  } catch (err) {
+    // Fail open - a broken status check shouldn't block the form itself.
+  }
+})();
+
+// The session id of a sandbox this tab is responsible for, if any - used
+// to stop it on pagehide (see below). Cleared once the session reaches a
+// terminal state on its own, since chassis has already closed the Tenki
+// session by then and there is nothing left to stop.
+let activeSessionId = null;
+
+// Pay-with-crypto: entirely data-driven off GET /create-app/payment-options
+// so a new token or network is a server-side constants change only -
+// nothing here names a specific chain or token, everything is populated
+// from whatever the server advertises. Users pay their own network fee on
+// every chain for now (no sponsorship yet).
+let paymentOptions = null;
+
+const networkSelect = document.getElementById('network');
+const tokenSelect = document.getElementById('token');
+const payButton = document.getElementById('pay-button');
+const payStatusEl = document.getElementById('pay-status');
+
+function setPayStatus(message) {
+  payStatusEl.textContent = message || '';
+}
+
+function currentNetwork() {
+  return paymentOptions.networks.find((n) => n.key === networkSelect.value);
+}
+
+function populateTokens() {
+  const network = currentNetwork();
+  tokenSelect.innerHTML = '';
+  for (const token of network.tokens) {
+    const opt = document.createElement('option');
+    opt.value = token;
+    opt.textContent = token;
+    tokenSelect.appendChild(opt);
+  }
+}
+
+(async () => {
+  try {
+    const r = await fetch(pathPrefix() + '/create-app/payment-options');
+    paymentOptions = await r.json();
+    // This chassis's own wallet, when it has one, comes first: no browser
+    // extension needed.
+    if (paymentOptions.chassis_wallet) {
+      paymentOptions.networks.unshift({
+        key: 'chassis-wallet', chain: 'chassis-wallet', label: 'Chassis wallet (Stellar Testnet)', tokens: ['USDC'],
+      });
+    }
+    networkSelect.innerHTML = '';
+    for (const network of paymentOptions.networks) {
+      const opt = document.createElement('option');
+      opt.value = network.key;
+      opt.textContent = network.label;
+      networkSelect.appendChild(opt);
+    }
+    populateTokens();
+    updatePayButton();
+    payButton.disabled = false;
+  } catch (err) {
+    setPayStatus('Could not load payment options - reload the page to try again.');
+  }
+})();
+networkSelect.addEventListener('change', () => { populateTokens(); updatePayButton(); });
+
+function updatePayButton() {
+  payButton.textContent = (currentNetwork().chain === 'chassis-wallet' ? 'Pay $' : 'Connect wallet and pay $')
+    + paymentOptions.price_usd;
+}
+
+// The approval page lives on the wallet's own origin (wallet.localhost),
+// isolated from this page, so the outcome comes only from chassis itself.
+// Chassis starts the sandbox the first time it sees the request paid.
+async function payWithChassisWallet(popup) {
+  try {
+    setPayStatus('Asking your chassis wallet...');
+    const r = await fetch(pathPrefix() + '/create-app/pay/wallet', { method: 'POST' });
+    const request = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(request.error || r.statusText);
+    if (popup) {
+      popup.location.href = request.approve_url;
+      setPayStatus('Approve the payment in the chassis wallet window...');
+    } else {
+      payStatusEl.replaceChildren('Your browser blocked the wallet window. ',
+        Object.assign(document.createElement('a'), {
+          href: request.approve_url, target: 'chassis-wallet', textContent: 'Open it to approve the payment',
+        }));
+    }
+    const deadline = Date.now() + 15 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      const pr = await fetch(pathPrefix() + '/create-app/pay/wallet/' + request.request_id, { method: 'POST' });
+      const state = await pr.json().catch(() => ({}));
+      if (!pr.ok) throw new Error(state.error || pr.statusText);
+      if (state.status === 'processing') setPayStatus('Paying...');
+      if (state.status === 'paid') {
+        if (state.session_id) return state.session_id;
+        throw new Error(state.error || 'paid, but no sandbox was started');
+      }
+      if (state.status === 'rejected') throw new Error('you rejected it in the wallet');
+      if (state.status === 'failed') throw new Error(state.error);
+    }
+    throw new Error('the request expired before it was approved');
+  } catch (err) {
+    if (popup && !popup.closed) {
+      try { popup.close(); } catch (_) {}
+    }
+    throw err;
+  }
+}
+
+// Loaded from a CDN as real ES modules, not bundled - this page is a plain
+// static string with no build step. Stellar Wallets Kit (the multi-wallet
+// abstraction) was tried first and rejected: its own published package
+// currently fails to load through every CDN ES-module resolver tested
+// (jsdelivr, esm.sh) because its per-wallet submodules (e.g. the Freighter
+// one) were built against an older @stellar/freighter-api export shape
+// than what those resolvers pull in as "latest" - a real, reproducible
+// upstream version-compatibility bug, not a guess. Freighter's own package
+// loads cleanly on its own, so this talks to it directly for now; revisit
+// Stellar Wallets Kit once that's fixed upstream or this is vendored
+// properly instead of CDN-resolved.
+async function payOnStellar(network) {
+  setPayStatus('Loading Stellar libraries...');
+  const [sdk, freighterModule] = await Promise.all([
+    import('https://cdn.jsdelivr.net/npm/@stellar/stellar-sdk@latest/+esm'),
+    import('https://cdn.jsdelivr.net/npm/@stellar/freighter-api@latest/+esm'),
+  ]);
+  const { TransactionBuilder, Account, Asset, Operation, Networks, BASE_FEE } = sdk;
+  const freighter = freighterModule.default;
+
+  setPayStatus('Connecting to Freighter...');
+  const access = await freighter.requestAccess();
+  if (access.error) throw new Error(access.error.message || String(access.error));
+  const address = access.address;
+
+  setPayStatus('Building the payment transaction...');
+  const horizonBase = 'https://horizon-testnet.stellar.org';
+  const accountResp = await fetch(horizonBase + '/accounts/' + address);
+  if (!accountResp.ok) {
+    throw new Error('could not load your Stellar testnet account - does it have a balance and a USDC trustline?');
+  }
+  const accountJson = await accountResp.json();
+  const account = new Account(address, accountJson.sequence);
+  const usdcAsset = new Asset('USDC', network.usdc_issuer);
+  const tx = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(Operation.payment({
+      destination: network.destination,
+      asset: usdcAsset,
+      amount: String(paymentOptions.price_usd),
+    }))
+    .setTimeout(180)
+    .build();
+
+  setPayStatus('Approve the payment in Freighter...');
+  const signed = await freighter.signTransaction(tx.toXDR(), {
+    networkPassphrase: Networks.TESTNET,
+    address,
+  });
+  if (signed.error) throw new Error(signed.error.message || String(signed.error));
+
+  // Starts the sandbox immediately, before Horizon has even been asked
+  // whether this transaction succeeded - chassis verifies in the
+  // background and kills the sandbox if it turns out not to have paid, so
+  // there's no need to wait here first.
+  setPayStatus('Submitting payment and starting your sandbox...');
+  const payResp = await fetch(pathPrefix() + '/create-app/pay/stellar', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({xdr: signed.signedTxXdr}),
+  });
+  if (!payResp.ok) throw new Error(await payResp.text());
+  const started = await payResp.json();
+  return started.session_id;
+}
+
+async function payOnEvm(network) {
+  if (!window.ethereum) throw new Error('MetaMask is not available');
+  setPayStatus('Connecting to MetaMask...');
+  const [account] = await window.ethereum.request({ method: 'eth_requestAccounts' });
+
+  setPayStatus('Switching network...');
+  try {
+    await window.ethereum.request({
+      method: 'wallet_switchEthereumChain',
+      params: [{ chainId: network.chain_id_hex }],
+    });
+  } catch (switchError) {
+    if (switchError && switchError.code === 4902) {
+      throw new Error('Add ' + network.label + ' to MetaMask first, then try again.');
+    }
+    throw switchError;
+  }
+
+  // ERC-20 transfer(address,uint256), encoded by hand - one fixed call
+  // shape doesn't need a whole ABI-encoding library.
+  const selector = 'a9059cbb';
+  const destinationWord = network.destination.replace(/^0x/, '').toLowerCase().padStart(64, '0');
+  const amountUnits = BigInt(paymentOptions.price_usd) * 1000000n; // USDC: 6 decimals
+  const amountWord = amountUnits.toString(16).padStart(64, '0');
+  const data = '0x' + selector + destinationWord + amountWord;
+
+  setPayStatus('Approve the payment in MetaMask...');
+  const txHash = await window.ethereum.request({
+    method: 'eth_sendTransaction',
+    params: [{ from: account, to: network.usdc_contract, data, value: '0x0' }],
+  });
+
+  // Starts the sandbox immediately, before the transaction has even been
+  // mined (which can take the better part of a minute) - chassis polls for
+  // the receipt in the background and kills the sandbox if it never mines
+  // or doesn't turn out to be a qualifying payment.
+  setPayStatus('Starting your sandbox while the payment confirms...');
+  const payResp = await fetch(pathPrefix() + '/create-app/pay/evm', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ network: network.key, tx_hash: txHash }),
+  });
+  if (!payResp.ok) throw new Error(await payResp.text());
+  const started = await payResp.json();
+  return started.session_id;
+}
+
+function enterSandboxUi(sessionId) {
+  activeSessionId = sessionId;
+  document.getElementById('form').hidden = true;
+  document.getElementById('working').hidden = false;
+  poll(sessionId);
+}
+
+payButton.addEventListener('click', async () => {
+  payButton.disabled = true;
+  try {
+    const network = currentNetwork();
+    // Opened before any await, while the click still counts as a user
+    // gesture, or the browser blocks it.
+    const sessionId = network.chain === 'chassis-wallet'
+      ? await payWithChassisWallet(window.open('', 'chassis-wallet', 'popup,width=460,height=700'))
+      : network.chain === 'stellar' ? await payOnStellar(network) : await payOnEvm(network);
+    enterSandboxUi(sessionId);
+  } catch (err) {
+    setPayStatus('Payment failed: ' + (err && err.message ? err.message : String(err)));
+    payButton.disabled = false;
+  }
+});
+
+// Stops the sandbox (and tells the harness, running in the iframe below,
+// to close any preview window it opened) when this tab is closed,
+// reloaded, or navigated away from. sendBeacon is used rather than fetch
+// because a regular request started during pagehide/unload is not
+// reliably delivered - the page may finish tearing down before it goes
+// out - while sendBeacon is specifically designed to survive that.
+window.addEventListener('pagehide', () => {
+  if (activeSessionId) {
+    navigator.sendBeacon(pathPrefix() + '/create-app/' + activeSessionId + '/stop');
+  }
+});
+
+// Chassis itself now withholds preview_url from this status response until
+// its own server-side poll of the harness has already confirmed the URL is
+// live (see supervise_create_app_session's preview_confirmed guard) - so by
+// the time this ever sees a non-null preview_url, it's already safe to load
+// exactly once. Previously this reloaded the iframe on a fixed schedule
+// (with a changing cache-bust param) for the first several ticks as a
+// blind workaround for Tenki's edge-route propagation delay - confirmed
+// live to be the cause of a real bug: each reload wiped the input field's
+// focus and any text the user had already typed, requiring several clicks
+// before typing would actually stick.
+let previewUrlSet = null;
+
+// Ported from harness.py's own INDEX_PAGE (the in-sandbox chat UI) - same
+// thresholds, same one-shot-per-threshold behavior, so both surfaces warn
+// the user the same way. Tracked separately from the harness's own copy
+// (different DOM, different page lifetime) rather than shared, so this is
+// deliberately a duplicate, not a dependency.
+const toastEl = document.getElementById('toast');
+const THRESHOLDS = [50, 25, 10];
+const tokenThresholdsShown = new Set();
+const timeThresholdsShown = new Set();
+let toastTimer = null;
+
+function showToast(message) {
+  toastEl.textContent = message;
+  toastEl.style.display = 'block';
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toastEl.style.display = 'none'; }, 10000);
+}
+
+function checkThresholds(costUsd, budgetUsd, timeRemainingPct) {
+  if (!budgetUsd) return;
+  const tokenPct = Math.max(0, Math.round(100 * (1 - costUsd / budgetUsd)));
+  const timePct = Math.max(0, Math.round(timeRemainingPct));
+  let crossed = false;
+  for (const threshold of THRESHOLDS) {
+    if (tokenPct <= threshold && !tokenThresholdsShown.has(threshold)) {
+      tokenThresholdsShown.add(threshold);
+      crossed = true;
+    }
+    if (timePct <= threshold && !timeThresholdsShown.has(threshold)) {
+      timeThresholdsShown.add(threshold);
+      crossed = true;
+    }
+  }
+  if (crossed) {
+    showToast(`Heads up - about ${tokenPct}% of tokens and ${timePct}% of time remain.`);
+  }
+}
+
+// Friendlier than the raw snake_case status value for the two states a
+// user is most likely to actually read while waiting: everything else
+// (ready/publishing/published/budget_exhausted/stopped/failed) is left
+// as-is, already clear enough on its own.
+const STATUS_LABELS = {
+  verifying_payment: 'submitting payment - waiting for on-chain confirmation...',
+  launching: 'payment confirmed - launching sandbox...',
+};
+function statusLabel(status) {
+  return STATUS_LABELS[status] || status;
+}
+
+async function poll(id) {
+  let statusText, j = null;
+  try {
+    const r = await fetch(pathPrefix() + '/create-app/' + id + '/status');
+    if (!r.ok) {
+      statusText = 'error: ' + await r.text();
+    } else {
+      j = await r.json();
+      statusText = statusLabel(j.status) + (j.error ? (' - ' + j.error) : '');
+    }
+  } catch (err) {
+    statusText = 'error checking status: ' + err;
+  }
+  document.getElementById('status').textContent = statusText;
+  const lastMessageEl = document.getElementById('last-message');
+  if (j && j.last_message) {
+    lastMessageEl.textContent = j.last_message;
+    const ageMs = j.last_progress_at ? (Date.now() - j.last_progress_at) : 0;
+    // No update from the harness in a while - still showing its last real
+    // narration (never blanked, see CreateAppSession.last_message), just
+    // flagged so a genuine stall is visible before any hard failure fires.
+    lastMessageEl.classList.toggle('stale', ageMs > 15000);
+  } else {
+    lastMessageEl.textContent = '';
+    lastMessageEl.classList.remove('stale');
+  }
+  if (j && j.cost_usd != null && j.budget_usd != null && j.created_at && j.timeout_at) {
+    const totalMs = new Date(j.timeout_at) - new Date(j.created_at);
+    const elapsedMs = Date.now() - new Date(j.created_at);
+    const timePct = 100 * (1 - elapsedMs / totalMs);
+    checkThresholds(j.cost_usd, j.budget_usd, timePct);
+  }
+  const preview = document.getElementById('preview');
+  if (j && j.preview_url && j.preview_url !== previewUrlSet) {
+    preview.hidden = false;
+    preview.src = j.preview_url;
+    previewUrlSet = j.preview_url;
+  }
+  if (j && (j.status === 'published' || j.status === 'budget_exhausted')) {
+    activeSessionId = null;
+    let statusLine = statusText + ' - reload the home page to see it under Imported';
+    if (j.namespace) {
+      const pricingUrl = pathPrefix() + '/documents/' + j.namespace + '/pricing';
+      statusLine += '. If it charges for anything, set its price here (no terminal needed): '
+        + '<a href="' + pricingUrl + '">' + pricingUrl + '</a>';
+    }
+    document.getElementById('status').innerHTML = statusLine;
+    return;
+  }
+  if (j && (j.status === 'failed' || j.status === 'stopped')) {
+    activeSessionId = null;
+    return;
+  }
+  setTimeout(() => poll(id), 3000);
+}
+</script>

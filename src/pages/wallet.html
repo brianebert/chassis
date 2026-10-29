@@ -1,0 +1,222 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chassis wallet</title>
+<style>
+  :root { color-scheme: light dark; --muted: #666; --line: #ccc; --ok: #1a7f37; --bad: #b42318; }
+  @media (prefers-color-scheme: dark) { :root { --muted: #aaa; --line: #444; --ok: #4ac26b; --bad: #ff7b72; } }
+  body { font-family: system-ui, sans-serif; max-width: 540px; margin: 2rem auto; padding: 0 1rem; line-height: 1.45; }
+  h1 { font-size: 1.3rem; margin: 0 0 0.25rem; }
+  .net { color: var(--muted); font-size: 0.85rem; margin: 0 0 1.5rem; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 1rem; margin: 0 0 1rem; }
+  .muted { color: var(--muted); font-size: 0.9rem; }
+  code, .mono { font-family: ui-monospace, monospace; font-size: 0.85rem; word-break: break-all; }
+  .mono.address { word-break: normal; white-space: nowrap; overflow-x: auto; }
+  .amount { font-size: 1.6rem; font-weight: 600; margin: 0.25rem 0; }
+  .phrase { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.25rem 0.75rem; font-family: ui-monospace, monospace; font-size: 0.9rem; margin: 0.75rem 0; }
+  button { padding: 8px 16px; font: inherit; margin: 0.25rem 0.5rem 0.25rem 0; cursor: pointer; }
+  button.primary { font-weight: 600; }
+  textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; }
+  input[type=password] { width: 100%; box-sizing: border-box; padding: 6px; font: inherit; }
+  label { display: block; margin: 0.75rem 0; }
+  ul { padding-left: 1.2rem; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); overflow-wrap: anywhere; }
+  [hidden] { display: none !important; }
+</style>
+<h1>Chassis wallet</h1>
+<p class="net">Stellar testnet - test money only. Keys stay inside this chassis.</p>
+<div id="main"><p class="muted">Loading...</p></div>
+<script>
+'use strict';
+const main = document.getElementById('main');
+const approveId = (location.pathname.match(/^\/approve\/([0-9a-f]+)$/) || [])[1];
+let decided = false;
+
+async function api(route, body) {
+  const response = await fetch('/api/' + route, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  const json = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(json.error || response.statusText);
+  return json;
+}
+
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (key === 'class') node.className = value;
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value);
+  }
+  for (const child of children) node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  return node;
+}
+
+function show(...nodes) { main.replaceChildren(...nodes); }
+function fail(where, error) { where.replaceChildren(el('span', { class: 'bad' }, error.message || String(error))); }
+
+function phraseCard(phrase, withPassphrase, onDone) {
+  const words = phrase.split(' ');
+  return el('div', { class: 'card' },
+    el('p', {}, el('strong', {}, 'Write down these 24 words, in order. This is the only time they will be shown.')),
+    el('p', { class: 'muted' }, 'Chassis does not keep them, so it can never show them again. They' +
+      (withPassphrase ? ', together with your passphrase,' : '') +
+      ' are the only way to recover this wallet, and anyone who has them can spend from it. Freighter and other Stellar wallets accept the same words' +
+      (withPassphrase ? ' and passphrase' : '') + ', so you can move to one any time.'),
+    el('div', { class: 'phrase' }, ...words.map((w, i) => el('span', {}, (i + 1) + '. ' + w))),
+    el('button', { class: 'primary', onclick: onDone }, "I've written them down"));
+}
+
+function passphraseField() {
+  const input = el('input', { type: 'password', autocomplete: 'off', placeholder: 'BIP-39 passphrase (optional)' });
+  const label = el('label', {}, input, el('br'),
+    el('span', { class: 'muted' }, 'Leave empty unless you want one. It is used exactly as typed, and a different passphrase opens a different, empty wallet. Chassis does not store it, so write it down too.'));
+  return { input, label };
+}
+
+function setupCard(onReady) {
+  const status = el('p', { class: 'muted' });
+  const createPass = passphraseField();
+  const restoreBox = el('textarea', { rows: '3', placeholder: '24 recovery words' });
+  const restorePass = passphraseField();
+  const restoreArea = el('div', { hidden: '' }, restoreBox, restorePass.label,
+    el('button', { onclick: async () => {
+      status.textContent = 'Restoring...';
+      try { const r = await api('restore', { phrase: restoreBox.value, passphrase: restorePass.input.value }); onReady(r); }
+      catch (e) { fail(status, e); }
+    } }, 'Restore'));
+  return el('div', { class: 'card' },
+    el('p', {}, 'This chassis has no wallet yet.'),
+    createPass.label,
+    el('button', { class: 'primary', onclick: async () => {
+      status.textContent = 'Creating your wallet, getting test XLM and adding USDC...';
+      try {
+        const r = await api('create', { passphrase: createPass.input.value });
+        const card = phraseCard(r.phrase, createPass.input.value !== '', () => onReady(r));
+        const setupError = r.fund_error || r.trust_error;
+        if (setupError) card.prepend(el('p', { class: 'bad' }, 'Your wallet was created, but setting it up did not finish: ' +
+          setupError + '. Write down the words first; the wallet page can finish setup afterwards.'));
+        show(card);
+      } catch (e) { fail(status, e); }
+    } }, 'Create wallet'),
+    el('button', { onclick: () => { restoreArea.hidden = false; } }, 'Restore from recovery words'),
+    restoreArea, status);
+}
+
+async function walletHome() {
+  let s;
+  try { s = await api('status'); } catch (e) { return fail(main, e); }
+  if (!s.exists) return show(setupCard(walletHome));
+  const status = el('p', { class: 'muted' });
+  const trusted = s.usdc_balance !== null && s.usdc_balance !== undefined;
+  const balance = s.horizon_error
+    ? el('span', {}, el('span', { class: 'bad' }, 'Could not reach Stellar testnet: ' + s.horizon_error + ' '),
+        el('button', { onclick: walletHome }, 'Retry'))
+    : !s.funded ? 'not funded yet'
+    : s.xlm_balance + ' XLM' + (trusted ? ', ' + s.usdc_balance + ' USDC' : '');
+  const copy = el('button', { onclick: async () => {
+    try { await navigator.clipboard.writeText(s.account_id); copy.textContent = 'Copied'; }
+    catch (e) { fail(status, e); }
+  } }, 'Copy address');
+  const topup = el('button', { onclick: async () => {
+    topup.disabled = true;
+    status.textContent = 'Getting ' + s.usdc_topup + ' test USDC...';
+    try { await api('topup'); walletHome(); } catch (e) { topup.disabled = false; fail(status, e); }
+  } }, 'Get ' + s.usdc_topup + ' test USDC');
+  const usdc = !s.funded ? ''
+    : trusted ? el('p', {}, topup)
+    : el('p', { class: 'muted' }, 'This wallet can\'t hold USDC yet. ',
+        el('button', { onclick: async () => {
+          status.textContent = 'Adding the USDC trustline...';
+          try { await api('fund'); walletHome(); } catch (e) { fail(status, e); }
+        } }, 'Add USDC'));
+  const apps = s.connected_apps.length
+    ? el('ul', {}, ...s.connected_apps.map((app) => el('li', {},
+        app.name + ' ', el('span', { class: 'muted' }, app.origin), ' ',
+        el('button', { onclick: async () => { await api('disconnect', { namespace: app.namespace }); walletHome(); } }, 'Disconnect'))))
+    : el('p', { class: 'muted' }, 'No apps can request payments yet. An app asks the first time it needs to.');
+  show(
+    el('div', { class: 'card' },
+      el('p', { class: 'muted' }, 'Address'), el('p', { class: 'mono address' }, s.account_id), copy,
+      el('p', { class: 'muted' }, 'Balance'), el('p', {}, balance),
+      usdc,
+      s.funded || s.horizon_error ? '' : el('button', { onclick: async () => {
+        status.textContent = 'Asking Friendbot for test XLM...';
+        try { await api('fund'); walletHome(); } catch (e) { fail(status, e); }
+      } }, 'Get test XLM'),
+      status),
+    el('div', { class: 'card' }, el('p', {}, el('strong', {}, 'Apps allowed to request payments')), apps));
+}
+
+async function approvePage() {
+  let r;
+  try { r = await api('request/' + approveId); } catch (e) { decided = true; return fail(main, e); }
+  if (r.status !== 'pending') return finished(r);
+  if (!r.wallet_exists) return show(setupCard(approvePage));
+  const status = el('p', { class: 'muted' });
+  const connect = el('input', { type: 'checkbox' });
+  const approve = el('button', { class: 'primary', onclick: async () => {
+    if (!r.connected && !connect.checked) { status.textContent = 'Tick the box to allow ' + r.app_name + ' first.'; return; }
+    decided = true;
+    approve.disabled = reject.disabled = true;
+    status.textContent = 'Paying...';
+    try { await api('request/' + approveId + '/approve', { connect: connect.checked }); poll(); }
+    catch (e) { decided = false; approve.disabled = reject.disabled = false; fail(status, e); }
+  } }, 'Approve payment');
+  const reject = el('button', { onclick: async () => {
+    decided = true;
+    await api('request/' + approveId + '/reject').catch(() => {});
+    show(el('div', { class: 'card' }, el('p', {}, 'Payment rejected. You can close this window.')));
+  } }, 'Reject');
+  const cost = r.pays_with === 'USDC'
+    ? 'Paid from your USDC (' + r.usdc_balance + ' USDC available).'
+    : r.quote_xlm !== undefined
+    ? 'Paid from your XLM: about ' + r.quote_xlm.toFixed(2) + ' XLM (at most ' + r.max_xlm.toFixed(2) + '), converted on the Stellar exchange.'
+    : 'Could not get an XLM price right now: ' + r.quote_error;
+  show(el('div', { class: 'card' },
+    el('p', {}, el('strong', {}, r.app_name), ' ', el('span', { class: 'muted' }, r.app_origin)),
+    el('p', { class: 'muted' }, 'is asking you to pay'),
+    el('p', { class: 'amount' }, r.amount_usd + ' ' + r.asset),
+    r.description ? el('p', {}, r.description) : '',
+    el('p', { class: 'muted' }, 'For item ', el('code', {}, r.item_id), ', to'),
+    el('p', { class: 'mono address' }, r.destination),
+    el('p', { class: 'muted' }, cost),
+    r.connected ? '' : el('label', {}, connect, ' Allow ', el('strong', {}, r.app_name), ' to request payments from this wallet. You will still approve each one.'),
+    approve, reject, status));
+}
+
+async function poll() {
+  for (;;) {
+    let r;
+    try { r = await api('request/' + approveId); } catch (e) { return fail(main, e); }
+    if (r.status !== 'processing' && r.status !== 'pending') return finished(r);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+}
+
+function finished(r) {
+  decided = true;
+  if (r.status === 'paid') {
+    show(el('div', { class: 'card' }, el('p', { class: 'ok' }, el('strong', {}, 'Paid.')),
+      el('p', { class: 'muted' }, 'Transaction'), el('p', { class: 'mono' }, r.receipt.tx_hash),
+      el('p', { class: 'muted' }, 'You can close this window.')));
+    setTimeout(() => window.close(), 2500);
+  } else if (r.status === 'failed') {
+    show(el('div', { class: 'card' }, el('p', { class: 'bad' }, 'Payment failed: ' + r.error)));
+  } else {
+    show(el('div', { class: 'card' }, el('p', {}, 'This request was ' + r.status + '.')));
+  }
+}
+
+// Closing the popup without deciding counts as a rejection, so the app
+// isn't left waiting out the request's 15-minute expiry.
+addEventListener('pagehide', () => {
+  if (approveId && !decided) {
+    navigator.sendBeacon('/api/request/' + approveId + '/reject', new Blob(['{}'], { type: 'application/json' }));
+  }
+});
+
+approveId ? approvePage() : walletHome();
+</script>
