@@ -1,0 +1,470 @@
+use super::*;
+
+/// Scans the root document's `apps/` prefix for every currently-published
+/// entry, keyed by namespace - used by `landing_page` to split known
+/// documents into published ("apps") vs merely locally-known ("Imported").
+/// Same local-only, best-effort posture as `find_other_name_for_namespace`:
+/// skips anything not already hydrated rather than forcing a fetch. Returns
+/// an empty map if there's no root document configured or it isn't local
+/// yet - the landing page still renders fine, everything just falls into
+/// Imported, matching today's behavior with no `BOTTOM_UP_ROOT_TICKET` set.
+pub(crate) async fn published_apps_by_namespace(
+    store: &FsStore,
+    docs: &Docs,
+    root_namespace: Option<iroh_docs::NamespaceId>,
+) -> HashMap<String, AppsDirectoryEntry> {
+    let mut result = HashMap::new();
+    let Some(root_namespace) = root_namespace else {
+        return result;
+    };
+    let Ok(Some(root_doc)) = docs.open(root_namespace).await else {
+        return result;
+    };
+    let Ok(entries) = root_doc
+        .get_many(Query::single_latest_per_key().key_prefix(APPS_KEY_PREFIX))
+        .await
+    else {
+        return result;
+    };
+    tokio::pin!(entries);
+    while let Some(Ok(entry)) = entries.next().await {
+        if entry.content_len() == 0 {
+            continue; // tombstone
+        }
+        let Ok(bytes) = store.get_bytes(entry.content_hash()).await else {
+            continue;
+        };
+        let Ok(published) = serde_json::from_slice::<AppsDirectoryEntry>(&bytes) else {
+            continue;
+        };
+        result.insert(published.namespace.clone(), published);
+    }
+    result
+}
+
+/// Read-ticket button always shown; write-ticket button only when this
+/// sidecar actually holds a `NamespaceSecret` for the namespace (i.e.
+/// `can_write`) - there's nothing to write-ticket otherwise. Both fetch the
+/// same `GET .../ticket` response and each displays only its own field
+/// client-side (see the click handler below), so copying one never hands
+/// out more access than it says it does.
+pub(crate) fn ticket_buttons_html(name: &str, can_write: bool) -> String {
+    if can_write {
+        format!(
+            r#"<button class="ticket-read-btn" data-name="{name}">Read ticket</button> <button class="ticket-write-btn" data-name="{name}">Write ticket</button>"#
+        )
+    } else {
+        format!(r#"<button class="ticket-read-btn" data-name="{name}">Read ticket</button>"#)
+    }
+}
+
+pub(crate) async fn landing_page(
+    provider: &ProviderInfo,
+    store: &FsStore,
+    docs: &Docs,
+    root_namespace: Option<iroh_docs::NamespaceId>,
+) -> String {
+    let prefix = path_prefix();
+    let published = published_apps_by_namespace(store, docs, root_namespace).await;
+
+    let mut app_rows = String::new();
+    let mut imported_rows = String::new();
+    for (namespace, doc) in &provider.doc_namespace {
+        if !doc.listed {
+            continue;
+        }
+        // write_ticket presence is what actually gates whether this
+        // sidecar's own /apps calls (publish, delete, edit-description) can
+        // succeed - see handle_publish_app/handle_delete_app - so it's also
+        // the right signal for which controls to even show. Best-effort,
+        // not exact: delete is really gated on root-doc entry authorship,
+        // which usually but not always tracks write-ticket possession (same
+        // caveat already documented on find_other_name_for_namespace).
+        let can_write = doc.write_ticket.is_some();
+        // Named route, not the raw /documents/<ns>/ one: that route serves
+        // the same app-shell HTML (index.html, including this same
+        // app.collection's asset files), but this app's own relative asset
+        // references (e.g. index.html's `<script src="./chat.js">`) only
+        // resolve correctly from the URL depth the named route sits at -
+        // from /documents/<ns>/ instead, ./chat.js resolves to
+        // /documents/<ns>/chat.js, a route this app doesn't serve, 404ing.
+        let name = escape_html(&doc.name);
+        let ns = escape_html(namespace);
+        if let Some(entry) = published.get(namespace) {
+            let description = entry.description.clone().unwrap_or_default();
+            let name_line = if can_write {
+                format!(
+                    r#"<a href="{prefix}/{name}/">{name}</a> <input class="desc-input" type="text" value="{d}" placeholder="description"> <button class="save-desc-btn" data-name="{name}" data-namespace="{ns}" disabled>Save</button>"#,
+                    d = escape_html(&description),
+                )
+            } else if !description.is_empty() {
+                format!(
+                    r#"<a href="{prefix}/{name}/">{name}</a> {d}"#,
+                    d = escape_html(&description)
+                )
+            } else {
+                format!(r#"<a href="{prefix}/{name}/">{name}</a>"#)
+            };
+            let delete_html = if can_write {
+                format!(r#" <button class="delete-btn" data-name="{name}">Delete</button>"#)
+            } else {
+                String::new()
+            };
+            let ticket_buttons = ticket_buttons_html(&name, can_write);
+            app_rows.push_str(&format!(
+                r#"<li data-name="{name}">
+<p>{name_line}</p>
+<p><code>{ns}</code></p>
+<p>{ticket_buttons}{delete_html}</p>
+<pre class="ticket-out" hidden></pre></li>"#
+            ));
+        } else {
+            let name_line = if can_write {
+                format!(
+                    r#"<a href="{prefix}/{name}/">{name}</a> <input class="publish-desc" type="text" placeholder="description (optional)"> <button class="publish-btn" data-name="{name}" data-namespace="{ns}">Publish</button>"#
+                )
+            } else {
+                format!(r#"<a href="{prefix}/{name}/">{name}</a>"#)
+            };
+            let ticket_buttons = ticket_buttons_html(&name, can_write);
+            imported_rows.push_str(&format!(
+                r#"<li data-name="{name}">
+<p>{name_line}</p>
+<p><code>{ns}</code></p>
+<p>{ticket_buttons} <button class="forget-btn" data-name="{name}" data-namespace="{ns}">Delete</button></p>
+<pre class="ticket-out" hidden></pre></li>"#
+            ));
+        }
+    }
+    if app_rows.is_empty() {
+        app_rows.push_str("<li>No apps are currently published.</li>");
+    }
+    if imported_rows.is_empty() {
+        imported_rows.push_str("<li>No imported apps are pending publication.</li>");
+    }
+    // The wallet lives on its own origin, on whatever port the browser used
+    // to reach this page - which only the page itself knows.
+    let wallet_link = if wallet_config().is_some() {
+        r#"
+    <p><a class="btn-link" id="walletLink" href="/">Wallet</a></p>
+    <script>document.getElementById('walletLink').href = 'http://wallet.localhost' + (location.port ? ':' + location.port : '') + '/';</script>"#
+    } else {
+        ""
+    };
+    format!(
+        r#"<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>bottom_up apps</title>
+  <style>
+    body {{ font-family: system-ui, sans-serif; margin: 2rem; max-width: 70rem; }}
+    li {{ margin: 0 0 1rem; }}
+    li p {{ margin: 0.2rem 0; }}
+    code {{ overflow-wrap: anywhere; }}
+    .ticket-out {{ background: #f4f4f4; padding: 0.5rem; overflow-wrap: anywhere; white-space: pre-wrap; }}
+    .desc-input, .publish-desc {{ border: 1px solid #ccc; }}
+    .desc-input:focus, .publish-desc:focus {{ outline: none; border-color: #ccc; }}
+    button, .btn-link {{ background: none; border: none; padding: 0; font: inherit; cursor: pointer; text-transform: lowercase; text-decoration: underline; text-decoration-thickness: 1px; }}
+    button:disabled {{ cursor: default; }}
+    .btn-link {{ color: inherit; display: inline-block; }}
+  </style>
+</head>
+<body>
+  <h2>Published apps</h2>
+  <ul>{app_rows}</ul>
+  <h2>Imported apps</h2>
+  <ul>{imported_rows}</ul>
+  <form id="importForm">
+    <p><button type="submit" id="importSubmit">Import app</button></p>
+    <p id="ticketField" hidden>
+      <label for="ticket">App ticket (paste an "appaaa..." string from a "Read ticket"/"Write ticket" button above)</label><br>
+      <textarea id="ticket" name="ticket" rows="6" style="box-sizing:border-box;width:100%;"></textarea>
+    </p>
+    <p><a class="btn-link" id="createAppLink" href="{prefix}/create-app">Create app</a> <span id="createAppStatus"></span></p>{wallet_link}
+  </form>
+  <script>
+    const ticketField = document.getElementById('ticketField');
+
+    // POST /doc responds with JSON, not a redirect (it's the same generic
+    // endpoint programmatic callers use), so this form submits via fetch and
+    // navigates on success itself, rather than relying on a native
+    // form-encoded POST + server-side redirect the way this used to work
+    // against the old /import route. First submit just reveals the ticket
+    // field instead of importing anything - that only happens once a
+    // ticket has actually been pasted in.
+    document.getElementById('importForm').addEventListener('submit', async (event) => {{
+      event.preventDefault();
+      if (ticketField.hidden) {{
+        ticketField.hidden = false;
+        return;
+      }}
+      const ticket = document.getElementById('ticket').value.trim();
+      if (!ticket) return;
+      const params = new URLSearchParams({{ ticket }});
+      const response = await fetch('{prefix}/doc?' + params.toString(), {{ method: 'POST' }});
+      if (!response.ok) {{
+        alert('Import failed: ' + (await response.text()));
+        return;
+      }}
+      const {{ namespace }} = await response.json();
+      window.location.href = '{prefix}/documents/' + namespace + '/';
+    }});
+
+    // Save only makes sense once the description has actually changed -
+    // defaultValue reflects the server-rendered original and is unaffected
+    // by user edits, so comparing against it needs no extra bookkeeping.
+    document.addEventListener('input', (event) => {{
+      if (!event.target.classList.contains('desc-input')) return;
+      const btn = event.target.closest('li').querySelector('.save-desc-btn');
+      btn.disabled = event.target.value === event.target.defaultValue;
+    }});
+
+    // Delegated handler for every per-app button on both lists.
+    document.addEventListener('click', async (event) => {{
+      const btn = event.target.closest('button');
+      if (!btn) return;
+      const name = btn.dataset.name;
+      if (btn.classList.contains('ticket-read-btn') || btn.classList.contains('ticket-write-btn')) {{
+        const kind = btn.classList.contains('ticket-write-btn') ? 'write_ticket' : 'read_ticket';
+        const out = btn.closest('li').querySelector('.ticket-out');
+        if (!out.hidden) {{ out.hidden = true; return; }}
+        const response = await fetch('{prefix}/' + encodeURIComponent(name) + '/ticket');
+        if (!response.ok) {{
+          alert('Could not fetch ticket: ' + (await response.text()));
+          return;
+        }}
+        const full = await response.json();
+        // Show only the requested field's raw ticket string - copying a
+        // "read ticket" should never also hand along a write ticket buried
+        // in the same blob. The ticket string is self-describing (name
+        // included), so no surrounding JSON wrapper is needed here.
+        out.textContent = full[kind];
+        out.hidden = false;
+        return;
+      }}
+      if (btn.classList.contains('delete-btn')) {{
+        if (!confirm('Delete ' + name + ' from the apps registry?')) return;
+        const response = await fetch(
+          '{prefix}/apps/' + encodeURIComponent(name) + '/delete',
+          {{ method: 'POST' }}
+        );
+        if (!response.ok) {{
+          alert('Delete failed: ' + (await response.text()));
+          return;
+        }}
+        window.location.reload();
+        return;
+      }}
+      if (btn.classList.contains('forget-btn')) {{
+        const namespace = btn.dataset.namespace;
+        if (!confirm('Remove ' + name + ' from this sidecar\'s Imported list? (Its data is untouched - anyone with its ticket, including this sidecar later, can re-import it.)')) return;
+        const response = await fetch(
+          '{prefix}/imports/' + encodeURIComponent(namespace) + '/delete',
+          {{ method: 'POST' }}
+        );
+        if (!response.ok) {{
+          alert('Delete failed: ' + (await response.text()));
+          return;
+        }}
+        window.location.reload();
+        return;
+      }}
+      if (btn.classList.contains('save-desc-btn')) {{
+        const namespace = btn.dataset.namespace;
+        const input = btn.closest('li').querySelector('.desc-input');
+        const response = await fetch('{prefix}/apps', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ namespace, name, description: input.value }}),
+        }});
+        if (!response.ok) {{
+          alert('Save failed: ' + (await response.text()));
+          return;
+        }}
+        window.location.reload();
+        return;
+      }}
+      if (btn.classList.contains('publish-btn')) {{
+        const namespace = btn.dataset.namespace;
+        const input = btn.closest('li').querySelector('.publish-desc');
+        const description = input && input.value ? input.value : undefined;
+        const response = await fetch('{prefix}/apps', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ namespace, name, description }}),
+        }});
+        if (!response.ok) {{
+          alert('Publish failed: ' + (await response.text()));
+          return;
+        }}
+        window.location.reload();
+        return;
+      }}
+    }});
+
+    // Check whitelist status as soon as "Create app" is clicked, rather
+    // than waiting for the create-app page's own on-load check (which
+    // still runs too, for anyone who lands there directly) - lets someone
+    // who isn't whitelisted see why right here, without a page navigation
+    // that just leads to the same message anyway. Fails open: any error
+    // checking status just lets the click through normally rather than
+    // blocking real usage over a broken check.
+    document.getElementById('createAppLink').addEventListener('click', async (event) => {{
+      const link = event.currentTarget;
+      event.preventDefault();
+      const statusEl = document.getElementById('createAppStatus');
+      try {{
+        const response = await fetch('{prefix}/create-app/whitelist-status');
+        const status = await response.json();
+        if (status.mode === 'proxied' && status.whitelisted === false) {{
+          statusEl.innerHTML = 'Not yet whitelisted. Post this ID on the <b>chassis</b> '
+            + 'chat topic to request access: <code>' + status.endpoint_id + '</code>';
+          return;
+        }}
+      }} catch (err) {{
+        // fall through to navigating normally
+      }}
+      window.location.href = link.href;
+    }});
+  </script>
+</body>
+</html>
+"#
+    )
+}
+
+/// Self-contained live chart of the transport-rate history buffer (see
+/// `AppStats::transport_history`, `TRANSPORT_SAMPLE_INTERVAL`) - fetches
+/// `/stats.json` on load and every `TRANSPORT_SAMPLE_INTERVAL`, and redraws
+/// a plain-canvas line chart of all four byte rates over the retained
+/// window. No external JS/CSS - same offline-friendly, no-CDN convention as
+/// `landing_page`.
+pub(crate) fn transport_chart_page() -> String {
+    let prefix = path_prefix();
+    let sample_interval_ms = TRANSPORT_SAMPLE_INTERVAL.as_millis();
+    format!(
+        r##"<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>bottom_up transport rates</title>
+  <style>
+    body {{ font-family: system-ui, sans-serif; margin: 2rem; max-width: 60rem; }}
+    canvas {{ border: 1px solid #ccc; max-width: 100%; }}
+    .legend {{ display: flex; gap: 1.5rem; margin: 0.5rem 0 1rem; flex-wrap: wrap; }}
+    .legend span {{ display: inline-flex; align-items: center; gap: 0.4rem; }}
+    .swatch {{ width: 0.9rem; height: 0.9rem; border-radius: 2px; display: inline-block; }}
+    #status {{ color: #666; font-size: 0.9rem; }}
+  </style>
+</head>
+<body>
+  <h1>Transport rates</h1>
+  <p id="status">Loading...</p>
+  <div class="legend">
+    <span><i class="swatch" style="background:#2563eb"></i>direct out</span>
+    <span><i class="swatch" style="background:#16a34a"></i>direct in</span>
+    <span><i class="swatch" style="background:#dc2626"></i>relay out</span>
+    <span><i class="swatch" style="background:#ea580c"></i>relay in</span>
+  </div>
+  <canvas id="chart" width="960" height="420"></canvas>
+  <script>
+    const statsUrl = "{prefix}/stats.json";
+    const sampleIntervalMs = {sample_interval_ms};
+    const canvas = document.getElementById("chart");
+    const ctx = canvas.getContext("2d");
+    const statusEl = document.getElementById("status");
+
+    function draw(history) {{
+      const w = canvas.width, h = canvas.height;
+      const padL = 60, padR = 10, padT = 10, padB = 30;
+      ctx.clearRect(0, 0, w, h);
+      if (!history || history.length === 0) {{
+        ctx.fillStyle = "#666";
+        ctx.fillText("No samples yet.", padL, h / 2);
+        return;
+      }}
+
+      const series = [
+        {{ key: "send_direct_bytes_per_sec", color: "#2563eb" }},
+        {{ key: "recv_direct_bytes_per_sec", color: "#16a34a" }},
+        {{ key: "send_relay_bytes_per_sec", color: "#dc2626" }},
+        {{ key: "recv_relay_bytes_per_sec", color: "#ea580c" }},
+      ];
+      let maxRate = 1; // avoid divide-by-zero when everything is idle
+      for (const point of history) {{
+        for (const s of series) {{
+          maxRate = Math.max(maxRate, point[s.key] || 0);
+        }}
+      }}
+      // Round the axis ceiling up to a friendly KB/s step.
+      const maxKb = Math.ceil((maxRate / 1024) / 5) * 5 || 5;
+      maxRate = maxKb * 1024;
+
+      const first = history[0].at_unix_ms;
+      const last = history[history.length - 1].at_unix_ms;
+      const span = Math.max(1, last - first);
+      const plotW = w - padL - padR;
+      const plotH = h - padT - padB;
+
+      const x = (t) => padL + ((t - first) / span) * plotW;
+      const y = (v) => padT + plotH - (v / maxRate) * plotH;
+
+      // Axes.
+      ctx.strokeStyle = "#999";
+      ctx.beginPath();
+      ctx.moveTo(padL, padT);
+      ctx.lineTo(padL, padT + plotH);
+      ctx.lineTo(padL + plotW, padT + plotH);
+      ctx.stroke();
+
+      ctx.fillStyle = "#666";
+      ctx.font = "12px system-ui, sans-serif";
+      ctx.fillText(maxKb + " KB/s", 4, padT + 10);
+      ctx.fillText("0", 4, padT + plotH);
+
+      const fmtTime = (ms) => new Date(ms).toLocaleTimeString();
+      ctx.fillText(fmtTime(first), padL, h - 8);
+      ctx.textAlign = "right";
+      ctx.fillText(fmtTime(last), padL + plotW, h - 8);
+      ctx.textAlign = "left";
+
+      for (const s of series) {{
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        history.forEach((point, i) => {{
+          const px = x(point.at_unix_ms);
+          const py = y(point[s.key] || 0);
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }});
+        ctx.stroke();
+      }}
+    }}
+
+    async function refresh() {{
+      try {{
+        const res = await fetch(statsUrl, {{ cache: "no-store" }});
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const stats = await res.json();
+        const history = stats.transport.history || [];
+        draw(history);
+        const spanMin = history.length > 1
+          ? ((history[history.length - 1].at_unix_ms - history[0].at_unix_ms) / 60000).toFixed(1)
+          : 0;
+        statusEl.textContent = history.length + " samples covering " + spanMin + " min - last updated " + new Date().toLocaleTimeString();
+      }} catch (err) {{
+        statusEl.textContent = "Failed to load stats: " + err;
+      }}
+    }}
+
+    refresh();
+    setInterval(refresh, sampleIntervalMs);
+  </script>
+</body>
+</html>
+"##
+    )
+}
