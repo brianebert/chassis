@@ -1,0 +1,394 @@
+use super::*;
+
+pub(crate) fn json_body(value: serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(&value).unwrap_or_default()
+}
+
+pub(crate) fn json_error(status: &'static str, message: impl std::fmt::Display) -> (&'static str, Vec<u8>) {
+    (status, json_body(serde_json::json!({ "error": message.to_string() })))
+}
+
+/// `/<app>/wallet/...` on an app's own origin: availability, creating a pay
+/// request for one of this app's own pricing entries, and polling it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_app_wallet_request(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    provider_ids: &[iroh::EndpointId],
+    docs: &Docs,
+    info: &ProviderInfo,
+    local: Option<&LocalRequest>,
+    headers: &RequestHeaders,
+    method: &str,
+    route_namespace: &str,
+    document_path: &str,
+) -> (&'static str, Vec<u8>) {
+    let (Some(_), Some(local)) = (wallet_config(), local) else {
+        return if document_path == "/wallet/available" {
+            ("200 OK", json_body(serde_json::json!({ "available": false })))
+        } else {
+            json_error("404 Not Found", "this chassis has no wallet")
+        };
+    };
+    let Some(label) = app_origin_labels(info).remove(route_namespace) else {
+        return json_error("403 Forbidden", "only an app registered on this chassis can use its wallet");
+    };
+    let app_origin = app_origin_url(&label, &local.port);
+    if local.kind != LocalOrigin::App(label.clone()) {
+        return json_error(
+            "403 Forbidden",
+            format!("wallet requests for this app must come from its own origin, {app_origin}"),
+        );
+    }
+    if method == "GET" && document_path == "/wallet/available" {
+        return (
+            "200 OK",
+            json_body(serde_json::json!({
+                "available": true,
+                "wallet_origin": wallet_origin_url(&local.port),
+                "networks": ["stellar-testnet"],
+            })),
+        );
+    }
+    if let Some(id) = document_path.strip_prefix("/wallet/requests/") {
+        if method != "GET" {
+            return json_error("405 Method Not Allowed", "GET only");
+        }
+        return match wallet_requests().get(id) {
+            Some(request) if request.namespace == route_namespace => {
+                let mut value = serde_json::to_value(&request.state).unwrap_or_default();
+                value["request_id"] = id.into();
+                ("200 OK", json_body(value))
+            }
+            _ => json_error("404 Not Found", "no such pay request (they expire after 15 minutes)"),
+        };
+    }
+    if let Some(item_id) = document_path.strip_prefix("/wallet/pay/") {
+        if method != "POST" {
+            return json_error("405 Method Not Allowed", "POST only");
+        }
+        // The browser sets Origin and page script can't forge it: this is
+        // what stops one app from spending in another app's name.
+        if headers.origin.as_deref() != Some(app_origin.as_str()) {
+            return json_error("403 Forbidden", format!("pay requests must come from {app_origin}"));
+        }
+        let item_id = match percent_decode_form(item_id) {
+            Ok(item_id) if !item_id.is_empty() => item_id,
+            _ => return json_error("400 Bad Request", "missing item id"),
+        };
+        let pricing = match read_pricing_entry(store, endpoint, provider_ids, docs, route_namespace, &item_id).await {
+            Ok(pricing) => pricing,
+            Err(error) => return json_error("400 Bad Request", format!("{error:#}")),
+        };
+        let Some(destination) = pricing.destination.stellar.clone() else {
+            return json_error(
+                "400 Bad Request",
+                format!("pricing/{item_id} has no Stellar destination, and the chassis wallet only pays on Stellar"),
+            );
+        };
+        if wallet::decode_stellar_account_id(&destination).is_err() {
+            return json_error("400 Bad Request", format!("pricing/{item_id}'s Stellar destination is not a valid account"));
+        }
+        let id = match wallet::generate_entropy() {
+            Ok(bytes) => hex::encode(&bytes[..16]),
+            Err(error) => return json_error("500 Internal Server Error", format!("{error:#}")),
+        };
+        let app_name = info
+            .doc_namespace
+            .get(route_namespace)
+            .map(|doc| doc.name.clone())
+            .unwrap_or_else(|| label.clone());
+        wallet_requests().insert(
+            id.clone(),
+            WalletPayRequest {
+                namespace: route_namespace.to_string(),
+                app_name,
+                app_origin: app_origin.clone(),
+                item_id,
+                description: pricing.description.clone(),
+                amount_usd: pricing.amount_usd,
+                destination,
+                created: Instant::now(),
+                state: WalletRequestState::Pending,
+                create_app: false,
+                create_app_session: None,
+            },
+        );
+        return (
+            "200 OK",
+            json_body(serde_json::json!({
+                "request_id": id,
+                "approve_url": format!("{}/approve/{id}", wallet_origin_url(&local.port)),
+                "status_path": format!("wallet/requests/{id}"),
+            })),
+        );
+    }
+    json_error("404 Not Found", "no such wallet route")
+}
+
+pub(crate) struct WalletOriginResponse {
+    pub(crate) status: &'static str,
+    pub(crate) content_type: &'static str,
+    pub(crate) body: Vec<u8>,
+}
+
+impl WalletOriginResponse {
+    pub(crate) fn json(status: &'static str, value: serde_json::Value) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            body: json_body(value),
+        }
+    }
+    pub(crate) fn error(status: &'static str, message: impl std::fmt::Display) -> Self {
+        Self::json(status, serde_json::json!({ "error": message.to_string() }))
+    }
+}
+
+/// Everything on http://wallet.localhost:<port>/: the wallet page, the
+/// approval page, and their API. Every API call is a POST that must carry
+/// this exact origin, so neither another site nor an app can drive it.
+pub(crate) async fn handle_wallet_origin_request(
+    endpoint: &Endpoint,
+    local: &LocalRequest,
+    headers: &RequestHeaders,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> WalletOriginResponse {
+    let Some(config) = wallet_config() else {
+        return WalletOriginResponse::error("404 Not Found", "this chassis has no wallet");
+    };
+    if method == "GET" || method == "HEAD" {
+        return if path == "/" || path.starts_with("/approve/") {
+            WalletOriginResponse {
+                status: "200 OK",
+                content_type: "text/html; charset=utf-8",
+                body: WALLET_PAGE.as_bytes().to_vec(),
+            }
+        } else {
+            WalletOriginResponse::error("404 Not Found", "not found")
+        };
+    }
+    if method != "POST" {
+        return WalletOriginResponse::error("405 Method Not Allowed", "not allowed");
+    }
+    if headers.origin.as_deref() != Some(wallet_origin_url(&local.port).as_str()) {
+        return WalletOriginResponse::error("403 Forbidden", "wallet requests must come from the wallet page itself");
+    }
+    let Some(route) = path.strip_prefix("/api/") else {
+        return WalletOriginResponse::error("404 Not Found", "not found");
+    };
+    let request: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    match wallet_api(endpoint, config, route, &request).await {
+        Ok(value) => WalletOriginResponse::json("200 OK", value),
+        Err(error) => {
+            eprintln!("chassis wallet API {route} failed: {error:#}");
+            WalletOriginResponse::error("400 Bad Request", format!("{error:#}"))
+        }
+    }
+}
+
+pub(crate) async fn wallet_api(
+    endpoint: &Endpoint,
+    config: &'static WalletConfig,
+    route: &str,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .context("building HTTP client")?;
+    match route {
+        "status" => {
+            if !wallet_exists(config) {
+                return Ok(serde_json::json!({ "exists": false, "network": "stellar-testnet" }));
+            }
+            let account_id = wallet_account_id(&load_wallet_seed(config).await?);
+            let account = stellar_account_settled(&http, &account_id, WALLET_STATUS_SETTLE).await;
+            let ledger = account.as_ref().ok().and_then(Option::as_ref);
+            // Unknown, not unfunded: the page must not offer Friendbot for
+            // a wallet it just couldn't look up.
+            let horizon_error = account.as_ref().err().map(|error| format!("{error:#}"));
+            let connected: Vec<serde_json::Value> = load_connected_apps(config)
+                .into_iter()
+                .map(|(namespace, app)| {
+                    serde_json::json!({ "namespace": namespace, "name": app.name, "origin": app.origin, "connected_at": app.connected_at })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "exists": true,
+                "network": "stellar-testnet",
+                "account_id": account_id,
+                "funded": if horizon_error.is_some() { serde_json::Value::Null } else { ledger.is_some().into() },
+                "horizon_error": horizon_error,
+                "xlm_balance": ledger.and_then(xlm_balance),
+                "usdc_balance": ledger.and_then(usdc_balance),
+                "usdc_issuer": STELLAR_TESTNET.usdc_issuer,
+                "usdc_faucet": USDC_FAUCET_URL,
+                "usdc_topup": WALLET_TOPUP_USDC,
+                "connected_apps": connected,
+            }))
+        }
+        "create" | "restore" => {
+            let passphrase = request.get("passphrase").and_then(|v| v.as_str()).unwrap_or_default();
+            let (phrase, seed) = {
+                let _guard = wallet_lock().lock().await;
+                if wallet_exists(config) {
+                    anyhow::bail!("this chassis already has a wallet");
+                }
+                let phrase = if route == "create" {
+                    wallet::new_phrase()?
+                } else {
+                    request.get("phrase").and_then(|v| v.as_str()).unwrap_or_default().to_string()
+                };
+                let seed = wallet::seed_from_phrase(&phrase, passphrase)?;
+                store_new_wallet(config, seed).await?;
+                (phrase, seed)
+            };
+            let mut response = serde_json::json!({ "account_id": wallet_account_id(&seed) });
+            prepare_wallet_account(&http, &seed, &mut response).await;
+            if route == "create" {
+                // The only time the words ever leave chassis: only the seed
+                // is stored, and it can't be turned back into them.
+                response["phrase"] = phrase.into();
+            }
+            Ok(response)
+        }
+        "fund" => {
+            let seed = load_wallet_seed(config).await?;
+            let mut response = serde_json::json!({});
+            prepare_wallet_account(&http, &seed, &mut response).await;
+            if let Some(error) = response.get("fund_error").or_else(|| response.get("trust_error")) {
+                anyhow::bail!("{}", error.as_str().unwrap_or_default());
+            }
+            Ok(response)
+        }
+        "topup" => {
+            let seed = load_wallet_seed(config).await?;
+            let mut response = serde_json::json!({});
+            prepare_wallet_account(&http, &seed, &mut response).await;
+            if let Some(error) = response.get("fund_error").or_else(|| response.get("trust_error")) {
+                anyhow::bail!("{}", error.as_str().unwrap_or_default());
+            }
+            let hash = top_up_usdc(&http, &seed, WALLET_TOPUP_USDC).await?;
+            Ok(serde_json::json!({ "usdc_added": WALLET_TOPUP_USDC, "hash": hash }))
+        }
+        "disconnect" => {
+            let namespace = request.get("namespace").and_then(|v| v.as_str()).unwrap_or_default();
+            let _guard = wallet_lock().lock().await;
+            let mut apps = load_connected_apps(config);
+            apps.remove(namespace);
+            save_connected_apps(config, &apps)?;
+            Ok(serde_json::json!({ "disconnected": namespace }))
+        }
+        _ => {
+            let Some(rest) = route.strip_prefix("request/") else {
+                anyhow::bail!("no such wallet API route");
+            };
+            let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+            let request_snapshot = wallet_requests()
+                .get(id)
+                .cloned()
+                .context("no such pay request (they expire after 15 minutes)")?;
+            // /create-app is chassis's own page, not an app, so it needs no
+            // standing permission - only the per-payment approval.
+            let connected = request_snapshot.create_app
+                || load_connected_apps(config).contains_key(&request_snapshot.namespace);
+            match action {
+                "" => {
+                    let account = match load_wallet_seed(config).await {
+                        Ok(seed) => stellar_account(&http, &wallet_account_id(&seed)).await.ok().flatten(),
+                        Err(_) => None,
+                    };
+                    let pays_with_usdc = account.as_ref().is_some_and(|a| usdc_covers(a, request_snapshot.amount_usd));
+                    let mut value = serde_json::to_value(&request_snapshot.state)?;
+                    value["request_id"] = id.into();
+                    value["app_name"] = request_snapshot.app_name.clone().into();
+                    value["app_origin"] = request_snapshot.app_origin.clone().into();
+                    value["item_id"] = request_snapshot.item_id.clone().into();
+                    value["description"] = request_snapshot.description.clone().into();
+                    value["amount_usd"] = request_snapshot.amount_usd.into();
+                    value["asset"] = "USDC".into();
+                    value["destination"] = request_snapshot.destination.clone().into();
+                    value["connected"] = connected.into();
+                    value["wallet_exists"] = wallet_exists(config).into();
+                    value["usdc_balance"] = account.as_ref().and_then(usdc_balance).into();
+                    value["pays_with"] = if pays_with_usdc { "USDC" } else { "XLM" }.into();
+                    if !pays_with_usdc {
+                        match quote_xlm_for_usdc(&http, request_snapshot.amount_usd).await {
+                            Ok(xlm) => {
+                                value["quote_xlm"] = xlm.into();
+                                value["max_xlm"] = (xlm * WALLET_SLIPPAGE).into();
+                            }
+                            Err(error) => value["quote_error"] = format!("{error:#}").into(),
+                        }
+                    }
+                    Ok(value)
+                }
+                "reject" => {
+                    let mut requests = wallet_requests();
+                    if let Some(request) = requests.get_mut(id) {
+                        if matches!(request.state, WalletRequestState::Pending) {
+                            request.state = WalletRequestState::Rejected;
+                        }
+                    }
+                    Ok(serde_json::json!({ "status": "rejected" }))
+                }
+                "approve" => {
+                    if !wallet_exists(config) {
+                        anyhow::bail!("create or restore a wallet first");
+                    }
+                    if !connected {
+                        if request.get("connect").and_then(|v| v.as_bool()) != Some(true) {
+                            anyhow::bail!("{} isn't allowed to request payments yet", request_snapshot.app_name);
+                        }
+                        let _guard = wallet_lock().lock().await;
+                        let mut apps = load_connected_apps(config);
+                        apps.insert(
+                            request_snapshot.namespace.clone(),
+                            ConnectedApp {
+                                name: request_snapshot.app_name.clone(),
+                                origin: request_snapshot.app_origin.clone(),
+                                connected_at: SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs(),
+                            },
+                        );
+                        save_connected_apps(config, &apps)?;
+                    }
+                    {
+                        let mut requests = wallet_requests();
+                        let pending = requests.get_mut(id).context("pay request expired")?;
+                        if !matches!(pending.state, WalletRequestState::Pending) {
+                            anyhow::bail!("this pay request was already handled");
+                        }
+                        pending.state = WalletRequestState::Processing;
+                    }
+                    let endpoint = endpoint.clone();
+                    let id = id.to_string();
+                    tokio::spawn(async move {
+                        let state = match pay_from_wallet(&endpoint, config, &request_snapshot).await {
+                            Ok(receipt) => WalletRequestState::Paid { receipt },
+                            Err(error) => {
+                                eprintln!("chassis wallet payment {id} failed: {error:#}");
+                                WalletRequestState::Failed {
+                                    error: format!("{error:#}"),
+                                }
+                            }
+                        };
+                        set_wallet_request_state(&id, state);
+                    });
+                    Ok(serde_json::json!({ "status": "processing" }))
+                }
+                _ => anyhow::bail!("no such pay request action"),
+            }
+        }
+    }
+}
+
+/// http://wallet.localhost:<port>/ (the wallet itself) and /approve/<id>
+/// (one app's pay request, opened as a popup by payment-widget.js). Every
+/// app-supplied string is rendered with textContent, never as HTML.
+pub(crate) const WALLET_PAGE: &str = include_str!("pages/wallet.html");
