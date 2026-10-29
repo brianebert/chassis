@@ -5711,15 +5711,22 @@ async fn handle_whitelist_status_request(endpoint: &Endpoint) -> Result<Vec<u8>>
     }
     if let Ok(proxy_url) = std::env::var(TENKI_PROXY_URL_ENV) {
         let auth = TenkiAuth::Proxied {
-            proxy_url,
+            proxy_url: proxy_url.clone(),
             endpoint_id,
             endpoint_secret: endpoint.secret_key().clone(),
         };
         let http = tenki_http_client();
-        let whitelisted = tenki_call(&http, &auth, TENKI_CHECK_WHITELIST_METHOD, &serde_json::json!({}))
-            .await
-            .ok()
-            .and_then(|value| value.get("whitelisted").and_then(|v| v.as_bool()));
+        // The page only shows a generic "couldn't reach the proxy" for
+        // `null`, so the real reason (e.g. an expired certificate, which
+        // fails before any request reaches the proxy's own logs) has to
+        // land in this host's log.
+        let whitelisted = match tenki_call(&http, &auth, TENKI_CHECK_WHITELIST_METHOD, &serde_json::json!({})).await {
+            Ok(value) => value.get("whitelisted").and_then(|v| v.as_bool()),
+            Err(error) => {
+                eprintln!("create-app whitelist check via {proxy_url} failed: {error:#}");
+                None
+            }
+        };
         return serde_json::to_vec(&serde_json::json!({
             "mode": "proxied",
             "endpoint_id": endpoint_id.to_string(),
