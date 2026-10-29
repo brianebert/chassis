@@ -8884,6 +8884,17 @@ const WALLET_TOPUP_USDC: f64 = 10.0;
 // (base reserve plus the USDC trustline) and fees - before it asks
 // Friendbot for more.
 const WALLET_XLM_RESERVE_MARGIN: f64 = 5.0;
+// Horizon is load-balanced and can briefly fail, or 404 an account it
+// already has (a node a ledger or two behind, or just after Friendbot).
+// Treating either as "not funded" once showed a funded wallet as unfunded.
+const HORIZON_ATTEMPTS: u32 = 3;
+const HORIZON_RETRY_DELAY: Duration = Duration::from_secs(1);
+// How long to keep re-asking about an account that should exist before
+// believing a 404: briefly for a status check, longer right after Friendbot.
+const WALLET_ACCOUNT_SETTLE: Duration = Duration::from_secs(10);
+const WALLET_STATUS_SETTLE: Duration = Duration::from_secs(2);
+// Friendbot waits for its transaction to close, normally ~5s.
+const FRIENDBOT_TIMEOUT: Duration = Duration::from_secs(60);
 const WALLET_ORIGIN_SECURITY_HEADERS: &str = "content-security-policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nx-frame-options: DENY\r\ncross-origin-opener-policy: same-origin\r\nreferrer-policy: no-referrer\r\ncache-control: no-store\r\n";
 
 static APP_ORIGINS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -9553,7 +9564,10 @@ async fn handle_wallet_origin_request(
     let request: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
     match wallet_api(endpoint, config, route, &request).await {
         Ok(value) => WalletOriginResponse::json("200 OK", value),
-        Err(error) => WalletOriginResponse::error("400 Bad Request", format!("{error:#}")),
+        Err(error) => {
+            eprintln!("chassis wallet API {route} failed: {error:#}");
+            WalletOriginResponse::error("400 Bad Request", format!("{error:#}"))
+        }
     }
 }
 
@@ -9573,8 +9587,11 @@ async fn wallet_api(
                 return Ok(serde_json::json!({ "exists": false, "network": "stellar-testnet" }));
             }
             let account_id = wallet_account_id(&load_wallet_seed(config).await?);
-            let account = stellar_account(&http, &account_id).await;
+            let account = stellar_account_settled(&http, &account_id, WALLET_STATUS_SETTLE).await;
             let ledger = account.as_ref().ok().and_then(Option::as_ref);
+            // Unknown, not unfunded: the page must not offer Friendbot for
+            // a wallet it just couldn't look up.
+            let horizon_error = account.as_ref().err().map(|error| format!("{error:#}"));
             let connected: Vec<serde_json::Value> = load_connected_apps(config)
                 .into_iter()
                 .map(|(namespace, app)| {
@@ -9585,7 +9602,8 @@ async fn wallet_api(
                 "exists": true,
                 "network": "stellar-testnet",
                 "account_id": account_id,
-                "funded": ledger.is_some(),
+                "funded": if horizon_error.is_some() { serde_json::Value::Null } else { ledger.is_some().into() },
+                "horizon_error": horizon_error,
                 "xlm_balance": ledger.and_then(xlm_balance),
                 "usdc_balance": ledger.and_then(usdc_balance),
                 "usdc_issuer": STELLAR_TESTNET.usdc_issuer,
@@ -9755,6 +9773,36 @@ async fn wallet_api(
 /// The wallet account as Horizon reports it. `Ok(None)`: it doesn't exist
 /// on the ledger yet (unfunded).
 async fn stellar_account(http: &reqwest::Client, account_id: &str) -> Result<Option<serde_json::Value>> {
+    let mut attempt = 1;
+    loop {
+        match stellar_account_once(http, account_id).await {
+            Err(error) if attempt < HORIZON_ATTEMPTS => {
+                eprintln!("Horizon account {account_id}, attempt {attempt} failed, retrying: {error:#}");
+                attempt += 1;
+                tokio::time::sleep(HORIZON_RETRY_DELAY).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Like `stellar_account`, but keeps asking for up to `settle` before
+/// believing a 404, for an account that should already exist.
+async fn stellar_account_settled(
+    http: &reqwest::Client,
+    account_id: &str,
+    settle: Duration,
+) -> Result<Option<serde_json::Value>> {
+    let deadline = tokio::time::Instant::now() + settle;
+    loop {
+        match stellar_account(http, account_id).await? {
+            None if tokio::time::Instant::now() < deadline => tokio::time::sleep(HORIZON_RETRY_DELAY).await,
+            account => return Ok(account),
+        }
+    }
+}
+
+async fn stellar_account_once(http: &reqwest::Client, account_id: &str) -> Result<Option<serde_json::Value>> {
     let response = http
         .get(format!("{}/accounts/{account_id}", STELLAR_TESTNET.horizon_base))
         .send()
@@ -9805,7 +9853,11 @@ async fn fund_wallet_if_new(http: &reqwest::Client, account_id: &str) -> Result<
     if stellar_account(http, account_id).await?.is_some() {
         return Ok(());
     }
-    call_friendbot(http, account_id).await
+    call_friendbot(http, account_id).await?;
+    stellar_account_settled(http, account_id, WALLET_ACCOUNT_SETTLE)
+        .await?
+        .with_context(|| format!("Friendbot funded {account_id}, but Horizon doesn't show it yet - try again shortly"))?;
+    Ok(())
 }
 
 /// Testnet only: 10,000 XLM from Friendbot - creating the account if it
@@ -9813,6 +9865,7 @@ async fn fund_wallet_if_new(http: &reqwest::Client, account_id: &str) -> Result<
 async fn call_friendbot(http: &reqwest::Client, account_id: &str) -> Result<()> {
     let response = http
         .get(format!("{FRIENDBOT_URL}{account_id}"))
+        .timeout(FRIENDBOT_TIMEOUT)
         .send()
         .await
         .context("calling Friendbot")?;
@@ -9838,7 +9891,7 @@ impl WalletAccount {
         let secret = wallet::stellar_secret(seed, 0);
         let public = wallet::stellar_public(&secret);
         let account_id = wallet::stellar_account_id(&public);
-        let ledger = stellar_account(http, &account_id)
+        let ledger = stellar_account_settled(http, &account_id, WALLET_ACCOUNT_SETTLE)
             .await?
             .with_context(|| format!("the wallet account {account_id} isn't funded yet"))?;
         Ok(Self { secret, public, account_id, ledger })
@@ -9887,6 +9940,7 @@ async fn ensure_usdc_trustline(http: &reqwest::Client, seed: &wallet::Seed) -> R
 async fn prepare_wallet_account(http: &reqwest::Client, seed: &wallet::Seed, response: &mut serde_json::Value) {
     let account_id = wallet_account_id(seed);
     if let Err(error) = fund_wallet_if_new(http, &account_id).await {
+        eprintln!("chassis wallet {account_id} funding failed: {error:#}");
         response["funded"] = false.into();
         response["fund_error"] = format!("{error:#}").into();
         return;
@@ -9895,6 +9949,7 @@ async fn prepare_wallet_account(http: &reqwest::Client, seed: &wallet::Seed, res
     match ensure_usdc_trustline(http, seed).await {
         Ok(_) => response["usdc_trusted"] = true.into(),
         Err(error) => {
+            eprintln!("chassis wallet {account_id} USDC trustline failed: {error:#}");
             response["usdc_trusted"] = false.into();
             response["trust_error"] = format!("{error:#}").into();
         }
@@ -10042,7 +10097,7 @@ const WALLET_PAGE: &str = r##"<!doctype html>
   input[type=password] { width: 100%; box-sizing: border-box; padding: 6px; font: inherit; }
   label { display: block; margin: 0.75rem 0; }
   ul { padding-left: 1.2rem; }
-  .ok { color: var(--ok); } .bad { color: var(--bad); }
+  .ok { color: var(--ok); } .bad { color: var(--bad); overflow-wrap: anywhere; }
   [hidden] { display: none !important; }
 </style>
 <h1>Chassis wallet</h1>
@@ -10116,7 +10171,11 @@ function setupCard(onReady) {
       status.textContent = 'Creating your wallet, getting test XLM and adding USDC...';
       try {
         const r = await api('create', { passphrase: createPass.input.value });
-        show(phraseCard(r.phrase, createPass.input.value !== '', () => onReady(r)));
+        const card = phraseCard(r.phrase, createPass.input.value !== '', () => onReady(r));
+        const setupError = r.fund_error || r.trust_error;
+        if (setupError) card.prepend(el('p', { class: 'bad' }, 'Your wallet was created, but setting it up did not finish: ' +
+          setupError + '. Write down the words first; the wallet page can finish setup afterwards.'));
+        show(card);
       } catch (e) { fail(status, e); }
     } }, 'Create wallet'),
     el('button', { onclick: () => { restoreArea.hidden = false; } }, 'Restore from recovery words'),
@@ -10129,7 +10188,10 @@ async function walletHome() {
   if (!s.exists) return show(setupCard(walletHome));
   const status = el('p', { class: 'muted' });
   const trusted = s.usdc_balance !== null && s.usdc_balance !== undefined;
-  const balance = !s.funded ? 'not funded yet'
+  const balance = s.horizon_error
+    ? el('span', {}, el('span', { class: 'bad' }, 'Could not reach Stellar testnet: ' + s.horizon_error + ' '),
+        el('button', { onclick: walletHome }, 'Retry'))
+    : !s.funded ? 'not funded yet'
     : s.xlm_balance + ' XLM' + (trusted ? ', ' + s.usdc_balance + ' USDC' : '');
   const copy = el('button', { onclick: async () => {
     try { await navigator.clipboard.writeText(s.account_id); copy.textContent = 'Copied'; }
@@ -10157,7 +10219,7 @@ async function walletHome() {
       el('p', { class: 'muted' }, 'Address'), el('p', { class: 'mono address' }, s.account_id), copy,
       el('p', { class: 'muted' }, 'Balance'), el('p', {}, balance),
       usdc,
-      s.funded ? '' : el('button', { onclick: async () => {
+      s.funded || s.horizon_error ? '' : el('button', { onclick: async () => {
         status.textContent = 'Asking Friendbot for test XLM...';
         try { await api('fund'); walletHome(); } catch (e) { fail(status, e); }
       } }, 'Get test XLM'),
