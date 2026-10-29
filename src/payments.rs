@@ -1,5 +1,35 @@
 use super::*;
 
+// --- create-app payment: pay with USDC on Stellar or an EVM chain --------
+//
+// Users pay their own network fee on every chain (no sponsorship yet - see
+// [[project_create_app_wallet_payments]]). The UI is entirely data-driven
+// off GET /create-app/payment-options, so adding a token or network later
+// is a change to the constants below only - CREATE_APP_PAGE's markup/JS
+// never names a specific chain or token.
+//
+// Stellar: the wallet only signs (Stellar Wallets Kit's signTransaction
+// does not submit) - chassis itself submits the signed XDR to Horizon.
+//
+// EVM (Ethereum/Polygon): MetaMask both signs and submits in one call
+// (eth_sendTransaction) - there is no way to get a signed-but-unbroadcast
+// raw transaction out of MetaMask's dapp-facing provider. So the browser
+// gets a tx hash back immediately, and mining can take the better part of
+// a minute.
+//
+// Both handlers below start the Tenki sandbox the moment a payment is
+// *submitted* - not once it's confirmed - then independently verify the
+// actual on-chain effect (destination, asset, amount) from the chain's own
+// data (Horizon's decoded operation list; the EVM transaction's own
+// calldata) in the background, rather than trusting the client's claim of
+// having paid. If that verification doesn't pan out - the transaction
+// fails, never mines, or has already been redeemed - the session just
+// started is killed the same way a user-initiated stop is
+// (kill_unpaid_create_app_session). This trades a small window of free
+// compute (the time it takes verification to fail) for not making a
+// paying user wait out Horizon/RPC latency before they can start working -
+// a deliberate choice, not an oversight.
+
 pub(crate) const CREATE_APP_PRICE_USD_WHOLE: u64 = 1;
 pub(crate) const USDC_DECIMALS: u32 = 6;
 

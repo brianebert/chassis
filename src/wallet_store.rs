@@ -1,5 +1,7 @@
 use super::*;
 
+// ----- wallet key storage -----
+
 pub(crate) const WALLET_KEYCHAIN_SERVICE: &str = "engineering.chassis.wallet";
 // Holds the sealed BIP-39 seed. (Before 2026-10-28 it was
 // stellar-wallet.sealed holding the phrase's entropy - no longer read.)

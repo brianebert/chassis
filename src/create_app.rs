@@ -750,38 +750,3 @@ pub(crate) async fn run_create_app_session_inner(
 }
 
 pub(crate) const CREATE_APP_PAGE: &str = include_str!("pages/create_app.html");
-
-// ---------------------------------------------------------------------
-// Per-app browser origins and the chassis wallet
-// ---------------------------------------------------------------------
-//
-// Every app on a chassis used to share one browser origin
-// (http://127.0.0.1:<port>), so every app could read every other app's
-// localStorage/cookies/IndexedDB, and a wallet extension's per-site
-// permission covered all of them at once. Browsers resolve any
-// `*.localhost` name to loopback on their own (no DNS, no certificates, and
-// still a secure context), so with BOTTOM_UP_APP_ORIGINS=1 each app is
-// served at the root of http://<label>.localhost:<port>/. What changes:
-//
-// - On its own origin, an app's namespace-scoped routes are at `/`, so an
-//   app that derives its API prefix from location.pathname gets '' and
-//   works unchanged. The old prefixed paths still answer for fetches.
-// - Top-level navigations to an app page (`/<name>/x`, `/documents/<ns>/x`,
-//   on any host) are redirected to `/x` on that app's own origin. Fetches
-//   are never redirected: apps read other namespaces' documents (tss reads
-//   the root registry, chat reads each topic's document) and data access
-//   stays capability-based, as before.
-// - POSTs carrying a foreign Origin are refused, and the landing page's
-//   admin routes refuse POSTs from any app origin.
-// - The browser-set Origin header is now an unforgeable app identity, which
-//   is what the chassis wallet's per-app permission is keyed on.
-//
-// The chassis wallet: a BIP-39 wallet held by this process (src/wallet.rs),
-// sealed in DATA_DIR under a key kept in the macOS Keychain. Apps never see
-// keys or sign anything. An app asks to pay a pricing/<item> entry; the user
-// approves on http://wallet.localhost:<port>/, a separate origin apps can
-// neither script nor frame; chassis builds, signs and submits the payment,
-// then runs the same verification and receipt path an external wallet's
-// payment goes through. Stellar testnet only for now. Never active behind a
-// reverse proxy (any Forwarded/X-Forwarded-* header) or on a non-loopback
-// Host, so a public sidecar can't expose its operator's funds.
