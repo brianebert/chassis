@@ -45,11 +45,12 @@ pub(crate) fn spawn_namespace_idle_sweep() {
                     .collect()
             };
             for namespace in idle_namespaces {
-                graceful_stop_namespace(&namespace, "namespace idle sweep").await;
-                println!(
-                    "namespace idle sweep: torn down {namespace} after {}s idle",
-                    NAMESPACE_IDLE_TIMEOUT.as_secs()
-                );
+                if graceful_stop_namespace(&namespace, "namespace idle sweep").await {
+                    println!(
+                        "namespace idle sweep: torn down {namespace} after {}s idle",
+                        NAMESPACE_IDLE_TIMEOUT.as_secs()
+                    );
+                }
             }
         }
     });

@@ -155,18 +155,26 @@ pub(crate) fn ensure_namespace_syncing(
     provider: &SharedProviderInfo,
     namespace: &str,
 ) {
-    record_namespace_request(namespace);
     record_global_activity();
+    // Only namespaces in `provider` (the ones this machinery actually
+    // live-syncs) go into the idle sweep's activity map. Recording the root
+    // registry document too - every `/documents/<root>/neighbors` request
+    // did - made the sweep log "torn down" for it 5 minutes later while
+    // stopping nothing, since its sync isn't a registered task here.
+    let read_ticket = {
+        let info = provider.read().expect("provider lock poisoned");
+        let Some(document) = info.doc_namespace.get(namespace) else {
+            return;
+        };
+        document.read_ticket.clone()
+    };
+    record_namespace_request(namespace);
     if sync_registry().is_running(namespace) {
         return;
     }
     if is_sleep_paused() {
         return;
     }
-    let snapshot = provider_snapshot(provider);
-    let Some(document) = snapshot.doc_namespace.get(namespace) else {
-        return;
-    };
     println!("namespace {namespace} requested while idle, reactivating live sync");
     spawn_provider_live_sync(
         store.clone(),
@@ -175,7 +183,7 @@ pub(crate) fn ensure_namespace_syncing(
         gossip.clone(),
         presence_peers.clone(),
         namespace.to_string(),
-        document.read_ticket.clone(),
+        read_ticket,
         false,
     );
 }
@@ -210,15 +218,17 @@ pub(crate) fn ensure_namespace_syncing(
 /// `abort()`), and force-aborts as a last resort. Always clears this
 /// namespace's `NAMESPACE_ACTIVITY` entry regardless of whether a task was
 /// actually found, so callers don't need their own not-found branch just to
-/// keep that map from accumulating stale entries.
+/// keep that map from accumulating stale entries. Returns whether a task
+/// was actually found and stopped.
 ///
 /// Shared between `spawn_namespace_idle_sweep` (one namespace, on its own
 /// idle timeout) and the sleep-aware pause action (every namespace, all at
 /// once, on a lid-close or global-idle trigger) - same teardown, different
 /// callers deciding when it applies.
-pub(crate) async fn graceful_stop_namespace(namespace: &str, log_prefix: &str) {
-    if let Some(SyncTaskHandle { join, stop }) = sync_registry().take_for_graceful_stop(namespace)
-    {
+pub(crate) async fn graceful_stop_namespace(namespace: &str, log_prefix: &str) -> bool {
+    let task = sync_registry().take_for_graceful_stop(namespace);
+    let stopped = task.is_some();
+    if let Some(SyncTaskHandle { join, stop }) = task {
         let abort_handle = join.abort_handle();
         let _ = stop.send(());
         if tokio::time::timeout(Duration::from_secs(5), join)
@@ -233,6 +243,7 @@ pub(crate) async fn graceful_stop_namespace(namespace: &str, log_prefix: &str) {
         .lock()
         .expect("namespace activity lock poisoned")
         .remove(namespace);
+    stopped
 }
 
 pub(crate) async fn run_provider_live_sync_once(
