@@ -17,10 +17,39 @@
 # the intended policy (e.g. a read-only default, with write granted
 # separately) - deliberately kept simple for now.
 #
-# Usage: ./install-chassis.sh [port]
+# Usage: ./install-chassis.sh [--headless] [port]
 #   port - defaults to 4919 (unused locally; matches the gateway's own
 #          internal port for consistency - no actual conflict since this
 #          runs on a different machine).
+#
+#   --headless
+#     For a Mac that runs chassis with nobody logged in (a Mac mini server,
+#     installed over ssh). Installs a system launchd job
+#     (/Library/LaunchDaemons, run as your user; asks for sudo) instead of
+#     a per-login agent, so it starts at boot and survives logout. A login
+#     agent can't be loaded over ssh with nobody at the screen at all
+#     ("Bootstrap failed: 125: Domain does not support specified action").
+#     Differences from a normal install:
+#     - It waits, at every start, for the binary and DATA_DIR to exist, so
+#       an install on an external volume (a symlinked
+#       ~/Library/Application Support/chassis) starts once the volume is
+#       mounted instead of failing until then.
+#     - It keeps the Mac from idle-sleeping while chassis runs
+#       (caffeinate -i, released when chassis exits): asleep, a server is off
+#       the network. BOTTOM_UP_KEEP_AWAKE=0 in DATA_DIR/chassis.conf opts
+#       out. The display can still sleep.
+#     - The wallet keeps its sealing key in a file in DATA_DIR
+#       (BOTTOM_UP_WALLET_KEY_STORE=file): the login Keychain is locked
+#       with nobody logged in.
+#     - Voice is off (BOTTOM_UP_VOICE=0): no microphone, speaker or browser.
+#     Run it as your own user, not with sudo. If this port already has a
+#     normal install (e.g. one whose bootstrap failed over ssh), it is
+#     switched over: the login agent is removed and its DATA_DIR kept.
+#     For unattended recovery after a power cut, also consider
+#     `sudo pmset -a autorestart 1`; external volumes mount without a login
+#     only with `sudo defaults write
+#     /Library/Preferences/SystemConfiguration/autodiskmount
+#     AutomountDisksWithoutUserLogin -bool true` (unencrypted volumes).
 #
 #   ./install-chassis.sh --check-update
 #     Compares a combined hash of the installed binary AND the installer
@@ -80,6 +109,26 @@ UPDATE_BINARY="$UPDATE_INSTALL_DIR/bin/bottom_up"
 # byte-identical to the prior build).
 UPDATE_SCRIPT="$UPDATE_INSTALL_DIR/install-chassis.sh"
 RELEASE_LATEST_BASE="${CHASSIS_RELEASE_BASE:-https://github.com/brianebert/chassis-releases/releases/latest/download}"
+# Where --headless installs its system job; overridable for testing.
+DAEMON_DIR="${CHASSIS_LAUNCHD_DAEMON_DIR:-/Library/LaunchDaemons}"
+
+# launchd domain, and the command prefix, for a job's plist: a headless
+# (system) job is root's to load and edit, a normal one is the login
+# session's.
+plist_domain() {
+  case "$1" in
+    "$DAEMON_DIR"/*) echo "system" ;;
+    *) echo "gui/$(id -u)" ;;
+  esac
+}
+as_owner() {
+  local plist="$1"
+  shift
+  case "$plist" in
+    "$DAEMON_DIR"/*) sudo "$@" ;;
+    *) "$@" ;;
+  esac
+}
 
 # Combined script+binary hash, fixed order (script then binary) - matches
 # build.sh's chassis.sha256 exactly. If no persisted script copy exists
@@ -143,7 +192,7 @@ ensure_plist_env() {
     key="${entry%%=*}"
     value="${entry#*=}"
     if ! /usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$key" "$plist" >/dev/null 2>&1; then
-      /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:$key string $value" "$plist"
+      as_owner "$plist" /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:$key string $value" "$plist"
       echo "  added $key=$value to $(basename "$plist")" >&2
       changed=1
     fi
@@ -178,23 +227,24 @@ do_update() {
   NEW_HASH="$(cat "$NEW_SCRIPT" "$NEW_BINARY" | shasum -a 256 | awk '{print $1}')"
   OLD_HASH="$(local_combined_hash)"
 
-  UID_NUM="$(id -u)"
   shopt -s nullglob 2>/dev/null || true
-  PLISTS=("$HOME/Library/LaunchAgents"/engineering.chassis.sidecar-*.plist)
+  # Normal (login agent) and --headless (system daemon) jobs alike.
+  PLISTS=("$HOME/Library/LaunchAgents"/engineering.chassis.sidecar-*.plist "$DAEMON_DIR"/engineering.chassis.sidecar-*.plist)
 
   if [ "$NEW_HASH" = "$OLD_HASH" ]; then
     # Still apply missing plist env entries: the first --update onto a
     # release that introduces one runs the *previous* release's
     # do_update, which doesn't know about it - so a second --update (now
     # running this script) is what actually patches the plist.
-    local plist label patched=0
+    local plist label domain patched=0
     for plist in "${PLISTS[@]}"; do
       if [ -n "$(ensure_plist_env "$plist")" ]; then
         label="$(basename "$plist" .plist)"
+        domain="$(plist_domain "$plist")"
         echo "  restarting $label to apply its new environment"
-        launchctl bootout "gui/$UID_NUM/$label" 2>/dev/null || true
-        launchctl bootstrap "gui/$UID_NUM" "$plist" 2>/dev/null || true
-        launchctl kickstart "gui/$UID_NUM/$label"
+        as_owner "$plist" launchctl bootout "$domain/$label" 2>/dev/null || true
+        as_owner "$plist" launchctl bootstrap "$domain" "$plist" 2>/dev/null || true
+        as_owner "$plist" launchctl kickstart "$domain/$label"
         patched=$((patched + 1))
       fi
     done
@@ -211,7 +261,7 @@ do_update() {
   for plist in "${PLISTS[@]}"; do
     LABEL="$(basename "$plist" .plist)"
     echo "  bootout $LABEL"
-    launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+    as_owner "$plist" launchctl bootout "$(plist_domain "$plist")/$LABEL" 2>/dev/null || true
   done
 
   echo "installing new binary and installer script ($OLD_HASH -> $NEW_HASH)..."
@@ -230,8 +280,8 @@ do_update() {
     ensure_plist_env "$plist" >/dev/null
     LABEL="$(basename "$plist" .plist)"
     echo "  bootstrap+kickstart $LABEL"
-    launchctl bootstrap "gui/$UID_NUM" "$plist" 2>/dev/null || true
-    launchctl kickstart "gui/$UID_NUM/$LABEL"
+    as_owner "$plist" launchctl bootstrap "$(plist_domain "$plist")" "$plist" 2>/dev/null || true
+    as_owner "$plist" launchctl kickstart "$(plist_domain "$plist")/$LABEL"
   done
   echo "update complete."
 }
@@ -246,12 +296,25 @@ case "${1:-}" in
     ;;
 esac
 
+HEADLESS=""
+PORT="4919"
+for arg in "$@"; do
+  case "$arg" in
+    --headless) HEADLESS=1 ;;
+    -*) echo "error: unknown option $arg" >&2; exit 1 ;;
+    *) PORT="$arg" ;;
+  esac
+done
+if [ -n "$HEADLESS" ] && [ "$(id -u)" = 0 ]; then
+  echo "error: run --headless as your own user, not with sudo - it asks for sudo itself" >&2
+  echo "where it needs it, and runs chassis as whoever ran this." >&2
+  exit 1
+fi
+
 echo "This joins your Mac to the shared chassis.engineering/nobody.news network"
 echo "with write access to its shared app registry (same access every sidecar in"
 echo "that network already has - see this script's own header comment)."
 echo
-
-PORT="${1:-4919}"
 
 # Fetched live from the gateway chassis on 2026-10-20. The namespace half
 # never changes short of a full root-document rotation (same rare event
@@ -351,15 +414,32 @@ fi
 
 LABEL="engineering.chassis.sidecar-$PORT"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+DAEMON_PLIST="$DAEMON_DIR/$LABEL.plist"
 
-if [ -e "$DATA_DIR" ]; then
+# --headless over an existing normal install of this same port (typically
+# one whose bootstrap failed over ssh): switch it to a system job, keeping
+# its DATA_DIR. Only when the agent's own plist names this exact DATA_DIR,
+# so an unrelated DATA_DIR is never adopted.
+ADOPT=""
+if [ -n "$HEADLESS" ] && [ -e "$PLIST" ] && [ -e "$DATA_DIR" ] &&
+  [ "$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:DATA_DIR" "$PLIST" 2>/dev/null)" = "$DATA_DIR" ]; then
+  ADOPT=1
+fi
+
+if [ -e "$DAEMON_PLIST" ]; then
+  echo "error: $DAEMON_PLIST already exists - a headless job for this port is already installed." >&2
+  echo "Looking to update it instead? Run: $0 --check-update" >&2
+  exit 1
+fi
+
+if [ -e "$DATA_DIR" ] && [ -z "$ADOPT" ]; then
   echo "error: $DATA_DIR already exists - refusing to overwrite a possibly-real DATA_DIR." >&2
   echo "Remove it yourself first if you really want a fresh instance at this port." >&2
   echo "Looking to update an existing install instead? Run: $0 --check-update" >&2
   exit 1
 fi
 
-if [ -e "$PLIST" ]; then
+if [ -e "$PLIST" ] && [ -z "$ADOPT" ]; then
   echo "error: $PLIST already exists - a launchd job for this port may already be installed." >&2
   echo "Looking to update it instead? Run: $0 --check-update" >&2
   exit 1
@@ -368,9 +448,111 @@ fi
 # Must land in DATA_DIR itself (read_iroh_services_key in src/main.rs reads
 # <DATA_DIR>/iroh_api_key.txt) and before the binary's first start, since
 # bind_endpoint_with_services only checks for this file once, at bind time.
-mkdir -p "$DATA_DIR"
-echo "$IROH_API_KEY" > "$DATA_DIR/iroh_api_key.txt"
-chmod 600 "$DATA_DIR/iroh_api_key.txt"
+if [ -z "$ADOPT" ]; then
+  mkdir -p "$DATA_DIR"
+  echo "$IROH_API_KEY" > "$DATA_DIR/iroh_api_key.txt"
+  chmod 600 "$DATA_DIR/iroh_api_key.txt"
+fi
+
+if [ -n "$HEADLESS" ]; then
+  if [ -n "$ADOPT" ]; then
+    echo "switching the existing install on port $PORT to a headless system job (keeping $DATA_DIR)"
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+    rm "$PLIST"
+    echo "removed login agent $PLIST"
+  fi
+  # Messages from before chassis starts (the wait for its volume) go here,
+  # on the startup disk: the real log may be on a volume not mounted yet.
+  WAIT_LOG="$HOME/Library/Logs/$LABEL.log"
+  mkdir -p "$HOME/Library/Logs"
+  # Started by launchd at every boot: wait for the binary and DATA_DIR (an
+  # external volume may mount later), switch output to the real log, hold
+  # an idle-sleep assertion for exactly as long as chassis runs (caffeinate
+  # -w on this shell's pid, which `exec` hands to chassis), then become
+  # chassis, so launchd's signals reach it directly.
+  LAUNCHER='bin="$1"; data="$2"; log="$3"; dir="$4"; waited=0
+while [ ! -x "$bin" ] || [ ! -d "$data" ]; do
+  [ $((waited % 60)) -eq 0 ] && echo "$(date): waiting for $bin and $data (volume not mounted yet?)"
+  waited=$((waited + 1)); sleep 5
+done
+cd "$dir" || exit 1
+exec >>"$log" 2>&1
+echo "$(date): starting chassis (headless)"
+if ! grep -qsx "BOTTOM_UP_KEEP_AWAKE=0" "$data/chassis.conf"; then
+  /usr/bin/caffeinate -i -w $$ &
+fi
+exec "$bin"'
+  DAEMON_TMP="$(mktemp)"
+  cat > "$DAEMON_TMP" <<PLIST_EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$LABEL</string>
+    <key>UserName</key>
+    <string>$(id -un)</string>
+    <key>GroupName</key>
+    <string>$(id -gn)</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>$(printf '%s' "$LAUNCHER" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')</string>
+        <string>chassis-$PORT</string>
+        <string>$BINARY</string>
+        <string>$DATA_DIR</string>
+        <string>$LOG_FILE</string>
+        <string>$CHASSIS_DIR</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>$HOME</string>
+        <key>DATA_DIR</key>
+        <string>$DATA_DIR</string>
+        <key>BOTTOM_UP_LISTEN</key>
+        <string>127.0.0.1:$PORT</string>
+        <key>BOTTOM_UP_ROOT_TICKET</key>
+        <string>$ROOT_TICKET</string>
+        <key>BOTTOM_UP_TENKI_PROXY_URL</key>
+        <string>$TENKI_PROXY_URL</string>
+        <key>BOTTOM_UP_SLEEP_AWARE_SYNC</key>
+        <string>1</string>
+        <key>BOTTOM_UP_APP_ORIGINS</key>
+        <string>1</string>
+        <key>BOTTOM_UP_WALLET_KEY_STORE</key>
+        <string>file</string>
+        <key>BOTTOM_UP_VOICE</key>
+        <string>0</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>StandardOutPath</key>
+    <string>$WAIT_LOG</string>
+    <key>StandardErrorPath</key>
+    <string>$WAIT_LOG</string>
+</dict>
+</plist>
+PLIST_EOF
+  plutil -lint -s "$DAEMON_TMP"
+  echo "installing system job $DAEMON_PLIST (sudo may ask for your password)..."
+  sudo install -m 644 -o root -g wheel "$DAEMON_TMP" "$DAEMON_PLIST"
+  rm -f "$DAEMON_TMP"
+  sudo launchctl bootstrap system "$DAEMON_PLIST"
+  echo
+  echo "started: $LABEL on port $PORT, headless (DATA_DIR=$DATA_DIR, log=$LOG_FILE)"
+  echo "startup and volume-wait messages: $WAIT_LOG"
+  echo "check status:  sudo launchctl print system/$LABEL"
+  echo "stop for real: sudo launchctl bootout system/$LABEL"
+  echo "restart it:    sudo launchctl kickstart -k system/$LABEL"
+  echo "optional:      sudo pmset -a autorestart 1   (start again after a power cut)"
+  exit 0
+fi
 
 mkdir -p "$HOME/Library/LaunchAgents"
 cat > "$PLIST" <<PLIST_EOF
