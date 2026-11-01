@@ -465,6 +465,16 @@ if [ -n "$HEADLESS" ]; then
   # on the startup disk: the real log may be on a volume not mounted yet.
   WAIT_LOG="$HOME/Library/Logs/$LABEL.log"
   mkdir -p "$HOME/Library/Logs"
+  # macOS privacy protection (TCC) refuses a system job's writes to an
+  # external volume with "Operation not permitted", and with nobody logged
+  # in there is no prompt to approve. Seen on a Mac mini whose chassis
+  # folder was a symlink into /Volumes: the launcher restarted every 10 s.
+  ON_VOLUME=""
+  for p in "$CHASSIS_DIR" "$DATA_DIR" "$(dirname "$LOG_FILE")" "$(dirname "$BINARY")"; do
+    while [ ! -d "$p" ]; do p="$(dirname "$p")"; done
+    real="$(cd "$p" && pwd -P)"
+    case "$real" in /Volumes/*) ON_VOLUME="$p -> $real"; break ;; esac
+  done
   # Started by launchd at every boot: wait for the binary and DATA_DIR (an
   # external volume may mount later), switch output to the real log, hold
   # an idle-sleep assertion for exactly as long as chassis runs (caffeinate
@@ -476,6 +486,10 @@ while [ ! -x "$bin" ] || [ ! -d "$data" ]; do
   waited=$((waited + 1)); sleep 5
 done
 cd "$dir" || exit 1
+if ! ( : >>"$log" ) 2>/dev/null; then
+  echo "$(date): cannot write $log - on an external volume? macOS blocks a system job from writing there; move the chassis folder to the startup disk or give bottom_up Full Disk Access"
+  sleep 60; exit 1
+fi
 exec >>"$log" 2>&1
 echo "$(date): starting chassis (headless)"
 if ! grep -qsx "BOTTOM_UP_KEEP_AWAKE=0" "$data/chassis.conf"; then
@@ -551,6 +565,16 @@ PLIST_EOF
   echo "stop for real: sudo launchctl bootout system/$LABEL"
   echo "restart it:    sudo launchctl kickstart -k system/$LABEL"
   echo "optional:      sudo pmset -a autorestart 1   (start again after a power cut)"
+  if [ -n "$ON_VOLUME" ]; then
+    echo
+    echo "WARNING: chassis files are on an external volume:"
+    echo "    $ON_VOLUME"
+    echo "macOS blocks a headless system job from writing to external volumes, so chassis"
+    echo "will likely fail to start (\"Operation not permitted\" in $WAIT_LOG)."
+    echo "Fix: keep the chassis folder on the startup disk (replace the symlink with a real"
+    echo "folder), or grant Full Disk Access to $BINARY in System Settings >"
+    echo "Privacy & Security; that grant may need repeating after each --update."
+  fi
   exit 0
 fi
 
