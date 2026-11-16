@@ -256,10 +256,3 @@ if registered under a name, `/<name>/<path>`:
 | POST | `/wallet/pay/<item-id>` | Ask the chassis wallet to pay this app's own `pricing/<item-id>` (Stellar destination required). Must carry the app's own `Origin`. Returns `{request_id, approve_url, status_path}`; the user approves at `approve_url` |
 | GET | `/wallet/requests/<id>` | That pay request's state: `pending`, `processing`, `paid` (with `receipt`, same shape as `/payment/verify`), `rejected` or `failed` (with `error`) |
 | GET/HEAD | `/pricing` | Copy-paste-free form for setting `pricing/<item-id>` - same `/blob`+`/doc` writes as the pattern above, served regardless of write access (shows a read-only message if this sidecar lacks it) |
-
-For why each of these routes is shaped the way it is, and the history of
-changes to this API, see `RESTART_CHECKLIST.md`'s "Current chassis API"
-section - that file is the operator's reference (restarting a sidecar
-without breaking live sync); this file is the builder's reference. The
-route table itself should stay identical between the two; if you change
-one, update the other.

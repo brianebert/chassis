@@ -83,8 +83,6 @@ is ordinary HTML, CSS and JavaScript that calls its own node's HTTP API.
 | `install-chassis.sh`, `release/` | The macOS installer and release build. |
 | `API.md` | App developer reference. |
 | `HARDENING.md` | Trust model and open security issues. |
-| `RESTART_CHECKLIST.md` | Operator notes for restarting nodes without breaking sync. |
-| `PROPOSAL-*.md` | Design notes for past and possible changes. |
 
 ## License
 

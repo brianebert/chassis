@@ -8,8 +8,8 @@ covers the architecture, ready-made patterns, known gotchas, and the full
 route table.
 
 If you're working on chassis itself (this codebase, the Rust binary),
-`RESTART_CHECKLIST.md` is the operator's reference for its API and for
-restarting a running sidecar without silently breaking live sync.
+read `README.md` for the layout and `HARDENING.md` for the trust model
+before changing anything that touches access.
 
 The single most important fact, if you read nothing else: write access to
 a document is a property of which chassis instance is serving the
