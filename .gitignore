@@ -15,3 +15,17 @@
 # release/build.sh's output (universal binary, tarball, .pkg) - published
 # to github.com/brianebert/chassis-releases, not committed here.
 /release/out/
+
+# Secrets and private notes that live next to the code on the
+# maintainer's machine. Never commit these.
+/iroh_api_key.txt
+/MyJC prompt.txt
+/relay_stats.md
+*_key.txt
+*.key
+.env
+.env.*
+
+# Old log archives and macOS clutter
+/.data-*.log.*
+.DS_Store

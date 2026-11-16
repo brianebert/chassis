@@ -1,134 +1,140 @@
-# bottom_up hardening notes
+# chassis hardening notes
 
-Findings from reviewing `bottom_up/src/main.rs` as it moves toward being the
-canonical replacement for `iroh-service`. Line numbers are current as of this
-writing; re-check them if the file has moved on.
+What chassis trusts, what has been hardened, and what is still open.
+Checked against the code on 2026-11-16; function names are given instead
+of line numbers so this stays findable as files move.
+
+## Trust model
+
+Read this first. Several things that look like holes are deliberate.
+
+1. **Write access belongs to the node, not the caller.** A document is
+   writable through a chassis if that chassis holds the document's write
+   capability. There is no API key, login or auth header: anything that
+   can reach a chassis's HTTP port can use every write capability it
+   holds. This is safe only because chassis listens on loopback
+   (`127.0.0.1:4939` by default, `BOTTOM_UP_LISTEN`), so "can reach the
+   port" means "is a program on this machine" (see Open #3).
+
+2. **The public installer's root ticket grants write access to the fleet's
+   root document, on purpose.** `install-chassis.sh` ships `ROOT_TICKET`
+   with `Capability::Write` for the root namespace (`28f7400e…`). Every
+   chassis has to write to the root document: it announces itself under
+   `presence/<endpoint-id>` and publishes apps under `apps/<name>`. So
+   anyone who downloads the installer can write any key in the root
+   document. What limits the damage:
+   - `apps/<name>` entries carry a signature by the app namespace's own
+     write secret over the name and namespace (`verify_apps_proof` in
+     `src/directory.rs`). An entry without a valid proof is ignored, so
+     nobody can publish an app pointing at a namespace they can't write.
+   - App content lives in each app's own namespace, which root-document
+     writers cannot touch.
+
+   What it does not limit:
+   - **Name takeover.** A valid proof shows the publisher endorsed *their
+     own* namespace for a name, not that the name is theirs. Two
+     publishers claiming the same `apps/<name>` race under iroh-docs'
+     last-writer-wins (Data integrity #8), so a root writer can point a
+     popular name at their own app. Whether nodes that already imported
+     the old namespace follow the change has not been tested.
+   - **Junk and spoofed presence.** A root writer can add arbitrary keys,
+     or fake `presence/` entries that make nodes dial addresses that don't
+     answer. Nothing caps the root document's size.
+   - **Revocation.** Write capabilities can't be revoked in iroh-docs; the
+     only remedy for abuse is rotating to a new root namespace and
+     shipping a new installer.
+
+3. **Write capabilities are bearer secrets.** Whoever holds a document's
+   write ticket can write it, from anywhere, forever (see 2). Never paste
+   one where it could be shared, and rotate the namespace if one leaks.
+
+4. **The relay key in the installer is shared and public.** Fleet nodes
+   connect through an authenticated iroh-services relay, and the installer
+   includes the key so a new node can reach the fleet. Anyone can use that
+   relay with it; the cost of abuse falls on the relay's account.
 
 ## Done
 
-Applied to `handle_empty_host_request` / `serve_empty_host_until_ctrl_c`
-(lines 2562-2615 area):
+- **HTTP request limits** (`src/host.rs`, `src/config.rs`): an 8 MiB body
+  cap (`MAX_HOST_BODY_BYTES`, rejected with 413 before allocating),
+  timeouts on the request line, headers and body, an outer per-request
+  timeout, and a 256-connection semaphore
+  (`HOST_MAX_CONCURRENT_CONNECTIONS`).
+- **Endpoint key file** is created with mode 0600 (`src/provider.rs`), and
+  so is the wallet store (`src/wallet_store.rs`).
+- **`POST /doc` rate limit**: 30 new documents a minute, globally
+  (`DOC_CREATE_RATE_LIMIT`, `src/doc_request.rs`). It is the one route
+  that creates state without an existing capability.
+- **Per-app browser origins** (`src/app_origins.rs`, on when
+  `BOTTOM_UP_APP_ORIGINS=1`, which the installer sets): each app is served
+  from its own `<label>.localhost` origin, so apps can't read each other's
+  storage. POSTs with a foreign `Origin` are refused, and admin routes
+  refuse any app origin. This closes most of the old "stored script calls
+  a mutating route" problem for local installs.
+- **The wallet** is never active behind a reverse proxy (any `Forwarded` or
+  `X-Forwarded-*` header) or on a non-loopback `Host`, its approval page
+  is on its own origin (`wallet.localhost`), and apps never see keys.
 
-1. **Body size cap** — `MAX_HOST_BODY_BYTES` (8 MiB) rejects an oversized
-   `Content-Length` with `413` before allocating, instead of
-   `vec![0u8; content_length]` on an attacker-controlled size.
-2. **Read timeouts** — request line, header lines, and body read are each
-   wrapped in `timeout(HOST_READ_TIMEOUT, …)` (10s), plus an outer
-   `timeout(HOST_REQUEST_TIMEOUT, …)` (30s) around the whole per-connection
-   handler so a stalled downstream await can't hold a task forever.
-3. **Connection concurrency limit** — a `tokio::sync::Semaphore`
-   (`HOST_MAX_CONCURRENT_CONNECTIONS`, 256 permits) bounds concurrently
-   in-flight connections; once exhausted, new connections are dropped
-   immediately instead of queuing unboundedly.
+## Open
 
-## Outstanding
+Most important first.
 
-Ranked roughly by how much it matters, most first.
+1. **Apps share an origin when per-app origins are off.** Without
+   `BOTTOM_UP_APP_ORIGINS=1` (for example behind a reverse proxy), every
+   app shares one origin, so a script in any app's content can call
+   another app's writable routes on behalf of whoever views it. App
+   content arrives from any peer with write access to that app.
+   Fix: serve each app from its own host name behind proxies too, or
+   render untrusted content in a sandboxed iframe.
 
-1. **Stored content has full write access, no CSRF boundary.** Page content
-   is injected client-side via `innerHTML` (`COLLECTION_CLIENT_JS`,
-   `renderPageContent`), and the mutating endpoints (`/save-page`,
-   `/add-child-page`, `/link-page`, `/unlink-page`, `/delete-page`,
-   `/rename-page`) are gated only by "does this document have a write
-   ticket" (`apply_host_document_edit`, line 2859) — same-origin, no
-   per-request token. Since page content can arrive from any remote peer
-   with write access via live sync, a single malicious or compromised
-   writer can embed a `<script>` that silently calls
-   `fetch('/save-page', …)` on behalf of anyone who later views that page —
-   a self-propagating write, not just a defacement.
-   Fix: sandbox rendering (`<iframe sandbox>` with no `allow-same-origin`),
-   and/or require a CSRF token on the mutating endpoints that injected
-   content can't know.
+2. **The provider-info file isn't permission-locked.** It holds write
+   tickets, but `persist_provider_info` / `persist_provider_info_sync`
+   (`src/provider.rs`) write it with the default umask, unlike the
+   endpoint key. Fix: create it 0600 the same way.
 
-2. **`.iroh-doc-index-provider.json` isn't permission-locked.**
-   `persist_provider_info` (line 3238) writes it with `tokio::fs::write` and
-   the default umask, even though it holds write tickets — bearer
-   capabilities for the document. Compare `load_or_create_endpoint_secret`
-   (line 3194), which explicitly `chmod`s the endpoint key to `0o600`.
-   Fix: apply the same `set_permissions(0o600)` treatment to the provider
-   info file.
+3. **No guard against listening publicly.** Nothing stops
+   `BOTTOM_UP_LISTEN` from naming a public interface, and then every write
+   capability on the node is open to the network, in cleartext (chassis
+   speaks plain HTTP/1.1). Public nodes today sit behind a TLS reverse
+   proxy that limits which paths it forwards. Fix: refuse a non-loopback
+   listen address unless an explicit setting confirms a proxy is in
+   front, and add a bearer-token check on mutating routes in that mode.
 
-3. **No auth of the caller, only of the document.** Every write check is
-   "does this doc have a write ticket," never "is this HTTP caller allowed
-   to use it." `iroh-service` has a whole ACL layer (`auth.rs`) for this;
-   `bottom_up` has nothing analogous. Fine while bound to loopback, but
-   nothing stops `BOTTOM_UP_LISTEN` from being pointed at a public interface
-   with the same posture.
-   Fix: bearer-token check on mutating routes when not bound to loopback —
-   the `TSS_ADMIN_TOKEN` pattern the bootstrap scripts already use for
-   `iroh-service` is a reasonable model to copy.
+4. **`Transfer-Encoding` is ignored.** The header parser in `src/host.rs`
+   only reads `Content-Length`; a chunked request is treated as having an
+   empty body instead of being rejected. Harmless alone, but the classic
+   setup for request smuggling behind a proxy. Fix: answer any request
+   carrying `Transfer-Encoding` with 400.
 
-4. **Plaintext only, no TLS.** `write_async_http_response` writes raw
-   HTTP/1.1 with no transport security. Reasonable behind a
-   TLS-terminating reverse proxy, but there's no guard today stopping a
-   non-loopback `BOTTOM_UP_LISTEN` from serving cleartext directly.
-   Fix: refuse to bind a non-loopback address unless an explicit env var
-   confirms a proxy/TLS is in front.
+5. **SVG is served as `image/svg+xml`, with no `nosniff`.** `mime_for_name`
+   (`src/presenter.rs`) lets an uploaded SVG carry script, which runs when
+   the SVG is opened directly. With per-app origins it runs only in that
+   app's own origin. Fix: `X-Content-Type-Options: nosniff` on every
+   response, and serve SVG as an attachment or from a separate origin.
 
-5. **`Transfer-Encoding` isn't recognized.** The header loop in
-   `handle_empty_host_request` only understands `Content-Length`; a chunked
-   request silently gets treated as `content_length = 0` instead of being
-   rejected. Harmless standalone (no keep-alive, no proxy in front today),
-   but it's the classic setup for request smuggling once this sits behind a
-   proxy that does support chunked encoding.
-   Fix: `400 Bad Request` on any request carrying `Transfer-Encoding`.
+6. **Writes have no rate limit beyond `POST /doc`.** Repeated blob uploads
+   and document writes from one client are bounded only by the connection
+   limit. Blob GC removes unreferenced content, but a client can still
+   grow storage quickly. Fix: a light per-namespace limit on writes.
 
-6. **`.svg` blobs are served as `image/svg+xml`.** `mime_for_name`
-   (line 3471) lets an uploaded SVG carry `<script>`; inert when embedded
-   via `<img>`, but a direct navigation to `/blob/<hash>/<name>.svg`
-   executes it in the site's origin — same underlying issue as #1 via a
-   different entry point.
-   Fix: `X-Content-Type-Options: nosniff` on all responses, plus either
-   stripping script from uploaded SVGs or serving blob content from a
-   separate origin so a successful injection can't reach the API surface.
-
-7. **No per-namespace write-rate limiting.** The connection semaphore
-   bounds concurrent connections but not repeated calls from one client.
-   Each edit writes a new blob and rebuilds the whole collection chain to
-   root; no garbage collection of superseded versions was found, so
-   sustained churn is a storage-growth vector as much as a CPU one.
-   Fix: a light rate limit on the mutating endpoints specifically.
+7. **Root-document abuse** (Trust model #2): no size cap on the root
+   document, and no defence against `apps/<name>` takeover beyond
+   last-writer-wins.
 
 ## Data integrity
 
-Not a security issue on its own, but worth tracking alongside the above:
-
-8. **Lost-update race in document editing.** Every edit endpoint
-   (`build_document_mutation`, line 1279 — `/save-page`, `/add-child-page`,
-   `/link-page`, `/unlink-page`, `/delete-page`, `/rename-page`) follows
-   read-current-hashes → rebuild collections → `publish_document_mutation`
-   (line 1842) → `set_doc_hash` (line 1882), with no compare-and-swap or
-   lock guarding that sequence. Two concurrent writers — two requests
-   hitting the same process, or two different machines that both hold a
-   write ticket for the same document via live sync — can both read the
-   same starting hash and each publish independently; the second
-   `set_doc_hash` silently overwrites the first with no conflict error, so
-   one edit is dropped without a trace.
-   This is worse than a same-process bug: write tickets get imported and
-   honored by remote receivers (`is_write_ticket` checks at import time), so
-   the race isn't hypothetical — it's inherent to the current multi-writer
-   design.
-   Fix options, in order of how much they actually solve versus how much
-   they cost to build:
-     - **Single-writer funneling** — only one process ever holds a write
-       ticket; every other sidecar forwards edit requests to it over the
-       network instead of writing locally. A `tokio::sync::Mutex` around
-       the read-rebuild-publish sequence is then genuinely sufficient,
-       because there's only one writer. Smallest change, strictly correct.
-     - **Lease-based lock over iroh-docs itself** — a `lock` entry with an
-       owner, fencing token, and expiry, acquired before mutating and
-       settled with a short propagation delay before trusting it. Doesn't
-       require new infrastructure, but only reduces the race window (no
-       atomic compare-and-swap exists in iroh-docs to build a true mutex
-       on), and adds real complexity: acquire/settle/retry logic, tie-break
-       rules for simultaneous acquisition, and latency on every edit.
-     - **Conflict-tolerant data model** — stop treating "root/pages
-       collection hash" as one value to overwrite; make page edits
-       independent, mergeable entries so iroh-docs' per-key last-writer-wins
-       semantics are actually correct instead of a lossy compound operation.
-       Most invasive, but the only option that's correct without any
-       coordination step.
-   A `tokio::sync::Mutex` on its own — in-process only — does not fix this:
-   it has no visibility across machines, so it only helps the same-process
-   case (e.g. two browser tabs against one sidecar), not the cross-machine
-   case the live-sync design is built around.
+8. **Lost updates between writers.** Changing an app is: read the current
+   collection, `POST /collection` with `base`, then set `app.collection`.
+   There is no compare-and-swap, so two writers (two tabs, or two nodes
+   holding the same write capability) can start from the same base, and
+   the second write silently drops the first's change. The same
+   last-writer-wins rule decides `apps/<name>` races in the root document.
+   Options, cheapest first:
+   - **One writer per document.** Keep each write capability on one node;
+     an in-process mutex then fully fixes the same-node case.
+   - **A lease in the document itself** (owner, fencing token, expiry).
+     Narrows the window but can't close it, since iroh-docs has no atomic
+     compare-and-swap, and it adds latency to every write.
+   - **A mergeable data model.** Store independent entries per file or
+     item so iroh-docs' per-key last-writer-wins is correct by itself.
+     The most work, and the only option that needs no coordination.

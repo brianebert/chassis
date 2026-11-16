@@ -253,13 +253,13 @@ echo
 
 PORT="${1:-4919}"
 
-# Fetched live from the gateway chassis on 2026-10-20. The namespace half never changes short of a
-# full root-document rotation (same rare event class as tss's own
-# 2026-09-08 rotation); the nodes half can go stale if the gateway's own
-# network setup ever changes, though gossip/presence-based rediscovery has
-# been observed routing around stale entries once any one contact
-# succeeds. Refresh by re-running the same curl against the gateway if this
-# ever stops working.
+# Fetched live from the gateway chassis on 2026-10-20. The namespace half
+# never changes short of a full root-document rotation (same rare event
+# class as tss's own 2026-09-08 rotation); the nodes half can go stale if
+# the gateway's own network setup ever changes, though gossip/presence-based
+# rediscovery has been observed routing around stale entries once any one
+# contact succeeds. Refresh it from the gateway chassis's root-document
+# ticket if this ever stops working.
 ROOT_NAMESPACE="28f7400ea6105f5cb1dc0e3d61709e546d8a7bb7565c239edab9f01fb595eeeb"
 ROOT_TICKET="appaaaaaic25razkmn7j5j5s37fgottehwjefjpfgk5xjkfc6ngkha45sux4aa4wvqq4zkussyhpsbxmsnhwq6lupmjnhc7vurt35ttqlims4j7qiyhaazgq5duobztulzpmvzhm4rxgz2ha3thnvzhgnlfoj4c45lto4ys44tfnrqxsltjojxwqlltozrs4y3pnuxqcaakbifadp6qaiaqacroaac37uacaeaau6aaak75aaqbachw5qc5x7iaeaiavqn6aan72abacafmdpuadp6qai"
 
