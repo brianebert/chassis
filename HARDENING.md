@@ -1,8 +1,9 @@
 # chassis hardening notes
 
 What chassis trusts, what has been hardened, and what is still open.
-Checked against the code on 2026-11-16; function names are given instead
-of line numbers so this stays findable as files move.
+Checked against the code on 2026-11-16, and updated the same day when
+three open items were fixed. Function names are given instead of line
+numbers so this stays findable as files move.
 
 ## Trust model
 
@@ -14,7 +15,9 @@ Read this first. Several things that look like holes are deliberate.
    can reach a chassis's HTTP port can use every write capability it
    holds. This is safe only because chassis listens on loopback
    (`127.0.0.1:4939` by default, `BOTTOM_UP_LISTEN`), so "can reach the
-   port" means "is a program on this machine" (see Open #3).
+   port" means "is a program on this machine". chassis refuses to start on
+   any other address unless `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` says a
+   proxy or firewall is in front (see Done).
 
 2. **The public installer's root ticket grants write access to the fleet's
    root document, on purpose.** `install-chassis.sh` ships `ROOT_TICKET`
@@ -74,6 +77,41 @@ Read this first. Several things that look like holes are deliberate.
 - **The wallet** is never active behind a reverse proxy (any `Forwarded` or
   `X-Forwarded-*` header) or on a non-loopback `Host`, its approval page
   is on its own origin (`wallet.localhost`), and apps never see keys.
+- **Provider info is owner-only.** `.iroh-doc-index-provider.json` holds
+  write tickets. `persist_provider_info` / `persist_provider_info_sync`
+  (`src/provider.rs`) now create it 0600, and tighten a file an older
+  build left world-readable the next time they write it. Tests:
+  `provider::tests`.
+- **Request framing is unambiguous or refused.** chassis only
+  understands `Content-Length` bodies. It used to treat a chunked body as
+  empty and an unparseable `Content-Length` as zero, the classic setup for
+  request smuggling behind a proxy. Now, before any body is read
+  (`read_request_headers` / `request_body_length`, `src/host.rs`):
+  - any `Transfer-Encoding` header gets 400, whatever its value and
+    whatever else the request says;
+  - a `Content-Length` that isn't a plain run of digits (non-numeric,
+    negative, signed) or overflows gets 400;
+  - more than one `Content-Length` header gets 400, even with identical
+    values;
+  - a malformed header line (no colon, empty name, whitespace before the
+    colon, a folded continuation line, or bytes that aren't UTF-8) gets
+    400, as RFC 9112 requires;
+  - a single valid value over 8 MiB still gets 413.
+
+  Malformed input gets a 400 response, not a dropped connection. Tests:
+  `host::tests`.
+- **Non-loopback listening needs an explicit override.** At startup
+  `resolve_listen_address` (`src/host.rs`) resolves `BOTTOM_UP_LISTEN`
+  once, and `validate_listen_addresses` refuses the result if any address
+  isn't loopback, unless `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` is set,
+  which logs a warning. `0.0.0.0`, `[::]` and IPv4-mapped addresses are
+  refused too, and so is a name resolving to a mix of loopback and other
+  addresses. The host then binds exactly the validated addresses (all of
+  them: `localhost` gets both 127.0.0.1 and ::1), never the name, so DNS
+  can't hand the bind a different answer than the check saw. This is a
+  guard, not authentication: with the override set, the node is still
+  open to whoever reaches it, over plain HTTP (Open #2 covers adding a
+  token). Tests: `host::tests`.
 
 ## Open
 
@@ -87,37 +125,25 @@ Most important first.
    Fix: serve each app from its own host name behind proxies too, or
    render untrusted content in a sandboxed iframe.
 
-2. **The provider-info file isn't permission-locked.** It holds write
-   tickets, but `persist_provider_info` / `persist_provider_info_sync`
-   (`src/provider.rs`) write it with the default umask, unlike the
-   endpoint key. Fix: create it 0600 the same way.
+2. **No caller authentication when deliberately exposed.** With
+   `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1`, every write capability on the
+   node is open to whoever reaches the port, in cleartext. Public nodes
+   today sit behind a TLS reverse proxy that limits which paths it
+   forwards. Fix: a bearer-token check on mutating routes whenever the
+   override is set.
 
-3. **No guard against listening publicly.** Nothing stops
-   `BOTTOM_UP_LISTEN` from naming a public interface, and then every write
-   capability on the node is open to the network, in cleartext (chassis
-   speaks plain HTTP/1.1). Public nodes today sit behind a TLS reverse
-   proxy that limits which paths it forwards. Fix: refuse a non-loopback
-   listen address unless an explicit setting confirms a proxy is in
-   front, and add a bearer-token check on mutating routes in that mode.
-
-4. **`Transfer-Encoding` is ignored.** The header parser in `src/host.rs`
-   only reads `Content-Length`; a chunked request is treated as having an
-   empty body instead of being rejected. Harmless alone, but the classic
-   setup for request smuggling behind a proxy. Fix: answer any request
-   carrying `Transfer-Encoding` with 400.
-
-5. **SVG is served as `image/svg+xml`, with no `nosniff`.** `mime_for_name`
+3. **SVG is served as `image/svg+xml`, with no `nosniff`.** `mime_for_name`
    (`src/presenter.rs`) lets an uploaded SVG carry script, which runs when
    the SVG is opened directly. With per-app origins it runs only in that
    app's own origin. Fix: `X-Content-Type-Options: nosniff` on every
    response, and serve SVG as an attachment or from a separate origin.
 
-6. **Writes have no rate limit beyond `POST /doc`.** Repeated blob uploads
+4. **Writes have no rate limit beyond `POST /doc`.** Repeated blob uploads
    and document writes from one client are bounded only by the connection
    limit. Blob GC removes unreferenced content, but a client can still
    grow storage quickly. Fix: a light per-namespace limit on writes.
 
-7. **Root-document abuse** (Trust model #2): no size cap on the root
+5. **Root-document abuse** (Trust model #2): no size cap on the root
    document, and no defence against `apps/<name>` takeover beyond
    last-writer-wins.
 

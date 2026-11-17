@@ -59,7 +59,8 @@ Useful settings, all environment variables:
 | Variable | Meaning |
 |---|---|
 | `DATA_DIR` | Where the node keeps its key, documents and blobs. Defaults to `bottom_up/` in the checkout; set it explicitly, one per node. |
-| `BOTTOM_UP_LISTEN` | HTTP listen address. Default `127.0.0.1:4939`. Keep it on loopback (see HARDENING.md). |
+| `BOTTOM_UP_LISTEN` | HTTP listen address. Default `127.0.0.1:4939`. A name is resolved once and every address it resolves to is bound. chassis refuses a non-loopback address (see HARDENING.md). |
+| `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` | Allow a non-loopback `BOTTOM_UP_LISTEN`. Only behind a reverse proxy or firewall: the node has no caller authentication. |
 | `BOTTOM_UP_ROOT_TICKET` | Ticket for the root document to join. Needed only the first time a `DATA_DIR` starts; `install-chassis.sh` has the public network's. Without it, the node runs on its own. |
 | `BOTTOM_UP_APP_ORIGINS=1` | Serve each app from its own `<name>.localhost` origin. Recommended for local installs. |
 
