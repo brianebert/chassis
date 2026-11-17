@@ -130,7 +130,14 @@ async fn real_main() -> Result<()> {
     let args = std::env::args().collect::<Vec<_>>();
     if args.len() == 1 {
         let listen = std::env::var(LISTEN_ENV).unwrap_or_else(|_| "127.0.0.1:4939".to_string());
-        return serve_document_host(&repo_root, Box::leak(listen.into_boxed_str())).await;
+        let listen_addresses =
+            resolve_listen_address(&listen, env_flag(ALLOW_NON_LOOPBACK_LISTEN_ENV))?;
+        return serve_document_host(
+            &repo_root,
+            Box::leak(listen.into_boxed_str()),
+            listen_addresses,
+        )
+        .await;
     }
     if args.get(1).map(String::as_str) == Some("doc-index-import") {
         let ticket = args
@@ -284,7 +291,11 @@ fn print_remote_info(label: &str, info: Option<RemoteInfo>) {
     }
 }
 
-async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<()> {
+async fn serve_document_host(
+    repo_root: &Path,
+    listen: &'static str,
+    listen_addresses: Vec<std::net::SocketAddr>,
+) -> Result<()> {
     println!("opening bottom_up filesystem blob store");
     let bottom_up_dir = runtime_dir(repo_root);
     let store_root = bottom_up_dir.join(STORE_DIR);
@@ -528,6 +539,7 @@ async fn serve_document_host(repo_root: &Path, listen: &'static str) -> Result<(
         gossip,
         presence_peers,
         listen,
+        listen_addresses,
     )
     .await?;
     if SELF_RESTART_REQUESTED.load(Ordering::Relaxed) {

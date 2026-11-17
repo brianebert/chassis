@@ -7,15 +7,13 @@ use super::*;
 /// `127.0.0.1`). So with per-app origins on, an IPv4-loopback listen address
 /// also gets an IPv6-loopback twin on the same port. Best-effort: a host
 /// without IPv6 just keeps the IPv4 socket.
-pub(crate) async fn bind_ipv6_loopback_twin(listen: &str) -> Option<tokio::net::TcpListener> {
+pub(crate) async fn bind_ipv6_loopback_twin(
+    addresses: &[std::net::SocketAddr],
+) -> Option<tokio::net::TcpListener> {
     if !APP_ORIGINS_ENABLED.load(Ordering::Relaxed) {
         return None;
     }
-    let addr: std::net::SocketAddr = listen.parse().ok()?;
-    if addr.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
-        return None;
-    }
-    let twin = std::net::SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), addr.port());
+    let twin = ipv6_loopback_twin(addresses)?;
     match tokio::net::TcpListener::bind(twin).await {
         Ok(listener) => {
             println!("also listening on http://{twin}/");
@@ -28,17 +26,111 @@ pub(crate) async fn bind_ipv6_loopback_twin(listen: &str) -> Option<tokio::net::
     }
 }
 
-pub(crate) async fn accept_either(
-    primary: &tokio::net::TcpListener,
-    secondary: Option<&tokio::net::TcpListener>,
+/// The twin address for `bind_ipv6_loopback_twin`: `[::1]` on the port of a
+/// 127.0.0.1 address, unless `[::1]` on that port is already being bound
+/// (as when `localhost` resolves to both).
+pub(crate) fn ipv6_loopback_twin(
+    addresses: &[std::net::SocketAddr],
+) -> Option<std::net::SocketAddr> {
+    let ipv4 = addresses
+        .iter()
+        .find(|addr| addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))?;
+    let twin = std::net::SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), ipv4.port());
+    (!addresses.contains(&twin)).then_some(twin)
+}
+
+/// Waits for a connection on any of the host's listeners.
+pub(crate) async fn accept_any(
+    listeners: &[tokio::net::TcpListener],
 ) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
-    match secondary {
-        None => primary.accept().await,
-        Some(secondary) => tokio::select! {
-            result = primary.accept() => result,
-            result = secondary.accept() => result,
-        },
+    let accepts = listeners.iter().map(|listener| Box::pin(listener.accept()));
+    futures_util::future::select_all(accepts).await.0
+}
+
+/// Resolves `BOTTOM_UP_LISTEN` once and checks the result with
+/// `validate_listen_addresses`. The host binds only the addresses returned
+/// here, so the name is never resolved a second time between the check and
+/// the bind.
+pub(crate) fn resolve_listen_address(
+    listen: &str,
+    allow_non_loopback: bool,
+) -> Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let addresses = listen
+        .to_socket_addrs()
+        .with_context(|| format!("{LISTEN_ENV}={listen} is not a valid listen address"))?
+        .collect();
+    validate_listen_addresses(listen, addresses, allow_non_loopback)
+}
+
+/// Refuses a listen address that resolves to anything but loopback, unless
+/// `allow_non_loopback` (from `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN`) says a
+/// proxy or firewall is in front. Write access belongs to the node, not the
+/// caller, so a chassis reachable from the network hands every write
+/// capability it holds to whoever connects.
+///
+/// Returns every resolved address, deduplicated, in resolution order; the
+/// host binds all of them (`localhost` gets both 127.0.0.1 and ::1). A set
+/// mixing loopback and non-loopback addresses is refused as a whole without
+/// the override, rather than silently trimmed to its loopback part.
+pub(crate) fn validate_listen_addresses(
+    original: &str,
+    addresses: Vec<std::net::SocketAddr>,
+    allow_non_loopback: bool,
+) -> Result<Vec<std::net::SocketAddr>> {
+    let mut validated = Vec::with_capacity(addresses.len());
+    for address in addresses {
+        if !validated.contains(&address) {
+            validated.push(address);
+        }
     }
+    if validated.is_empty() {
+        anyhow::bail!("{LISTEN_ENV}={original} resolves to no address");
+    }
+    let non_loopback = validated
+        .iter()
+        .filter(|addr| !addr.ip().is_loopback())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    if non_loopback.is_empty() {
+        return Ok(validated);
+    }
+    let non_loopback = non_loopback.join(", ");
+    if allow_non_loopback {
+        eprintln!(
+            "WARNING: listening on non-loopback {original} ({non_loopback}) because \
+             {ALLOW_NON_LOOPBACK_LISTEN_ENV} is set. Anyone who can reach this \
+             port can use every write capability this chassis holds, over \
+             plain HTTP."
+        );
+        return Ok(validated);
+    }
+    anyhow::bail!(
+        "refusing to listen on {original}: {non_loopback} is not a loopback address, \
+         and anyone who can reach it could use every write capability this chassis \
+         holds, over plain HTTP. Use 127.0.0.1:<port>, or set \
+         {ALLOW_NON_LOOPBACK_LISTEN_ENV}=1 if a reverse proxy or firewall \
+         controls who reaches it"
+    )
+}
+
+/// Binds exactly the addresses `validate_listen_addresses` returned. `listen`
+/// only labels errors; it is never resolved again.
+pub(crate) async fn bind_listen_addresses(
+    listen: &str,
+    addresses: &[std::net::SocketAddr],
+) -> Result<Vec<tokio::net::TcpListener>> {
+    if addresses.is_empty() {
+        anyhow::bail!("{LISTEN_ENV}={listen} has no address to bind");
+    }
+    let mut listeners = Vec::with_capacity(addresses.len());
+    for &address in addresses {
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .with_context(|| format!("binding {address} ({LISTEN_ENV}={listen})"))?;
+        listeners.push(listener);
+    }
+    Ok(listeners)
 }
 
 pub(crate) async fn serve_empty_host_until_ctrl_c(
@@ -50,15 +142,17 @@ pub(crate) async fn serve_empty_host_until_ctrl_c(
     gossip: Gossip,
     presence_peers: SharedPresencePeers,
     listen: &'static str,
+    listen_addresses: Vec<std::net::SocketAddr>,
 ) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("binding {listen}"))?;
-    let ipv6_listener = bind_ipv6_loopback_twin(listen).await;
+    let mut listeners = bind_listen_addresses(listen, &listen_addresses).await?;
+    for address in &listen_addresses[1..] {
+        println!("also listening on http://{address}/");
+    }
+    listeners.extend(bind_ipv6_loopback_twin(&listen_addresses).await);
     let connection_limit = Arc::new(Semaphore::new(HOST_MAX_CONCURRENT_CONNECTIONS));
     loop {
         tokio::select! {
-            result = accept_either(&listener, ipv6_listener.as_ref()) => {
+            result = accept_any(&listeners) => {
                 let (stream, _) = result.context("accepting HTTP host connection")?;
                 let Ok(permit) = connection_limit.clone().try_acquire_owned() else {
                     eprintln!("host connection limit reached; dropping connection");
@@ -1338,6 +1432,171 @@ mod tests {
                 TRANSFER_ENCODING_REFUSAL,
                 "{raw:?}"
             );
+        }
+    }
+
+    #[test]
+    fn loopback_listen_addresses_are_accepted() {
+        for listen in [
+            "127.0.0.1:4939",
+            "127.0.0.2:4939",
+            "[::1]:4939",
+            "localhost:4939",
+        ] {
+            assert!(resolve_listen_address(listen, false).is_ok(), "{listen}");
+        }
+    }
+
+    #[test]
+    fn non_loopback_listen_addresses_are_refused() {
+        for listen in [
+            "0.0.0.0:4939",
+            "[::]:4939",
+            "192.168.1.10:4939",
+            "10.10.10.1:4919",
+            "203.0.113.7:80",
+            "[2001:db8::1]:4939",
+            // IPv4-mapped loopback: refused, since the socket is IPv6.
+            "[::ffff:127.0.0.1]:4939",
+        ] {
+            let error = resolve_listen_address(listen, false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("refusing to listen"), "{listen}: {error}");
+            // The message names the override, so it is discoverable.
+            assert!(
+                error.contains(ALLOW_NON_LOOPBACK_LISTEN_ENV),
+                "{listen}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_override_allows_non_loopback() {
+        for listen in ["0.0.0.0:4939", "[::]:4939", "192.168.1.10:4939"] {
+            assert!(resolve_listen_address(listen, true).is_ok(), "{listen}");
+        }
+    }
+
+    #[test]
+    fn invalid_listen_address_is_an_error_even_with_the_override() {
+        for listen in ["not an address", "127.0.0.1", ":4939"] {
+            assert!(resolve_listen_address(listen, false).is_err(), "{listen}");
+            assert!(resolve_listen_address(listen, true).is_err(), "{listen}");
+        }
+    }
+
+    fn socket(address: &str) -> std::net::SocketAddr {
+        address.parse().unwrap()
+    }
+
+    #[test]
+    fn literal_loopback_addresses_validate_to_themselves() {
+        for address in ["127.0.0.1:4939", "[::1]:4939"] {
+            let validated = validate_listen_addresses(address, vec![socket(address)], false);
+            assert_eq!(validated.unwrap(), vec![socket(address)], "{address}");
+        }
+    }
+
+    #[test]
+    fn localhost_keeps_every_loopback_address_in_order() {
+        let resolved = vec![
+            socket("[::1]:4939"),
+            socket("127.0.0.1:4939"),
+            socket("[::1]:4939"),
+        ];
+        let validated = validate_listen_addresses("localhost:4939", resolved, false).unwrap();
+        assert_eq!(
+            validated,
+            vec![socket("[::1]:4939"), socket("127.0.0.1:4939")]
+        );
+    }
+
+    #[test]
+    fn mixed_loopback_and_non_loopback_is_refused_whole() {
+        let resolved = vec![socket("127.0.0.1:4939"), socket("192.168.1.10:4939")];
+        let error = validate_listen_addresses("example.test:4939", resolved.clone(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("refusing to listen"), "{error}");
+        assert!(error.contains("192.168.1.10:4939"), "{error}");
+        assert!(error.contains(ALLOW_NON_LOOPBACK_LISTEN_ENV), "{error}");
+        let validated = validate_listen_addresses("example.test:4939", resolved.clone(), true);
+        assert_eq!(validated.unwrap(), resolved);
+    }
+
+    #[test]
+    fn non_loopback_needs_the_override() {
+        let resolved = vec![socket("0.0.0.0:4939"), socket("[2001:db8::1]:4939")];
+        assert!(validate_listen_addresses("example.test:4939", resolved.clone(), false).is_err());
+        let validated = validate_listen_addresses("example.test:4939", resolved.clone(), true);
+        assert_eq!(validated.unwrap(), resolved);
+    }
+
+    #[test]
+    fn empty_resolution_is_an_error_even_with_the_override() {
+        for allow in [false, true] {
+            let error = validate_listen_addresses("nothing.test:4939", Vec::new(), allow)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("resolves to no address"), "{error}");
+        }
+    }
+
+    #[test]
+    fn ipv6_twin_only_when_ipv4_loopback_lacks_one() {
+        assert_eq!(
+            ipv6_loopback_twin(&[socket("127.0.0.1:4939")]),
+            Some(socket("[::1]:4939"))
+        );
+        for addresses in [
+            vec![socket("127.0.0.1:4939"), socket("[::1]:4939")],
+            vec![socket("[::1]:4939")],
+            vec![socket("127.0.0.2:4939")],
+            vec![socket("192.168.1.10:4939")],
+        ] {
+            assert_eq!(ipv6_loopback_twin(&addresses), None, "{addresses:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn binding_uses_the_validated_addresses_not_the_name() {
+        // The name can't resolve and names another port: only the
+        // already-validated address is bound.
+        let listeners =
+            bind_listen_addresses("does-not-resolve.invalid:4939", &[socket("127.0.0.1:0")])
+                .await
+                .unwrap();
+        assert_eq!(listeners.len(), 1);
+        let bound = listeners[0].local_addr().unwrap();
+        assert_eq!(bound.ip(), socket("127.0.0.1:0").ip());
+        assert_ne!(bound.port(), 4939);
+    }
+
+    #[tokio::test]
+    async fn binding_nothing_or_a_taken_address_is_an_error() {
+        assert!(bind_listen_addresses("127.0.0.1:0", &[]).await.is_err());
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = taken.local_addr().unwrap();
+        let error = bind_listen_addresses("localhost", &[address])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&address.to_string()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn accept_any_serves_every_listener() {
+        let listeners = bind_listen_addresses(
+            "127.0.0.1:0",
+            &[socket("127.0.0.1:0"), socket("127.0.0.1:0")],
+        )
+        .await
+        .unwrap();
+        for listener in &listeners {
+            let address = listener.local_addr().unwrap();
+            let _client = tokio::net::TcpStream::connect(address).await.unwrap();
+            assert!(accept_any(&listeners).await.is_ok(), "{address}");
         }
     }
 }

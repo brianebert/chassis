@@ -28,6 +28,11 @@ pub(crate) const IROH_SERVICES_API_KEY_FILE: &str = "iroh_api_key.txt";
 pub(crate) const IROH_SERVICES_RELAY_URL: &str = "https://ervr76tpngmrs5erx.usw1.relay.iroh-svc.com";
 pub(crate) const DATA_DIR_ENV: &str = "DATA_DIR";
 pub(crate) const LISTEN_ENV: &str = "BOTTOM_UP_LISTEN";
+// Must be "1" or "true" for BOTTOM_UP_LISTEN to name anything but a loopback
+// address. A chassis can use every write capability it holds on behalf of
+// anyone who reaches its HTTP port, in cleartext, so only set this when a
+// reverse proxy or firewall decides who reaches it (see HARDENING.md).
+pub(crate) const ALLOW_NON_LOOPBACK_LISTEN_ENV: &str = "BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN";
 pub(crate) const PATH_PREFIX_ENV: &str = "BOTTOM_UP_PATH_PREFIX";
 pub(crate) const ROOT_TICKET_ENV: &str = "BOTTOM_UP_ROOT_TICKET";
 pub(crate) const SLEEP_AWARE_SYNC_ENV: &str = "BOTTOM_UP_SLEEP_AWARE_SYNC";
