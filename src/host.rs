@@ -120,6 +120,143 @@ pub(crate) async fn serve_empty_host_until_ctrl_c(
 // runs out, pulls the finished files via the harness's `/export`
 // endpoint, and publishes them as an ordinary chassis app.
 
+/// What a request's `Content-Length` headers say about its body.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ContentLength {
+    Absent,
+    Valid(usize),
+    /// Not a plain run of ASCII digits (so also negative or signed values),
+    /// or too large for `usize`.
+    Invalid,
+    /// More than one `Content-Length` header, even with identical values,
+    /// so the framing is never ambiguous.
+    Repeated,
+}
+
+pub(crate) struct ParsedRequestHeaders {
+    pub(crate) content_length: ContentLength,
+    /// Whether any `Transfer-Encoding` header was present, whatever its
+    /// value. Only `Content-Length` bodies are supported.
+    pub(crate) transfer_encoding: bool,
+    /// A header line that can't be parsed unambiguously: no colon, an empty
+    /// name or whitespace before the colon, an obsolete folded continuation
+    /// line, or bytes that aren't UTF-8.
+    pub(crate) malformed_header: bool,
+    pub(crate) headers: RequestHeaders,
+}
+
+fn parse_content_length(value: &str) -> ContentLength {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return ContentLength::Invalid;
+    }
+    value
+        .parse()
+        .map(ContentLength::Valid)
+        .unwrap_or(ContentLength::Invalid)
+}
+
+/// Reads header lines up to and including the blank line that ends them,
+/// leaving any body unread in `reader`. Malformed client input is recorded
+/// in the result, for `request_body_length` to answer with 400; only I/O
+/// failures and timeouts are errors.
+pub(crate) async fn read_request_headers<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<ParsedRequestHeaders> {
+    let mut parsed = ParsedRequestHeaders {
+        content_length: ContentLength::Absent,
+        transfer_encoding: false,
+        malformed_header: false,
+        headers: RequestHeaders::default(),
+    };
+    loop {
+        let mut line = String::new();
+        let read = timeout(HOST_READ_TIMEOUT, reader.read_line(&mut line))
+            .await
+            .context("timed out reading host header")?;
+        match read {
+            Ok(_) => {}
+            // Not UTF-8: the rest of the request can't be trusted either.
+            Err(error) if error.kind() == ErrorKind::InvalidData => {
+                parsed.malformed_header = true;
+                break;
+            }
+            Err(error) => return Err(error).context("reading host header"),
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            break;
+        }
+        // RFC 9112: no folded continuation lines, and no whitespace
+        // between a field name and its colon.
+        if line.starts_with([' ', '\t']) {
+            parsed.malformed_header = true;
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            parsed.malformed_header = true;
+            continue;
+        };
+        if name.is_empty() || name.contains(|c: char| c.is_ascii_whitespace()) {
+            parsed.malformed_header = true;
+            continue;
+        }
+        let value = value.trim();
+        let headers = &mut parsed.headers;
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" => {
+                parsed.content_length = match parsed.content_length {
+                    ContentLength::Absent => parse_content_length(value),
+                    _ => ContentLength::Repeated,
+                }
+            }
+            "transfer-encoding" => parsed.transfer_encoding = true,
+            "host" => headers.host = Some(value.to_ascii_lowercase()),
+            "origin" => headers.origin = Some(value.to_ascii_lowercase()),
+            "sec-fetch-dest" => headers.sec_fetch_dest = Some(value.to_ascii_lowercase()),
+            "accept" => headers.accept = Some(value.to_ascii_lowercase()),
+            "forwarded" | "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto" => {
+                headers.forwarded = true
+            }
+            _ => {}
+        }
+    }
+    Ok(parsed)
+}
+
+/// The length of the body to read, or the response that refuses the request
+/// on its headers alone, before any body is read. A `Transfer-Encoding`
+/// header is refused whatever its value and whatever else is wrong: this
+/// server only understands `Content-Length`, and quietly treating a chunked
+/// body as empty is the classic setup for request smuggling behind a proxy
+/// that does understand it. Anything else that leaves the body's length in
+/// doubt is refused too, never read as zero.
+pub(crate) fn request_body_length(
+    parsed: &ParsedRequestHeaders,
+) -> std::result::Result<usize, (&'static str, &'static [u8])> {
+    const BAD_REQUEST: &str = "400 Bad Request";
+    if parsed.transfer_encoding {
+        return Err((
+            BAD_REQUEST,
+            b"Transfer-Encoding is not supported; send a Content-Length body\n",
+        ));
+    }
+    if parsed.malformed_header {
+        return Err((BAD_REQUEST, b"malformed header line\n"));
+    }
+    match parsed.content_length {
+        ContentLength::Absent => Ok(0),
+        ContentLength::Valid(length) if length > MAX_HOST_BODY_BYTES => {
+            Err(("413 Payload Too Large", b"request body too large\n"))
+        }
+        ContentLength::Valid(length) => Ok(length),
+        ContentLength::Invalid => Err((
+            BAD_REQUEST,
+            b"Content-Length must be a single non-negative integer\n",
+        )),
+        ContentLength::Repeated => Err((BAD_REQUEST, b"more than one Content-Length header\n")),
+    }
+}
+
 pub(crate) async fn handle_empty_host_request(
     store: FsStore,
     provider: SharedProviderInfo,
@@ -143,44 +280,21 @@ pub(crate) async fn handle_empty_host_request(
     let path = target_parts.next().unwrap_or("/").to_string();
     let query = target_parts.next().unwrap_or("").to_string();
     record_http_request(&method, &path);
-    let mut content_length = 0usize;
-    let mut headers = RequestHeaders::default();
-    loop {
-        let mut line = String::new();
-        timeout(HOST_READ_TIMEOUT, reader.read_line(&mut line))
-            .await
-            .context("timed out reading host header")?
-            .context("reading host header")?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
+    let parsed = read_request_headers(&mut reader).await?;
+    let content_length = match request_body_length(&parsed) {
+        Ok(length) => length,
+        Err((status, message)) => {
+            let mut stream = reader.into_inner();
+            return write_async_http_response(
+                &mut stream,
+                status,
+                "text/plain; charset=utf-8",
+                message,
+            )
+            .await;
         }
-        let Some((name, value)) = trimmed.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        match name.trim().to_ascii_lowercase().as_str() {
-            "content-length" => content_length = value.parse().unwrap_or(0),
-            "host" => headers.host = Some(value.to_ascii_lowercase()),
-            "origin" => headers.origin = Some(value.to_ascii_lowercase()),
-            "sec-fetch-dest" => headers.sec_fetch_dest = Some(value.to_ascii_lowercase()),
-            "accept" => headers.accept = Some(value.to_ascii_lowercase()),
-            "forwarded" | "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto" => {
-                headers.forwarded = true
-            }
-            _ => {}
-        }
-    }
-    if content_length > MAX_HOST_BODY_BYTES {
-        let mut stream = reader.into_inner();
-        return write_async_http_response(
-            &mut stream,
-            "413 Payload Too Large",
-            "text/plain; charset=utf-8",
-            b"request body too large\n",
-        )
-        .await;
-    }
+    };
+    let headers = parsed.headers;
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         timeout(
@@ -1020,4 +1134,210 @@ pub(crate) async fn handle_empty_host_request(
         b"not found\n",
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn parse(raw: &str) -> (ParsedRequestHeaders, Vec<u8>) {
+        let mut reader = TokioBufReader::new(raw.as_bytes());
+        let parsed = read_request_headers(&mut reader).await.unwrap();
+        let mut rest = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut rest)
+            .await
+            .unwrap();
+        (parsed, rest)
+    }
+
+    async fn status_for(raw: &str) -> Option<&'static str> {
+        outcome(raw).await.err()
+    }
+
+    // The body length to read, or the refusing status line.
+    async fn outcome(raw: &str) -> Result<usize, &'static str> {
+        let (parsed, _) = parse(raw).await;
+        request_body_length(&parsed).map_err(|(status, _)| status)
+    }
+
+    async fn refusal_message(raw: &str) -> &'static [u8] {
+        let (parsed, _) = parse(raw).await;
+        request_body_length(&parsed).unwrap_err().1
+    }
+
+    const BAD_REQUEST: Result<usize, &str> = Err("400 Bad Request");
+    const TRANSFER_ENCODING_REFUSAL: &[u8] =
+        b"Transfer-Encoding is not supported; send a Content-Length body\n";
+
+    #[tokio::test]
+    async fn chunked_request_is_rejected() {
+        let raw = "Host: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(status_for(raw).await, Some("400 Bad Request"));
+    }
+
+    #[tokio::test]
+    async fn any_transfer_encoding_value_is_rejected() {
+        for value in ["chunked", "identity", "gzip, chunked", ""] {
+            let raw = format!("Transfer-Encoding: {value}\r\n\r\n");
+            assert_eq!(status_for(&raw).await, Some("400 Bad Request"), "{value:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn header_name_case_and_spacing_do_not_bypass_the_check() {
+        for name in [
+            "transfer-encoding",
+            "TRANSFER-ENCODING",
+            "Transfer-Encoding ",
+        ] {
+            let raw = format!("{name}: chunked\r\n\r\n");
+            assert_eq!(status_for(&raw).await, Some("400 Bad Request"), "{name:?}");
+        }
+    }
+
+    // The smuggling shape: both headers. Must be refused, not resolved in
+    // favor of Content-Length.
+    #[tokio::test]
+    async fn transfer_encoding_with_content_length_is_rejected() {
+        let raw = "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello";
+        assert_eq!(status_for(raw).await, Some("400 Bad Request"));
+        let raw = "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello";
+        assert_eq!(status_for(raw).await, Some("400 Bad Request"));
+    }
+
+    // Refused even when Content-Length is over the limit too: the 400 for
+    // the framing problem comes first.
+    #[tokio::test]
+    async fn transfer_encoding_is_checked_before_body_size() {
+        let raw = format!(
+            "Content-Length: {}\r\nTransfer-Encoding: chunked\r\n\r\n",
+            MAX_HOST_BODY_BYTES + 1
+        );
+        assert_eq!(status_for(&raw).await, Some("400 Bad Request"));
+    }
+
+    #[tokio::test]
+    async fn content_length_requests_still_pass() {
+        let raw = "Host: 127.0.0.1:4939\r\nContent-Length: 5\r\n\r\nhello";
+        let (parsed, rest) = parse(raw).await;
+        assert_eq!(request_body_length(&parsed), Ok(5));
+        assert_eq!(parsed.headers.host.as_deref(), Some("127.0.0.1:4939"));
+        // The body is left in the reader for the caller.
+        assert_eq!(rest, b"hello");
+    }
+
+    #[tokio::test]
+    async fn zero_or_absent_content_length_means_no_body() {
+        assert_eq!(outcome("Content-Length: 0\r\n\r\n").await, Ok(0));
+        assert_eq!(outcome("Host: 127.0.0.1\r\n\r\n").await, Ok(0));
+        // Leading zeros are still a plain run of digits.
+        assert_eq!(outcome("Content-Length: 007\r\n\r\n").await, Ok(7));
+    }
+
+    #[tokio::test]
+    async fn oversized_content_length_is_still_413() {
+        let raw = format!("Content-Length: {}\r\n\r\n", MAX_HOST_BODY_BYTES + 1);
+        assert_eq!(status_for(&raw).await, Some("413 Payload Too Large"));
+        let raw = format!("Content-Length: {MAX_HOST_BODY_BYTES}\r\n\r\n");
+        assert_eq!(outcome(&raw).await, Ok(MAX_HOST_BODY_BYTES));
+    }
+
+    #[tokio::test]
+    async fn non_numeric_content_length_is_400_not_zero() {
+        for value in ["abc", "5a", "0x10", "5.0", "5 5", "5,5", ""] {
+            let raw = format!("Content-Length: {value}\r\n\r\n");
+            assert_eq!(outcome(&raw).await, BAD_REQUEST, "{value:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_content_length_is_400() {
+        for value in ["-1", "-0", "+5"] {
+            let raw = format!("Content-Length: {value}\r\n\r\n");
+            assert_eq!(outcome(&raw).await, BAD_REQUEST, "{value:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn overflowing_content_length_is_400() {
+        let just_over = (usize::MAX as u128 + 1).to_string();
+        for value in [just_over.as_str(), "99999999999999999999999999999999"] {
+            let raw = format!("Content-Length: {value}\r\n\r\n");
+            assert_eq!(outcome(&raw).await, BAD_REQUEST, "{value:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn conflicting_content_lengths_are_400() {
+        let raw = "Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello!";
+        assert_eq!(outcome(raw).await, BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn identical_duplicate_content_lengths_are_400() {
+        let raw = "Content-Length: 5\r\nContent-Length: 5\r\n\r\nhello";
+        assert_eq!(outcome(raw).await, BAD_REQUEST);
+        // A duplicate counts even when spelled differently, or when the
+        // first value was itself invalid.
+        let raw = "Content-Length: 5\r\ncontent-length: 5\r\n\r\nhello";
+        assert_eq!(outcome(raw).await, BAD_REQUEST);
+        let raw = "Content-Length: x\r\nContent-Length: 5\r\n\r\nhello";
+        assert_eq!(outcome(raw).await, BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn content_length_name_is_case_insensitive() {
+        for name in ["content-length", "CONTENT-LENGTH", "CoNtEnT-LeNgTh"] {
+            let raw = format!("{name}: 5\r\n\r\nhello");
+            assert_eq!(outcome(&raw).await, Ok(5), "{name:?}");
+        }
+        // Whitespace around the value is allowed.
+        assert_eq!(outcome("Content-Length:5\r\n\r\n").await, Ok(5));
+        assert_eq!(outcome("Content-Length: \t 5 \t\r\n\r\n").await, Ok(5));
+    }
+
+    // RFC 9112: whitespace between a field name and its colon, and folded
+    // continuation lines, must be refused, not guessed at.
+    #[tokio::test]
+    async fn whitespace_in_or_before_a_header_name_is_400() {
+        for raw in [
+            "Content-Length : 5\r\n\r\nhello",
+            "Content-Length\t: 5\r\n\r\nhello",
+            " Content-Length: 5\r\n\r\nhello",
+            "Host: 127.0.0.1\r\n\tContent-Length: 5\r\n\r\nhello",
+            "Content Length: 5\r\n\r\nhello",
+        ] {
+            assert_eq!(outcome(raw).await, BAD_REQUEST, "{raw:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_malformed_header_lines_are_400() {
+        for raw in ["Host 127.0.0.1\r\n\r\n", ": 5\r\n\r\n"] {
+            assert_eq!(outcome(raw).await, BAD_REQUEST, "{raw:?}");
+        }
+        let mut reader = TokioBufReader::new(&b"Host: \xff\xfe\r\n\r\n"[..]);
+        let parsed = read_request_headers(&mut reader).await.unwrap();
+        assert_eq!(
+            request_body_length(&parsed).unwrap_err().0,
+            "400 Bad Request"
+        );
+    }
+
+    #[tokio::test]
+    async fn transfer_encoding_wins_over_bad_content_length() {
+        for raw in [
+            "Content-Length: abc\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "Transfer-Encoding: chunked\r\nContent-Length: -1\r\n\r\n",
+            "Content-Length: 5\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "Content-Length: 5\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+        ] {
+            assert_eq!(outcome(raw).await, BAD_REQUEST, "{raw:?}");
+            assert_eq!(
+                refusal_message(raw).await,
+                TRANSFER_ENCODING_REFUSAL,
+                "{raw:?}"
+            );
+        }
+    }
 }
