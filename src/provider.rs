@@ -209,9 +209,10 @@ pub(crate) async fn load_provider_info(path: &Path) -> Result<ProviderInfo> {
 
 pub(crate) async fn persist_provider_info(path: &Path, provider: &ProviderInfo) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(provider).context("encoding provider info")?;
-    tokio::fs::write(path, bytes)
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || write_owner_only(&path, &bytes))
         .await
-        .with_context(|| format!("writing {}", path.display()))
+        .context("provider info write task")?
 }
 
 /// Blocking sibling of `persist_provider_info`, used by `update_provider`
@@ -219,7 +220,33 @@ pub(crate) async fn persist_provider_info(path: &Path, provider: &ProviderInfo) 
 /// doc comment for why a blocking write here is fine).
 pub(crate) fn persist_provider_info_sync(path: &Path, provider: &ProviderInfo) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(provider).context("encoding provider info")?;
-    std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
+    write_owner_only(path, &bytes)
+}
+
+/// Writes `bytes` to `path` readable only by its owner (0600 on unix).
+/// Provider info holds write tickets, which are bearer capabilities. A new
+/// file is created 0600 rather than chmod-ed after the fact, and an
+/// existing file (older builds wrote them with the default umask) is
+/// tightened before the new contents go in.
+fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
+    }
+    file.write_all(bytes)
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 #[derive(Deserialize)]
@@ -303,4 +330,88 @@ pub(crate) struct ReceiverImportState {
     pub(crate) read_ticket: Option<String>,
     #[serde(default)]
     pub(crate) write_ticket: Option<bool>,
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    // A fresh, empty directory per test, so tests can run in parallel.
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "chassis-provider-test-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // Provider info holds write tickets, which are bearer capabilities.
+    fn provider_with_write_ticket() -> ProviderInfo {
+        let mut provider = ProviderInfo::default();
+        provider.doc_namespace.insert(
+            "ns".to_string(),
+            ProviderDocumentInfo {
+                name: "app".to_string(),
+                read_ticket: "read".to_string(),
+                write_ticket: Some("write-secret".to_string()),
+                listed: true,
+            },
+        );
+        provider
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[tokio::test]
+    async fn persist_creates_owner_only_file() {
+        let dir = scratch_dir("async-new");
+        let path = dir.join("provider.json");
+        persist_provider_info(&path, &provider_with_write_ticket())
+            .await
+            .unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let loaded = load_provider_info(&path).await.unwrap();
+        assert_eq!(
+            loaded.doc_namespace["ns"].write_ticket.as_deref(),
+            Some("write-secret")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persist_sync_creates_owner_only_file() {
+        let dir = scratch_dir("sync-new");
+        let path = dir.join("provider.json");
+        persist_provider_info_sync(&path, &provider_with_write_ticket()).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Files written by older builds were world-readable; rewriting one must
+    // tighten it rather than keep the old mode.
+    #[tokio::test]
+    async fn persist_tightens_existing_world_readable_file() {
+        let dir = scratch_dir("tighten");
+        let async_path = dir.join("async.json");
+        let sync_path = dir.join("sync.json");
+        for path in [&async_path, &sync_path] {
+            std::fs::write(path, b"{}").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        persist_provider_info(&async_path, &provider_with_write_ticket())
+            .await
+            .unwrap();
+        persist_provider_info_sync(&sync_path, &provider_with_write_ticket()).unwrap();
+        assert_eq!(mode(&async_path), 0o600);
+        assert_eq!(mode(&sync_path), 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
