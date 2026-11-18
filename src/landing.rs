@@ -484,6 +484,7 @@ pub(crate) fn transport_chart_page() -> String {
     const directEl = (() => {{
       const label = document.createElement("span");
       label.textContent = "Direct %";
+      label.style.fontWeight = "bold";
       const value = document.createElement("span");
       value.className = "total";
       value.textContent = "…";
@@ -498,7 +499,7 @@ pub(crate) fn transport_chart_page() -> String {
       series.forEach((s, i) => {{ totalEls[i].textContent = fmtBytes(last[s.key] || 0); }});
       const all = series.reduce((sum, s) => sum + (last[s.key] || 0), 0);
       const direct = series.filter((s) => s.key.includes("_direct_")).reduce((sum, s) => sum + (last[s.key] || 0), 0);
-      directEl.textContent = all > 0 ? (direct / all * 100).toFixed(1) + "%" : "n/a";
+      directEl.textContent = all > 0 ? (direct / all * 100).toFixed(1) : "n/a";
     }}
 
     async function refresh() {{
