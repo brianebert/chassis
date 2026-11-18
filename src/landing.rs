@@ -339,8 +339,9 @@ pub(crate) async fn landing_page(
 /// `AppStats::transport_history`, `TRANSPORT_SAMPLE_INTERVAL`) - fetches
 /// `/stats.json` on load and every `TRANSPORT_SAMPLE_INTERVAL`, and redraws
 /// a plain-canvas line chart of all four byte rates over the retained
-/// window. No external JS/CSS - same offline-friendly, no-CDN convention as
-/// `landing_page`.
+/// window. The legend gives each series' running total over that window
+/// (rate x interval, summed). No external JS/CSS - same offline-friendly,
+/// no-CDN convention as `landing_page`.
 pub(crate) fn transport_chart_page() -> String {
     let prefix = path_prefix();
     let sample_interval_ms = TRANSPORT_SAMPLE_INTERVAL.as_millis();
@@ -355,31 +356,53 @@ pub(crate) fn transport_chart_page() -> String {
     body {{ font-family: system-ui, sans-serif; margin: 2rem; max-width: 60rem; }}
     canvas {{ border: 1px solid #ccc; max-width: 100%; }}
     .legend {{ display: flex; gap: 1.5rem; margin: 0.5rem 0 1rem; flex-wrap: wrap; }}
-    .legend span {{ display: inline-flex; align-items: center; gap: 0.4rem; }}
-    .swatch {{ width: 0.9rem; height: 0.9rem; border-radius: 2px; display: inline-block; }}
+    .legend span {{ display: inline-flex; align-items: baseline; gap: 0.4rem; }}
+    .legend .total {{ color: #000; font-variant-numeric: tabular-nums; }}
     #status {{ color: #666; font-size: 0.9rem; }}
   </style>
 </head>
 <body>
   <h1>Transport rates</h1>
   <p id="status">Loading...</p>
-  <div class="legend">
-    <span><i class="swatch" style="background:#2563eb"></i>direct out</span>
-    <span><i class="swatch" style="background:#16a34a"></i>direct in</span>
-    <span><i class="swatch" style="background:#dc2626"></i>relay out</span>
-    <span><i class="swatch" style="background:#ea580c"></i>relay in</span>
-  </div>
+  <div class="legend" id="legend"></div>
   <canvas id="chart" width="960" height="420"></canvas>
   <script>
     const statsUrl = "{prefix}/stats.json";
     const sampleIntervalMs = {sample_interval_ms};
-    const canvas = document.getElementById("chart");
-    const ctx = canvas.getContext("2d");
     const statusEl = document.getElementById("status");
 
-    function draw(history) {{
+    const series = [
+      {{ key: "send_direct_bytes_per_sec", label: "direct out", color: "#2563eb" }},
+      {{ key: "recv_direct_bytes_per_sec", label: "direct in", color: "#16a34a" }},
+      {{ key: "send_relay_bytes_per_sec", label: "relay out", color: "#dc2626" }},
+      {{ key: "recv_relay_bytes_per_sec", label: "relay in", color: "#ea580c" }},
+    ];
+
+    function fmtBytes(n) {{
+      const units = ["B", "KB", "MB", "GB", "TB"];
+      let i = 0;
+      while (n >= 1024 && i < units.length - 1) {{ n /= 1024; i++; }}
+      return (i === 0 ? n.toFixed(0) : n.toFixed(n < 10 ? 2 : 1)) + " " + units[i];
+    }}
+
+    // Each sample's rate held over its interval, summed oldest first.
+    function cumulative(history) {{
+      const sums = series.map(() => 0);
+      return history.map((point) => {{
+        const out = {{ at_unix_ms: point.at_unix_ms }};
+        series.forEach((s, i) => {{
+          sums[i] += (point[s.key] || 0) * (point.interval_ms || sampleIntervalMs) / 1000;
+          out[s.key] = sums[i];
+        }});
+        return out;
+      }});
+    }}
+
+    // `ceiling` rounds the axis maximum up and labels it.
+    function draw(canvas, history, ceiling) {{
+      const ctx = canvas.getContext("2d");
       const w = canvas.width, h = canvas.height;
-      const padL = 60, padR = 10, padT = 10, padB = 30;
+      const padL = 70, padR = 10, padT = 10, padB = 30;
       ctx.clearRect(0, 0, w, h);
       if (!history || history.length === 0) {{
         ctx.fillStyle = "#666";
@@ -387,21 +410,14 @@ pub(crate) fn transport_chart_page() -> String {
         return;
       }}
 
-      const series = [
-        {{ key: "send_direct_bytes_per_sec", color: "#2563eb" }},
-        {{ key: "recv_direct_bytes_per_sec", color: "#16a34a" }},
-        {{ key: "send_relay_bytes_per_sec", color: "#dc2626" }},
-        {{ key: "recv_relay_bytes_per_sec", color: "#ea580c" }},
-      ];
-      let maxRate = 1; // avoid divide-by-zero when everything is idle
+      let maxValue = 1; // avoid divide-by-zero when everything is idle
       for (const point of history) {{
         for (const s of series) {{
-          maxRate = Math.max(maxRate, point[s.key] || 0);
+          maxValue = Math.max(maxValue, point[s.key] || 0);
         }}
       }}
-      // Round the axis ceiling up to a friendly KB/s step.
-      const maxKb = Math.ceil((maxRate / 1024) / 5) * 5 || 5;
-      maxRate = maxKb * 1024;
+      const axis = ceiling(maxValue);
+      maxValue = axis.max;
 
       const first = history[0].at_unix_ms;
       const last = history[history.length - 1].at_unix_ms;
@@ -410,7 +426,7 @@ pub(crate) fn transport_chart_page() -> String {
       const plotH = h - padT - padB;
 
       const x = (t) => padL + ((t - first) / span) * plotW;
-      const y = (v) => padT + plotH - (v / maxRate) * plotH;
+      const y = (v) => padT + plotH - (v / maxValue) * plotH;
 
       // Axes.
       ctx.strokeStyle = "#999";
@@ -422,7 +438,7 @@ pub(crate) fn transport_chart_page() -> String {
 
       ctx.fillStyle = "#666";
       ctx.font = "12px system-ui, sans-serif";
-      ctx.fillText(maxKb + " KB/s", 4, padT + 10);
+      ctx.fillText(axis.label, 4, padT + 10);
       ctx.fillText("0", 4, padT + plotH);
 
       const fmtTime = (ms) => new Date(ms).toLocaleTimeString();
@@ -444,13 +460,56 @@ pub(crate) fn transport_chart_page() -> String {
       }}
     }}
 
+    // Round the rate axis up to a friendly KB/s step.
+    function rateCeiling(maxRate) {{
+      const maxKb = Math.ceil((maxRate / 1024) / 5) * 5 || 5;
+      return {{ max: maxKb * 1024, label: maxKb + " KB/s" }};
+    }}
+
+    // Legend: each label in its series color, then its running total over
+    // the charted window in black, refreshed with the chart.
+    const totalEls = series.map((s) => {{
+      const label = document.createElement("span");
+      label.textContent = s.label;
+      label.style.color = s.color;
+      const total = document.createElement("span");
+      total.className = "total";
+      total.textContent = "…";
+      const item = document.createElement("span");
+      item.append(label, total);
+      document.getElementById("legend").append(item);
+      return total;
+    }});
+    // Direct share of everything sent and received over the window.
+    const directEl = (() => {{
+      const label = document.createElement("span");
+      label.textContent = "Direct %";
+      const value = document.createElement("span");
+      value.className = "total";
+      value.textContent = "…";
+      const item = document.createElement("span");
+      item.append(label, value);
+      document.getElementById("legend").append(item);
+      return value;
+    }})();
+
+    function showTotals(sums) {{
+      const last = sums[sums.length - 1] || {{}};
+      series.forEach((s, i) => {{ totalEls[i].textContent = fmtBytes(last[s.key] || 0); }});
+      const all = series.reduce((sum, s) => sum + (last[s.key] || 0), 0);
+      const direct = series.filter((s) => s.key.includes("_direct_")).reduce((sum, s) => sum + (last[s.key] || 0), 0);
+      directEl.textContent = all > 0 ? (direct / all * 100).toFixed(1) + "%" : "n/a";
+    }}
+
     async function refresh() {{
       try {{
         const res = await fetch(statsUrl, {{ cache: "no-store" }});
         if (!res.ok) throw new Error("HTTP " + res.status);
         const stats = await res.json();
         const history = stats.transport.history || [];
-        draw(history);
+        const sums = cumulative(history);
+        draw(document.getElementById("chart"), history, rateCeiling);
+        showTotals(sums);
         const spanMin = history.length > 1
           ? ((history[history.length - 1].at_unix_ms - history[0].at_unix_ms) / 60000).toFixed(1)
           : 0;
