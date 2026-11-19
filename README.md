@@ -44,6 +44,12 @@ The installer runs chassis under `launchd` on port 4919 and joins it to
 the public chassis network. Open http://localhost:4919/ to see the apps.
 Read `install-chassis.sh` first: it explains what access it grants.
 
+Release binaries (v8 on) are signed with a Developer ID certificate
+(Team ID `8LZB8WN288`) and notarized by Apple. Check one with
+`codesign -dv --verbose=2 bottom_up`. `install-chassis.sh --update`
+installs only a binary signed by that team; `--check-update` says
+whether a newer release exists.
+
 ## Build from source
 
 Needs a recent stable Rust (built with 1.94). Builds on macOS and Linux.

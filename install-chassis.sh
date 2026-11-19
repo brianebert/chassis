@@ -111,6 +111,11 @@ UPDATE_SCRIPT="$UPDATE_INSTALL_DIR/install-chassis.sh"
 RELEASE_LATEST_BASE="${CHASSIS_RELEASE_BASE:-https://github.com/brianebert/chassis-releases/releases/latest/download}"
 # Where --headless installs its system job; overridable for testing.
 DAEMON_DIR="${CHASSIS_LAUNCHD_DAEMON_DIR:-/Library/LaunchDaemons}"
+# The Apple Developer team that signs release binaries (v8 on); must match
+# TEAM_ID in release/build.sh. --update refuses a binary this team didn't
+# sign: chassis.sha256 comes from the same release as the binary, so it
+# catches a corrupt download but not a tampered release.
+RELEASE_TEAM_ID="8LZB8WN288"
 
 # launchd domain, and the command prefix, for a job's plist: a headless
 # (system) job is root's to load and edit, a normal one is the login
@@ -221,6 +226,12 @@ do_update() {
   fi
   if [ ! -f "$NEW_SCRIPT" ]; then
     echo "error: downloaded tarball is missing install-chassis.sh" >&2
+    exit 1
+  fi
+  if ! codesign --verify --strict \
+    -R="anchor apple generic and certificate leaf[subject.OU] = \"$RELEASE_TEAM_ID\"" \
+    "$NEW_BINARY" 2>/dev/null; then
+    echo "error: the downloaded bottom_up is not signed by the chassis release team ($RELEASE_TEAM_ID); not installing it." >&2
     exit 1
   fi
 

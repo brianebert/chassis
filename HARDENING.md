@@ -100,6 +100,15 @@ Read this first. Several things that look like holes are deliberate.
 
   Malformed input gets a 400 response, not a dropped connection. Tests:
   `host::tests`.
+- **Release binaries are signed, and updates check the signature.**
+  `release/build.sh` signs `bottom_up` with a Developer ID Application
+  certificate (hardened runtime, identifier `engineering.chassis.bottom_up`)
+  and has Apple notarize it. `install-chassis.sh --update` refuses a
+  downloaded binary not signed by team `8LZB8WN288` before stopping
+  anything. `chassis.sha256` alone came from the same release as the
+  binary, so it caught a corrupt download but not a tampered release.
+  An install still on v7 or earlier runs its old updater for that one
+  update, so the move to the first signed release is not checked.
 - **Non-loopback listening needs an explicit override.** At startup
   `resolve_listen_address` (`src/host.rs`) resolves `BOTTOM_UP_LISTEN`
   once, and `validate_listen_addresses` refuses the result if any address
