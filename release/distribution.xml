@@ -13,5 +13,5 @@
     <choice id="engineering.chassis.installer" visible="false">
         <pkg-ref id="engineering.chassis.installer"/>
     </choice>
-    <pkg-ref id="engineering.chassis.installer" version="1.0" onConclusion="none">chassis-component.pkg</pkg-ref>
+    <pkg-ref id="engineering.chassis.installer" onConclusion="none">chassis-component.pkg</pkg-ref>
 </installer-gui-script>

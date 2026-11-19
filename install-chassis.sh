@@ -218,37 +218,71 @@ do_update() {
   trap 'rm -rf "$TMP_DIR"' EXIT
   curl -fsSL "$RELEASE_LATEST_BASE/chassis-macos.tar.gz" -o "$TMP_DIR/chassis-macos.tar.gz"
   tar -xzf "$TMP_DIR/chassis-macos.tar.gz" -C "$TMP_DIR"
-  NEW_BINARY="$TMP_DIR/chassis-macos/bottom_up"
-  NEW_SCRIPT="$TMP_DIR/chassis-macos/install-chassis.sh"
-  if [ ! -x "$NEW_BINARY" ]; then
-    echo "error: downloaded tarball is missing bottom_up" >&2
+  install_release_files "$TMP_DIR/chassis-macos/bottom_up" "$TMP_DIR/chassis-macos/install-chassis.sh"
+}
+
+# Every chassis launchd job on this Mac: normal (login agent) and
+# --headless (system daemon) alike.
+chassis_plists() {
+  shopt -s nullglob 2>/dev/null || true
+  PLISTS=("$HOME/Library/LaunchAgents"/engineering.chassis.sidecar-*.plist "$DAEMON_DIR"/engineering.chassis.sidecar-*.plist)
+}
+
+# Copies a file into place by rename, so a running chassis keeps its open
+# copy and nothing ever sees a half-written binary.
+replace_file() {
+  cp "$1" "$2.new"
+  chmod +x "$2.new"
+  mv -f "$2.new" "$2"
+}
+
+# Installs a release's binary and installer script over the existing
+# install and restarts every chassis job - or, when they're what's already
+# installed, only fills in missing plist settings. --update passes the
+# files it downloaded; --from-pkg the ones the .pkg put next to this
+# script. Never touches any DATA_DIR.
+#
+# The .pkg's postinstall runs without a terminal, so it can't sudo: there
+# a --headless (system) job gets the new binary on disk, and the log says
+# how to restart it.
+install_release_files() {
+  local new_binary="$1" new_script="$2" plist label domain
+  if [ ! -x "$new_binary" ]; then
+    echo "error: release is missing bottom_up ($new_binary)" >&2
     exit 1
   fi
-  if [ ! -f "$NEW_SCRIPT" ]; then
-    echo "error: downloaded tarball is missing install-chassis.sh" >&2
+  if [ ! -f "$new_script" ]; then
+    echo "error: release is missing install-chassis.sh ($new_script)" >&2
     exit 1
   fi
   if ! codesign --verify --strict \
     -R="anchor apple generic and certificate leaf[subject.OU] = \"$RELEASE_TEAM_ID\"" \
-    "$NEW_BINARY" 2>/dev/null; then
-    echo "error: the downloaded bottom_up is not signed by the chassis release team ($RELEASE_TEAM_ID); not installing it." >&2
+    "$new_binary" 2>/dev/null; then
+    echo "error: this bottom_up is not signed by the chassis release team ($RELEASE_TEAM_ID); not installing it." >&2
     exit 1
   fi
 
-  NEW_HASH="$(cat "$NEW_SCRIPT" "$NEW_BINARY" | shasum -a 256 | awk '{print $1}')"
+  NEW_HASH="$(cat "$new_script" "$new_binary" | shasum -a 256 | awk '{print $1}')"
   OLD_HASH="$(local_combined_hash)"
+  chassis_plists
 
-  shopt -s nullglob 2>/dev/null || true
-  # Normal (login agent) and --headless (system daemon) jobs alike.
-  PLISTS=("$HOME/Library/LaunchAgents"/engineering.chassis.sidecar-*.plist "$DAEMON_DIR"/engineering.chassis.sidecar-*.plist)
+  # Jobs this run can stop and start, and system jobs it can't (from the .pkg).
+  local restart=() manual=()
+  for plist in "${PLISTS[@]+"${PLISTS[@]}"}"; do
+    if [ -n "$FROM_PKG" ] && [ "$(plist_domain "$plist")" = system ]; then
+      manual+=("$plist")
+    else
+      restart+=("$plist")
+    fi
+  done
 
   if [ "$NEW_HASH" = "$OLD_HASH" ]; then
     # Still apply missing plist env entries: the first --update onto a
     # release that introduces one runs the *previous* release's
     # do_update, which doesn't know about it - so a second --update (now
     # running this script) is what actually patches the plist.
-    local plist label domain patched=0
-    for plist in "${PLISTS[@]}"; do
+    local patched=0
+    for plist in "${restart[@]+"${restart[@]}"}"; do
       if [ -n "$(ensure_plist_env "$plist")" ]; then
         label="$(basename "$plist" .plist)"
         domain="$(plist_domain "$plist")"
@@ -268,35 +302,39 @@ do_update() {
     exit 1
   fi
 
-  echo "stopping ${#PLISTS[@]} local chassis job(s)..."
-  for plist in "${PLISTS[@]}"; do
-    LABEL="$(basename "$plist" .plist)"
-    echo "  bootout $LABEL"
-    as_owner "$plist" launchctl bootout "$(plist_domain "$plist")/$LABEL" 2>/dev/null || true
+  echo "stopping ${#restart[@]} local chassis job(s)..."
+  for plist in "${restart[@]+"${restart[@]}"}"; do
+    label="$(basename "$plist" .plist)"
+    echo "  bootout $label"
+    as_owner "$plist" launchctl bootout "$(plist_domain "$plist")/$label" 2>/dev/null || true
   done
 
   echo "installing new binary and installer script ($OLD_HASH -> $NEW_HASH)..."
-  cp "$NEW_BINARY" "$UPDATE_BINARY"
-  chmod +x "$UPDATE_BINARY"
-  cp "$NEW_SCRIPT" "$UPDATE_SCRIPT"
-  chmod +x "$UPDATE_SCRIPT"
+  replace_file "$new_binary" "$UPDATE_BINARY"
+  replace_file "$new_script" "$UPDATE_SCRIPT"
   # Same reasoning as the first-install copy below: a curl'd file is never
   # quarantined, so this is normally a no-op - kept for the same edge case
   # (this script itself reached this Mac via a quarantined path).
   xattr -d com.apple.quarantine "$UPDATE_BINARY" 2>/dev/null || true
   xattr -d com.apple.quarantine "$UPDATE_SCRIPT" 2>/dev/null || true
 
-  echo "restarting ${#PLISTS[@]} local chassis job(s)..."
-  for plist in "${PLISTS[@]}"; do
+  echo "restarting ${#restart[@]} local chassis job(s)..."
+  for plist in "${restart[@]+"${restart[@]}"}"; do
     ensure_plist_env "$plist" >/dev/null
-    LABEL="$(basename "$plist" .plist)"
-    echo "  bootstrap+kickstart $LABEL"
+    label="$(basename "$plist" .plist)"
+    echo "  bootstrap+kickstart $label"
     as_owner "$plist" launchctl bootstrap "$(plist_domain "$plist")" "$plist" 2>/dev/null || true
-    as_owner "$plist" launchctl kickstart "$(plist_domain "$plist")/$LABEL"
+    as_owner "$plist" launchctl kickstart "$(plist_domain "$plist")/$label"
+  done
+  for plist in "${manual[@]+"${manual[@]}"}"; do
+    label="$(basename "$plist" .plist)"
+    echo "  $label is a headless system job: the new binary is in place, restart it with"
+    echo "    sudo launchctl kickstart -k system/$label"
   done
   echo "update complete."
 }
 
+FROM_PKG=""
 case "${1:-}" in
   --check-update)
     check_for_update
@@ -304,6 +342,24 @@ case "${1:-}" in
   --update)
     do_update
     exit 0
+    ;;
+  --from-pkg)
+    # Run by the .pkg's postinstall, from the folder it installed the new
+    # files into. An existing install is updated in place from those files
+    # (no download); otherwise this is a normal first install on the
+    # default port.
+    FROM_PKG=1
+    chassis_plists
+    if [ ${#PLISTS[@]} -gt 0 ]; then
+      if [ ! -x "$UPDATE_BINARY" ]; then
+        echo "error: found chassis jobs (${PLISTS[*]}) but no binary at $UPDATE_BINARY" >&2
+        exit 1
+      fi
+      PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+      install_release_files "$PKG_DIR/bottom_up" "$PKG_DIR/install-chassis.sh"
+      exit 0
+    fi
+    shift
     ;;
 esac
 

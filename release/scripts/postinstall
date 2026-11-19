@@ -1,4 +1,9 @@
 #!/bin/bash
+# The .pkg installs only into the current user's home folder, so this runs
+# as that user. --from-pkg updates an existing install in place from the
+# files just installed, or does a first install on the default port.
+# A failure here makes Installer report the install as failed; the
+# details are in pkg-install.log.
 set -e
-"$HOME/Library/Application Support/chassis/pkg/install-chassis.sh" > "$HOME/Library/Application Support/chassis/pkg-install.log" 2>&1 || true
-exit 0
+DIR="$HOME/Library/Application Support/chassis"
+"$DIR/pkg/install-chassis.sh" --from-pkg > "$DIR/pkg-install.log" 2>&1
