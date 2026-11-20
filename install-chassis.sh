@@ -221,11 +221,41 @@ do_update() {
   install_release_files "$TMP_DIR/chassis-macos/bottom_up" "$TMP_DIR/chassis-macos/install-chassis.sh"
 }
 
-# Every chassis launchd job on this Mac: normal (login agent) and
-# --headless (system daemon) alike.
+# Whether a job's ProgramArguments name the installed binary: the agent
+# runs it directly, a --headless daemon passes it to its launcher.
+runs_installed_binary() {
+  local i=0 arg
+  while arg="$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:$i" "$1" 2>/dev/null)"; do
+    [ "$arg" = "$UPDATE_BINARY" ] && return 0
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# Every chassis launchd job on this Mac that runs the installed binary:
+# normal (login agent) and --headless (system daemon) alike. A job running
+# some other build, such as a developer's checkout, goes in OTHER_PLISTS
+# and is never stopped or restarted by an update.
 chassis_plists() {
+  local plist
   shopt -s nullglob 2>/dev/null || true
-  PLISTS=("$HOME/Library/LaunchAgents"/engineering.chassis.sidecar-*.plist "$DAEMON_DIR"/engineering.chassis.sidecar-*.plist)
+  PLISTS=()
+  OTHER_PLISTS=()
+  for plist in "$HOME/Library/LaunchAgents"/engineering.chassis.sidecar-*.plist "$DAEMON_DIR"/engineering.chassis.sidecar-*.plist; do
+    if runs_installed_binary "$plist"; then
+      PLISTS+=("$plist")
+    else
+      OTHER_PLISTS+=("$plist")
+    fi
+  done
+}
+
+# Names the jobs an update leaves alone, and why.
+report_other_plists() {
+  local plist
+  for plist in "${OTHER_PLISTS[@]+"${OTHER_PLISTS[@]}"}"; do
+    echo "  leaving $(basename "$plist" .plist) alone: it doesn't run $UPDATE_BINARY"
+  done
 }
 
 # Copies a file into place by rename, so a running chassis keeps its open
@@ -237,7 +267,7 @@ replace_file() {
 }
 
 # Installs a release's binary and installer script over the existing
-# install and restarts every chassis job - or, when they're what's already
+# install and restarts every chassis job that runs it - or, when they're what's already
 # installed, only fills in missing plist settings. --update passes the
 # files it downloaded; --from-pkg the ones the .pkg put next to this
 # script. Never touches any DATA_DIR.
@@ -298,10 +328,11 @@ install_release_files() {
   fi
 
   if [ ${#PLISTS[@]} -eq 0 ]; then
-    echo "error: no engineering.chassis.sidecar-* launchd jobs found - nothing to restart." >&2
+    echo "error: no engineering.chassis.sidecar-* launchd job runs $UPDATE_BINARY - nothing to restart." >&2
     exit 1
   fi
 
+  report_other_plists
   echo "stopping ${#restart[@]} local chassis job(s)..."
   for plist in "${restart[@]+"${restart[@]}"}"; do
     label="$(basename "$plist" .plist)"
