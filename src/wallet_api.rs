@@ -274,6 +274,17 @@ pub(crate) async fn wallet_api(
             let hash = top_up_usdc(&http, &seed, WALLET_TOPUP_USDC).await?;
             Ok(serde_json::json!({ "usdc_added": WALLET_TOPUP_USDC, "hash": hash }))
         }
+        "bitcoin" => {
+            let seed = load_wallet_seed(config).await?;
+            bitcoin_status(&seed).await
+        }
+        "bitcoin/send" => {
+            let to = request.get("address").and_then(|v| v.as_str()).unwrap_or_default();
+            let sats = request.get("sats").and_then(|v| v.as_u64()).context("enter a whole number of sats")?;
+            let fee_rate = request.get("fee_rate").and_then(|v| v.as_f64());
+            let seed = load_wallet_seed(config).await?;
+            bitcoin_send(&seed, to, sats, fee_rate).await
+        }
         "disconnect" => {
             let namespace = request.get("namespace").and_then(|v| v.as_str()).unwrap_or_default();
             let _guard = wallet_lock().lock().await;

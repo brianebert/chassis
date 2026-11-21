@@ -1,0 +1,317 @@
+use super::*;
+
+// ---------------------------------------------------------------------
+// Bitcoin in the chassis wallet (on-chain, test networks only)
+// ---------------------------------------------------------------------
+//
+// The same wallet seed the Stellar account comes from (src/wallet.rs: a
+// BIP-39 seed, sealed on disk) also gives a standard BIP-86 Taproot wallet:
+// m/86'/1'/0'/0/* to receive, m/86'/1'/0'/1/* for change. Any BIP-86 wallet
+// (Sparrow, for one) shows the same addresses from the same words and
+// passphrase, so the recovery words still cover everything.
+//
+// BDK keeps the wallet; an Esplora server (Blockstream's or mempool.space's) is how
+// it sees the chain, so nothing runs in the background and a sleeping Mac
+// misses nothing: every look is a fresh query. That server learns this
+// wallet's addresses - BOTTOM_UP_BITCOIN_ESPLORA_URL points it at your own.
+//
+// The wallet held in memory has only public keys. Signing derives the
+// private keys from the seed for that one transaction and drops them.
+//
+// Test networks only, like the Stellar side: signet (default) or testnet4
+// via BOTTOM_UP_BITCOIN_NETWORK. Mainnet is a separate decision.
+
+use std::str::FromStr;
+
+use bdk_esplora::{esplora_client, EsploraAsyncExt};
+use bdk_wallet::{
+    bitcoin::{bip32::Xpriv, secp256k1::Secp256k1, Address, Amount, FeeRate, Network},
+    descriptor::IntoWalletDescriptor,
+    miniscript::descriptor::KeyMapWrapper,
+    KeychainKind, SignOptions, Wallet,
+};
+
+pub(crate) const BITCOIN_NETWORK_ENV: &str = "BOTTOM_UP_BITCOIN_NETWORK";
+pub(crate) const BITCOIN_ESPLORA_URL_ENV: &str = "BOTTOM_UP_BITCOIN_ESPLORA_URL";
+// Addresses past the last used one to check before deciding none further on
+// were ever used (BIP-44's gap limit is 20; this wallet only ever hands out
+// the next unused one, so a small gap is enough and far fewer queries).
+const BITCOIN_STOP_GAP: usize = 10;
+const BITCOIN_PARALLEL_REQUESTS: usize = 4;
+// Confirmation target for the fee estimate, in blocks.
+const BITCOIN_FEE_TARGET_BLOCKS: u16 = 6;
+const BITCOIN_RECENT_TXS: usize = 10;
+
+#[derive(Clone, Copy)]
+pub(crate) struct BitcoinNetwork {
+    pub(crate) network: Network,
+    pub(crate) name: &'static str,
+    esplora: &'static str,
+    pub(crate) explorer_tx: &'static str,
+    pub(crate) faucet: &'static str,
+}
+
+const SIGNET: BitcoinNetwork = BitcoinNetwork {
+    network: Network::Signet,
+    name: "signet",
+    // Blockstream's, not mempool.space's: mempool.space was seen stalling
+    // every request from this client for minutes after one full scan.
+    esplora: "https://blockstream.info/signet/api",
+    explorer_tx: "https://blockstream.info/signet/tx/",
+    faucet: "https://signetfaucet.com/",
+};
+const TESTNET4: BitcoinNetwork = BitcoinNetwork {
+    network: Network::Testnet4,
+    name: "testnet4",
+    esplora: "https://mempool.space/testnet4/api",
+    explorer_tx: "https://mempool.space/testnet4/tx/",
+    faucet: "https://mempool.space/testnet4/faucet",
+};
+
+pub(crate) fn bitcoin_network() -> Result<BitcoinNetwork> {
+    match std::env::var(BITCOIN_NETWORK_ENV).ok().as_deref().map(str::trim) {
+        None | Some("") | Some("signet") => Ok(SIGNET),
+        Some("testnet4") => Ok(TESTNET4),
+        Some(other) => anyhow::bail!("{BITCOIN_NETWORK_ENV}={other:?}: this chassis supports signet or testnet4 (test money only)"),
+    }
+}
+
+fn esplora_url(net: &BitcoinNetwork) -> String {
+    std::env::var(BITCOIN_ESPLORA_URL_ENV)
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| net.esplora.to_string())
+}
+
+/// The receive and change descriptors, with their private keys (BIP-86,
+/// coin type 1: every network this supports is a test network).
+fn descriptors_with_keys(
+    seed: &wallet::Seed,
+    net: &BitcoinNetwork,
+) -> Result<[(bdk_wallet::descriptor::ExtendedDescriptor, bdk_wallet::keys::KeyMap); 2]> {
+    let secp = Secp256k1::new();
+    let master = Xpriv::new_master(net.network, seed).context("deriving the bitcoin master key")?;
+    let describe = |branch: u32| {
+        format!("tr({master}/86'/1'/0'/{branch}/*)")
+            .into_wallet_descriptor(&secp, net.network.into())
+            .map_err(|error| anyhow::anyhow!("bitcoin descriptor: {error}"))
+    };
+    Ok([describe(0)?, describe(1)?])
+}
+
+/// A wallet that knows only public keys.
+fn watch_only_wallet(seed: &wallet::Seed, net: &BitcoinNetwork) -> Result<Wallet> {
+    let [(receive, _), (change, _)] = descriptors_with_keys(seed, net)?;
+    Wallet::create(receive, change)
+        .network(net.network)
+        .create_wallet_no_persist()
+        .map_err(|error| anyhow::anyhow!("creating the bitcoin wallet: {error}"))
+}
+
+struct BitcoinState {
+    /// Which seed and network this wallet was made for, so a restored
+    /// wallet or a changed network starts over.
+    key: (String, &'static str),
+    wallet: Wallet,
+    scanned: bool,
+}
+
+static BITCOIN_STATE: OnceLock<tokio::sync::Mutex<Option<BitcoinState>>> = OnceLock::new();
+
+fn bitcoin_state() -> &'static tokio::sync::Mutex<Option<BitcoinState>> {
+    BITCOIN_STATE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+/// Brings the in-memory wallet up to date with the chain: a full scan the
+/// first time (finds every address ever used from these words), then just
+/// the addresses already known.
+async fn synced<'a>(
+    state: &'a mut Option<BitcoinState>,
+    seed: &wallet::Seed,
+    net: &BitcoinNetwork,
+    client: &esplora_client::AsyncClient,
+) -> Result<&'a mut Wallet> {
+    let key = (wallet_account_id(seed), net.name);
+    if state.as_ref().is_none_or(|s| s.key != key) {
+        *state = Some(BitcoinState { key, wallet: watch_only_wallet(seed, net)?, scanned: false });
+    }
+    let state = state.as_mut().expect("just set");
+    if state.scanned {
+        let request = state.wallet.start_sync_with_revealed_spks();
+        let update = client.sync(request, BITCOIN_PARALLEL_REQUESTS).await.context("syncing with the Esplora server")?;
+        state.wallet.apply_update(update).context("applying the bitcoin sync")?;
+    } else {
+        let request = state.wallet.start_full_scan();
+        let update = client
+            .full_scan(request, BITCOIN_STOP_GAP, BITCOIN_PARALLEL_REQUESTS)
+            .await
+            .context("scanning with the Esplora server")?;
+        state.wallet.apply_update(update).context("applying the bitcoin scan")?;
+        state.scanned = true;
+    }
+    Ok(&mut state.wallet)
+}
+
+fn esplora_client(net: &BitcoinNetwork) -> Result<esplora_client::AsyncClient> {
+    esplora_client::Builder::new(&esplora_url(net))
+        .timeout(20)
+        .build_async()
+        .context("building the Esplora client")
+}
+
+/// GET-like status for the wallet page: the next unused receive address,
+/// the balance, and recent transactions.
+pub(crate) async fn bitcoin_status(seed: &wallet::Seed) -> Result<serde_json::Value> {
+    let net = bitcoin_network()?;
+    let client = esplora_client(&net)?;
+    let mut state = bitcoin_state().lock().await;
+    let wallet = synced(&mut state, seed, &net, &client).await?;
+    let address = wallet.next_unused_address(KeychainKind::External);
+    let balance = wallet.balance();
+    let mut recent: Vec<_> = wallet
+        .transactions()
+        .map(|tx| {
+            let (sent, received) = wallet.sent_and_received(&tx.tx_node.tx);
+            let confirmed_at = match tx.chain_position {
+                bdk_wallet::chain::ChainPosition::Confirmed { anchor, .. } => Some(anchor.confirmation_time),
+                _ => None,
+            };
+            (confirmed_at, tx.tx_node.txid, received.to_sat() as i64 - sent.to_sat() as i64)
+        })
+        .collect();
+    // Unconfirmed first, then newest confirmed.
+    recent.sort_by_key(|(at, _, _)| std::cmp::Reverse(at.unwrap_or(u64::MAX)));
+    let recent: Vec<_> = recent
+        .into_iter()
+        .take(BITCOIN_RECENT_TXS)
+        .map(|(at, txid, net_sats)| {
+            serde_json::json!({ "txid": txid.to_string(), "net_sats": net_sats, "confirmed_at": at })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "network": net.name,
+        "address": address.address.to_string(),
+        "address_index": address.index,
+        "confirmed_sats": balance.confirmed.to_sat(),
+        "pending_sats": (balance.trusted_pending + balance.untrusted_pending).to_sat(),
+        "spendable_sats": (balance.confirmed + balance.trusted_pending).to_sat(),
+        "recent": recent,
+        "explorer_tx": net.explorer_tx,
+        "faucet": net.faucet,
+    }))
+}
+
+/// Sends `sats` to `to`, paying the Esplora server's fee estimate (or
+/// `fee_rate` sat/vB if given). Change goes back to this wallet.
+pub(crate) async fn bitcoin_send(seed: &wallet::Seed, to: &str, sats: u64, fee_rate: Option<f64>) -> Result<serde_json::Value> {
+    let net = bitcoin_network()?;
+    let to = Address::from_str(to.trim())
+        .context("that isn't a bitcoin address")?
+        .require_network(net.network)
+        .with_context(|| format!("that address isn't a {} address", net.name))?;
+    if sats == 0 {
+        anyhow::bail!("enter an amount in sats");
+    }
+    let client = esplora_client(&net)?;
+    let fee_rate = match fee_rate {
+        Some(rate) => rate,
+        None => {
+            let estimates = client.get_fee_estimates().await.context("getting a fee estimate")?;
+            esplora_client::convert_fee_rate(BITCOIN_FEE_TARGET_BLOCKS as usize, estimates).map_or(1.0, f64::from)
+        }
+    };
+    let fee_rate = FeeRate::from_sat_per_kwu((fee_rate.max(1.0) * 250.0).ceil() as u64);
+    let mut state = bitcoin_state().lock().await;
+    let wallet = synced(&mut state, seed, &net, &client).await?;
+    let mut psbt = {
+        let mut builder = wallet.build_tx();
+        builder.add_recipient(to.script_pubkey(), Amount::from_sat(sats)).fee_rate(fee_rate);
+        builder.finish().map_err(|error| anyhow::anyhow!("building the transaction: {error}"))?
+    };
+    {
+        let [(_, mut keys), (_, change_keys)] = descriptors_with_keys(seed, &net)?;
+        keys.extend(change_keys);
+        let signer = KeyMapWrapper::from(keys);
+        psbt.sign(&signer, wallet.secp_ctx())
+            .map_err(|(_, errors)| anyhow::anyhow!("signing: {errors:?}"))?;
+    }
+    if !wallet.finalize_psbt(&mut psbt, SignOptions::default()).context("finalizing the transaction")? {
+        anyhow::bail!("couldn't sign every input of the transaction");
+    }
+    let fee = psbt.fee().context("reading the fee")?;
+    let tx = psbt.extract_tx().context("extracting the transaction")?;
+    client.broadcast(&tx).await.context("broadcasting the transaction")?;
+    let txid = tx.compute_txid();
+    println!("chassis wallet: sent {sats} sats on bitcoin {} in {txid} (fee {} sats)", net.name, fee.to_sat());
+    // Record it locally so the balance moves before the next sync sees it.
+    wallet.apply_unconfirmed_txs([(tx, SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())]);
+    Ok(serde_json::json!({ "txid": txid.to_string(), "fee_sats": fee.to_sat(), "explorer_tx": net.explorer_tx }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // BIP-86's vector is 12 words, which the wallet itself refuses (it wants
+    // 24), so the seed comes straight from BIP-39 here.
+    fn abandon_about_seed() -> wallet::Seed {
+        bip39::Mnemonic::parse("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about")
+            .unwrap()
+            .to_seed("")
+    }
+
+    // BIP-86's own test vector: this mnemonic, no passphrase, mainnet coin
+    // type, gives bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr
+    // at m/86'/0'/0'/0/0. Checked here with the mainnet path, which this
+    // module never uses for money, to prove the derivation is the standard one.
+    #[test]
+    fn bip86_test_vector() {
+        let seed = abandon_about_seed();
+        let secp = Secp256k1::new();
+        let master = Xpriv::new_master(Network::Bitcoin, &seed).unwrap();
+        let (descriptor, _) = format!("tr({master}/86'/0'/0'/0/*)").into_wallet_descriptor(&secp, Network::Bitcoin.into()).unwrap();
+        let address = descriptor.at_derivation_index(0).unwrap().address(Network::Bitcoin).unwrap();
+        assert_eq!(address.to_string(), "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr");
+    }
+
+    #[test]
+    fn signet_wallet_hands_out_test_addresses() {
+        let seed = abandon_about_seed();
+        let mut wallet = watch_only_wallet(&seed, &SIGNET).unwrap();
+        let address = wallet.next_unused_address(KeychainKind::External).address.to_string();
+        assert!(address.starts_with("tb1p"), "{address}");
+    }
+
+    // Talks to the default signet Esplora server, with a throwaway random seed:
+    // cargo test --release live_signet -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_signet() {
+        let phrase = wallet::new_phrase().unwrap();
+        let seed = wallet::seed_from_phrase(&phrase, "").unwrap();
+        let status = bitcoin_status(&seed).await.unwrap();
+        println!("{status:#}");
+        assert_eq!(status["network"], "signet");
+        assert_eq!(status["confirmed_sats"], 0);
+        // A second look syncs only the known addresses.
+        let again = bitcoin_status(&seed).await.unwrap();
+        assert_eq!(again["address"], status["address"]);
+        // An empty wallet can't pay: the builder must say so, nothing is broadcast.
+        let to = status["address"].as_str().unwrap();
+        let error = bitcoin_send(&seed, to, 1_000, None).await.unwrap_err();
+        println!("send from an empty wallet: {error:#}");
+        assert!(format!("{error:#}").to_lowercase().contains("insufficient"), "{error:#}");
+        // A mainnet address is refused before anything is built.
+        let error = bitcoin_send(&seed, "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr", 1_000, None).await.unwrap_err();
+        println!("mainnet address: {error:#}");
+    }
+
+
+    #[test]
+    fn mainnet_is_refused() {
+        // SAFETY: tests in this module don't read the variable concurrently.
+        unsafe { std::env::set_var(BITCOIN_NETWORK_ENV, "bitcoin") };
+        assert!(bitcoin_network().is_err());
+        unsafe { std::env::remove_var(BITCOIN_NETWORK_ENV) };
+    }
+}

@@ -30,6 +30,8 @@ data-encoding = "2"
 getrandom = "0.2"
 hmac = "0.12"
 sha2 = "0.10"
+bdk_wallet = "3.2"
+bdk_esplora = { version = "0.22", default-features = false, features = ["std", "async-https-rustls", "tokio"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The wallet's sealing key lives in the login Keychain, not next to the

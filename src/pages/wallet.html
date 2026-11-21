@@ -24,7 +24,7 @@
   [hidden] { display: none !important; }
 </style>
 <h1>Chassis wallet</h1>
-<p class="net">Stellar testnet - test money only. Keys stay inside this chassis.</p>
+<p class="net">Stellar testnet and bitcoin test networks - test money only. Keys stay inside this chassis.</p>
 <div id="main"><p class="muted">Loading...</p></div>
 <script>
 'use strict';
@@ -64,7 +64,7 @@ function phraseCard(phrase, withPassphrase, onDone) {
     el('p', { class: 'muted' }, 'Chassis does not keep them, so it can never show them again. They' +
       (withPassphrase ? ', together with your passphrase,' : '') +
       ' are the only way to recover this wallet, and anyone who has them can spend from it. Freighter and other Stellar wallets accept the same words' +
-      (withPassphrase ? ' and passphrase' : '') + ', so you can move to one any time.'),
+      (withPassphrase ? ' and passphrase' : '') + ', and so do BIP-86 (Taproot) bitcoin wallets such as Sparrow, so you can move to one any time.'),
     el('div', { class: 'phrase' }, ...words.map((w, i) => el('span', {}, (i + 1) + '. ' + w))),
     el('button', { class: 'primary', onclick: onDone }, "I've written them down"));
 }
@@ -147,7 +147,62 @@ async function walletHome() {
         try { await api('fund'); walletHome(); } catch (e) { fail(status, e); }
       } }, 'Get test XLM'),
       status),
+    bitcoinCard(),
     el('div', { class: 'card' }, el('p', {}, el('strong', {}, 'Apps allowed to request payments')), apps));
+}
+
+// Bitcoin from the same recovery words (BIP-86 Taproot), on a test network.
+// Loaded on its own so a slow Esplora server doesn't hold up the page.
+function sats(n) { return Number(n).toLocaleString() + ' sats'; }
+function bitcoinCard() {
+  const card = el('div', { class: 'card' }, el('p', {}, el('strong', {}, 'Bitcoin')), el('p', { class: 'muted' }, 'Looking up bitcoin...'));
+  loadBitcoin(card);
+  return card;
+}
+async function loadBitcoin(card) {
+  let b;
+  try { b = await api('bitcoin'); }
+  catch (e) {
+    const where = el('p');
+    fail(where, e);
+    return card.replaceChildren(el('p', {}, el('strong', {}, 'Bitcoin')), where, el('button', { onclick: () => loadBitcoin(card) }, 'Retry'));
+  }
+  const status = el('p', { class: 'muted' });
+  const copy = el('button', { onclick: async () => {
+    try { await navigator.clipboard.writeText(b.address); copy.textContent = 'Copied'; } catch (e) { fail(status, e); }
+  } }, 'Copy address');
+  const to = el('input', { type: 'text', autocomplete: 'off', placeholder: 'Send to (' + b.network + ' address)', style: 'width:100%;box-sizing:border-box;padding:6px;font:inherit' });
+  const amount = el('input', { type: 'number', min: '1', step: '1', placeholder: 'Amount in sats', style: 'width:100%;box-sizing:border-box;padding:6px;font:inherit;margin-top:0.5rem' });
+  let armed = false;
+  const send = el('button', { onclick: async () => {
+    const n = Number(amount.value);
+    if (!to.value.trim() || !Number.isInteger(n) || n <= 0) { status.textContent = 'Enter an address and a whole number of sats.'; return; }
+    // Two clicks, so one stray click can't send.
+    if (!armed) { armed = true; send.textContent = 'Confirm: send ' + sats(n); return; }
+    send.disabled = true;
+    status.textContent = 'Signing and broadcasting...';
+    try {
+      const r = await api('bitcoin/send', { address: to.value.trim(), sats: n });
+      status.replaceChildren('Sent (fee ' + sats(r.fee_sats) + '): ', el('a', { href: r.explorer_tx + r.txid, target: '_blank', rel: 'noopener' }, r.txid));
+      setTimeout(() => loadBitcoin(card), 3000);
+    } catch (e) { fail(status, e); }
+    armed = false; send.disabled = false; send.textContent = 'Send';
+  } }, 'Send');
+  [to, amount].forEach((input) => input.addEventListener('input', () => { armed = false; send.textContent = 'Send'; }));
+  const recent = b.recent.length
+    ? el('ul', {}, ...b.recent.map((t) => el('li', {},
+        (t.net_sats >= 0 ? '+' : '') + sats(t.net_sats) + ' ',
+        el('span', { class: 'muted' }, t.confirmed_at ? new Date(t.confirmed_at * 1000).toLocaleString() : 'unconfirmed'), ' ',
+        el('a', { href: b.explorer_tx + t.txid, target: '_blank', rel: 'noopener', class: 'mono' }, t.txid.slice(0, 12) + '…'))))
+    : el('p', { class: 'muted' }, 'No transactions yet. Test coins: ', el('a', { href: b.faucet, target: '_blank', rel: 'noopener' }, b.network + ' faucet'), '.');
+  card.replaceChildren(
+    el('p', {}, el('strong', {}, 'Bitcoin'), ' ', el('span', { class: 'muted' }, b.network + ' - test coins only')),
+    el('p', { class: 'muted' }, 'Receive address'), el('p', { class: 'mono address' }, b.address), copy,
+    el('p', { class: 'muted' }, 'Balance'),
+    el('p', {}, sats(b.confirmed_sats) + (b.pending_sats ? ' (+' + sats(b.pending_sats) + ' unconfirmed)' : '')),
+    recent,
+    b.spendable_sats > 0 ? el('div', {}, to, amount, send) : '',
+    status);
 }
 
 async function approvePage() {

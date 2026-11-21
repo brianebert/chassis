@@ -43,6 +43,8 @@ mod wallet_api;
 use wallet_api::*;
 mod wallet_store;
 use wallet_store::*;
+mod bitcoin_wallet;
+use bitcoin_wallet::*;
 mod app_origins;
 use app_origins::*;
 mod host;
