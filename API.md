@@ -43,9 +43,10 @@ in assuming a normal client/server API:
   store whose values are `{hash, size}` pointers into the blob store.
   Everything else - "apps," "topics," directories, registries - is just a
   convention built on those two primitives, not a separate mechanism.
-- **Documents can point at other documents.** A document's value doesn't
-  have to be literal content; it can be `{namespace, ticket}` for another
-  document entirely. This is how chassis builds collections with no
+- **Documents can point at other documents.** Every entry is still a
+  `{hash, size}` blob pointer, but the blob it points to can hold
+  `{namespace, ticket}` JSON naming another document. This is how chassis
+  builds collections with no
   special-cased directory service: the apps registry is a document whose
   entries point at other documents (the apps themselves); a chat app's
   `topics/<name>` entries point at one document per topic. If you need
@@ -208,6 +209,30 @@ label (`nobody.news` becomes `nobody-news`). Browsers resolve
   asset 404s in production but works when queried against chassis
   directly, check the reverse proxy's config before chassis's own code.
 
+## Create app
+
+`/create-app` is an optional feature of the landing page: a chat UI where
+a person describes an app and an AI agent builds it. Each session runs in
+a fresh [Tenki](https://tenki.cloud) cloud sandbox from a prebuilt
+template (the template and its agent harness are built separately, not
+in this repository). The agent works in the sandbox, shows a live
+preview, and on request imports the finished site into this node as a
+new document. A session costs $1 in testnet USDC, paid before it starts,
+and stops at its token budget (`BOTTOM_UP_TENKI_BUDGET_USD`, default
+$1), after an hour, or when its tab goes away.
+
+It is off unless the node is configured for Tenki, in one of two ways:
+
+- **Direct:** `BOTTOM_UP_TENKI_API_KEY_FILE` names a file holding a Tenki
+  API key.
+- **Proxied:** `BOTTOM_UP_TENKI_PROXY_URL` names another chassis that holds
+  the key and forwards this node's sandbox calls for it, after checking
+  this node's endpoint id against its own allowlist
+  (`BOTTOM_UP_TENKI_PROXY_WHITELIST_FILE`). No Tenki key on this node.
+
+`GET /create-app/whitelist-status` reports which applies:
+`{mode: "direct" | "proxied" | "disabled", endpoint_id, whitelisted}`.
+
 ## The API
 
 Every route below is app-agnostic: the same primitives serve chassis's
@@ -215,40 +240,49 @@ own landing page, a published app, a chat topic, or anything built
 through `create-app`. There is no app-specific API surface anywhere.
 Payment and wallet routes are listed in [PAYMENTS.md](PAYMENTS.md#routes).
 
+JSON goes in and out as `Content-Type: application/json`. A failed
+request gets a status and a plain-text explanation as its body: 400 for a
+malformed request (a body that doesn't parse, a hash or namespace that
+isn't one), 403 for a refused delete, 404 for something that isn't there,
+500 for a fault on the node.
+
 **Fixed routes** on the node's bare origin (`http://127.0.0.1:<port>/`,
 or `localhost`). The ones named in [Per-app origins](#per-app-origins)
 also answer on app origins:
 
-| Method | Path | Purpose |
-|---|---|---|
-| GET/HEAD | `/` | The node's landing page: published apps, imported-but-unpublished apps, and an add/import form. (On an app's own origin, `/` is that app; see below.) |
-| GET/HEAD | `/stats.json` | Live stats snapshot, including transport byte-rate history |
-| GET/HEAD | `/stats-chart.html` | Live chart of transport rates |
-| GET/HEAD | `/root-namespace` | `{namespace}` of the root document this node joined, or `null` if it runs on its own |
-| POST | `/doc?name=&ticket=&listed=&skip_shape_detection=` | With `ticket`: import an existing document (read or write) under `name`. Without: create a brand-new empty document and register it under `name`. `listed` defaults to true (on the landing page) - pass `listed=0` explicitly to keep an import off it. Response: `{name, namespace, read_ticket, write_ticket?}` |
-| POST | `/apps` | Publish (or re-publish, e.g. to edit `description`) an already-imported namespace into the root apps registry. Body: `{namespace, name?, description?}` JSON |
-| POST | `/apps/<name>/delete` | Remove an app from the registry (author-gated). Nodes that still hold the app locally keep it, demoted to Imported |
-| POST | `/imports/<namespace>/delete` | Remove a not-yet-published namespace from *this node's own* local state only - no author gate, since it can't affect any other node |
-| GET/HEAD | `/create-app` | "Create app" chat UI, where enabled |
-| POST | `/create-app` | Body `{"agree_to_pay": bool}`. Spawns a background task that launches a real sandbox and returns immediately with `{"session_id"}` |
-| GET/HEAD | `/create-app/<id>/status` | `{status, preview_url, namespace, name, error}` |
-| POST | `/create-app/<id>/stop` | Interrupts a running session early |
+| Method | Path | Request | Response |
+|---|---|---|---|
+| GET/HEAD | `/` | - | The node's landing page (HTML): published apps, imported-but-unpublished apps, an add/import form. On an app's own origin, `/` is that app; see below |
+| GET/HEAD | `/stats.json` | - | Live stats snapshot, including transport byte-rate history. For people, not a stable contract |
+| GET/HEAD | `/stats-chart.html` | - | Live chart of transport rates (HTML) |
+| GET/HEAD | `/root-namespace` | - | `{namespace}`: the root document this node joined, or `null` if it runs on its own |
+| POST | `/doc?name=&ticket=&listed=&skip_shape_detection=` | Query only. With `ticket`, imports that document (read or write) under `name`; without, creates a new empty one. `listed` defaults to true (shown on the landing page); pass `listed=0` to keep it off | `{name, namespace, read_ticket, write_ticket?}` |
+| POST | `/apps` | `{namespace, name?, description?}`. Publishes (or re-publishes, e.g. to edit `description`) an already-imported namespace into the root document's registry, where every node finds it | `{name, namespace, description?}` |
+| POST | `/apps/<name>/delete` | - | `{name, deleted}`. Removes the registry entry. Only this node's own entry can be removed (the same author rule as `doc/<key>/delete`). Nodes that already hold the app keep it, demoted to Imported |
+| POST | `/imports/<namespace>/delete` | - | `{namespace, forgotten}`. Forgets a not-yet-published namespace on *this node only*; no author rule, since it can't affect any other node |
+| GET/HEAD | `/create-app` | - | The [Create app](#create-app) chat UI (HTML) |
+| GET/HEAD | `/create-app/whitelist-status` | - | `{mode, endpoint_id, whitelisted}`; see [Create app](#create-app) |
+| GET/HEAD | `/create-app/<id>/status` | - | `{status, preview_url, namespace, name, error, ...}`. `status` is one of `verifying_payment`, `launching`, `ready` (preview up), `publishing`, `published`, `budget_exhausted`, `stopped`, `failed`. 404 for an unknown id |
+| POST | `/create-app/<id>/stop` | - | Stops a running session early |
+
+A session is started by paying for it; those routes are in
+[PAYMENTS.md](PAYMENTS.md#routes).
 
 **Namespace-scoped routes**, one set per document. Each answers at three
 places: `/<path>` on the app's own origin, `/<name>/<path>` if the
 document is registered under a name, and `/documents/<namespace>/<path>`
 always. `<path>` below is the part after that mount:
 
-| Method | Path | Purpose |
-|---|---|---|
-| POST | `blob` | Upload content-addressed bytes. Returns `{hash, size}` |
-| POST | `collection` | Create/patch a `{name→hash}` collection. Body `{base?, upsert: [{name, hash, match_hash?}], remove: [{name?, hash?}]}`; without `base` the result holds only `upsert`. Returns `{hash, size}` |
-| POST | `doc/<key>` | Point a doc key at an already-stored blob. Body `{hash, size}` |
-| POST | `doc/<key>/delete` | Delete a doc key (author-gated) |
-| GET/HEAD | `neighbors` | Current gossip neighbors for this namespace |
-| GET/HEAD | `ticket` | This node's own ticket for this namespace: `{name?, namespace, read_ticket, write_ticket?}` |
-| GET/HEAD | `doc?prefix=&inline=&after=&before=&last=` | List/query doc entries |
-| GET/HEAD | `collection/<hash>` | Read a collection's entries |
-| GET/HEAD | `blob/<hash>[/<name>]` | Read raw bytes |
-| GET/HEAD | (empty) or `index.html` | Serves the app's `index.html` (via `app.collection`) |
-| GET/HEAD | `<bare-asset-name>` | Any other single-segment asset from `app.collection` (`.css`, `.js`, images, etc.) |
+| Method | Path | Request | Response |
+|---|---|---|---|
+| POST | `blob` | The raw bytes as the body | `{hash, size}` |
+| POST | `collection` | `{base?, upsert: [{name, hash, match_hash?}], remove: [{name?, hash?}]}`. Starts from collection `base` (or empty), drops anything `remove` names, then sets each `upsert` name; `match_hash` replaces only the entry with that hash (for a rename). Without `base` the result holds only `upsert` | `{hash, size}` of the new collection. Nothing points at it until you set a doc key, e.g. `app.collection` |
+| POST | `doc/<key>` | `{hash, size}` of a blob already uploaded | `{key, hash, size, author, timestamp}` |
+| POST | `doc/<key>/delete` | - | `{key, deleted}`; `deleted` is false if the key wasn't there. An error if the current entry was written by another node (only its author may delete it) |
+| GET/HEAD | `doc?prefix=&inline=&after=&before=&last=` | Query only. All optional: `prefix` filters keys; `after`/`before` are exclusive key bounds; `last=N` keeps the N highest keys; `inline=1` adds content | Array of `{key, hash, size, author, timestamp, content?}`, ascending by key, latest entry per key. `content` is the blob as text, present only with `inline=1` when the blob is UTF-8 and at most 8 MiB |
+| GET/HEAD | `neighbors` | - | `{namespace, neighbors: [endpoint id, ...]}`: current gossip neighbors for this document |
+| GET/HEAD | `ticket` | - | `{name?, namespace, read_ticket, write_ticket?}`: this node's own tickets for the document |
+| GET/HEAD | `collection/<hash>` | - | `{hash, entries: [{name, hash}, ...]}` |
+| GET/HEAD | `blob/<hash>[/<name>]` | - | The raw bytes. With `<name>`, `Content-Type` follows its extension |
+| GET/HEAD | (empty) or `index.html` | - | The app's `index.html`, from the collection `app.collection` points at |
+| GET/HEAD | `<bare-asset-name>` | - | Any other single-segment file from `app.collection` (`.css`, `.js`, images, etc.) |

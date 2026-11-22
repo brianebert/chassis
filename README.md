@@ -60,12 +60,14 @@ whether a newer release exists.
 
 ## Quickstart: your first app
 
-With a node running (installed above, so on port 4919), this publishes a
-one-page app from a terminal. Every step is an ordinary call to the API
-in [API.md](API.md).
+With a node running (installed above, so on port 4919), this creates a
+one-page app on your node from a terminal. It stays local until you
+publish it (below). Every step is an ordinary call to the API in
+[API.md](API.md).
 
 ```sh
 NODE=http://127.0.0.1:4919
+cd "$(mktemp -d)"    # a scratch directory, so nothing of yours is overwritten
 
 # 1. The node is up: prints a JSON stats snapshot.
 curl -s $NODE/stats.json | head -c 200; echo
@@ -89,11 +91,29 @@ curl -s -H 'Content-Type: application/json' -d "$COLLECTION" $NODE/hello/doc/app
 6. Open [http://hello.localhost:4919/](http://hello.localhost:4919/)
    (or `http://127.0.0.1:4919/hello/` on a node without per-app origins).
 
-To change the page, repeat steps 3-5. Pass the current collection's
-hash as `"base"` in step 4, or the new collection replaces the old one
-instead of adding to it. To list the app for other nodes, publish it from
-the landing page. A page's own JavaScript calls the same routes relative
-to itself; [API.md](API.md#urls) has the helpers.
+To change the page, build the new collection on top of the current one
+by passing its hash as `base`. Without `base`, the new collection holds
+only the files you upsert, and every other file is dropped:
+
+```sh
+# The current collection's hash, from the document's app.collection entry.
+BASE=$(curl -s "$NODE/hello/doc?prefix=app.collection" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["hash"])')
+
+# Upload the edited page, then upsert it into a copy of the current collection.
+echo '<!doctype html><title>Hello</title><h1>Hello again</h1>' > index.html
+HASH=$(curl -s --data-binary @index.html $NODE/hello/blob | python3 -c 'import json,sys; print(json.load(sys.stdin)["hash"])')
+COLLECTION=$(curl -s -H 'Content-Type: application/json' \
+  -d "{\"base\":\"$BASE\",\"upsert\":[{\"name\":\"index.html\",\"hash\":\"$HASH\"}]}" $NODE/hello/collection)
+
+# Point app.collection at the new collection.
+curl -s -H 'Content-Type: application/json' -d "$COLLECTION" $NODE/hello/doc/app.collection; echo
+```
+
+Every node holding the document picks up the change. So far that's only
+yours: to list the app in the shared registry so other nodes find it,
+publish it from your node's landing page (`POST /apps` in
+[API.md](API.md#the-api)). A page's own JavaScript calls the same routes
+relative to itself; [API.md](API.md#urls) has the helpers.
 
 ## Build from source
 
@@ -119,13 +139,14 @@ Useful settings, all environment variables:
 To join the public network from a source build, a node needs the root
 ticket and the network's relay key, since the network's nodes connect
 through an authenticated relay. Both are plain assignments in
-`install-chassis.sh` (`ROOT_TICKET=` and `IROH_API_KEY=`), and carry the
-grants described under [Install](#install-macos-apple-silicon). From the
-checkout:
+`install-chassis.sh` (`ROOT_TICKET="..."` and `IROH_API_KEY="..."`), and
+carry the grants described under [Install](#install-macos-apple-silicon).
+From the checkout, this copies the two quoted values out of the script:
 
 ```sh
 export DATA_DIR=$PWD/.data-4939
-eval "$(grep -E '^(ROOT_TICKET|IROH_API_KEY)=' install-chassis.sh)"
+ROOT_TICKET=$(sed -n 's/^ROOT_TICKET="\(.*\)"$/\1/p' install-chassis.sh)
+IROH_API_KEY=$(sed -n 's/^IROH_API_KEY="\(.*\)"$/\1/p' install-chassis.sh)
 mkdir -p "$DATA_DIR"
 printf '%s\n' "$IROH_API_KEY" > "$DATA_DIR/iroh_api_key.txt" && chmod 600 "$DATA_DIR/iroh_api_key.txt"
 BOTTOM_UP_ROOT_TICKET="$ROOT_TICKET" BOTTOM_UP_APP_ORIGINS=1 ./target/release/bottom_up
