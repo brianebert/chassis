@@ -130,11 +130,11 @@ pub(crate) struct CreateAppStartResponse {
 }
 
 /// Mints a new create-app session and spawns its supervisor task
-/// immediately - no payment check here. Both payment handlers below
-/// (`handle_stellar_payment`/`handle_evm_payment`) call this the instant a
-/// payment is *submitted*, before it's confirmed, then verify in the
-/// background and kill the session (`kill_unpaid_create_app_session`) if
-/// that verification doesn't pan out.
+/// immediately - no payment check here. `handle_stellar_payment` calls this
+/// the instant a payment is *submitted*, before it's confirmed, then
+/// verifies in the background and kills the session
+/// (`kill_unpaid_create_app_session`) if that verification doesn't pan out.
+/// The chassis-wallet flow calls it only once its payment is confirmed.
 pub(crate) fn start_create_app_session(
     store: FsStore,
     endpoint: Endpoint,

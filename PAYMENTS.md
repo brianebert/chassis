@@ -18,7 +18,7 @@ read-only otherwise. The script equivalent:
 const pricing = {
   amount_usd: 5,
   description: 'One month of premium',
-  destination: {stellar: 'G...', evm: '0x...'},  // only chains you take
+  destination: {stellar: 'G...'},  // the USDC receiving account
 };
 const blob = await fetchJson(apiUrl('blob'), {method: 'POST', body: JSON.stringify(pricing)});
 await fetchJson(apiUrl('doc/pricing/premium'), {
@@ -39,12 +39,16 @@ different, separately identified app, not an impersonation.
 
 ## Paying from an external wallet
 
-Without the chassis wallet, the payer's page pays with the payer's own
-wallet (Freighter for Stellar, any injected EVM wallet for the EVM
-testnets) and hands chassis the proof. `GET /payment/networks` lists
-the networks, with each one's USDC issuer or contract and its Horizon or
-RPC URL. The price and destination come from `pricing/<item-id>`, which
-the page can read like any doc entry.
+Payments are USDC on Stellar testnet only. Without the chassis wallet,
+the payer's page pays with the payer's own Stellar wallet (Freighter, or
+any wallet that can sign without submitting) and hands chassis the
+signed transaction. `GET /payment/networks` gives the USDC issuer and
+the Horizon URL. The price and destination come from
+`pricing/<item-id>`, which the page can read like any doc entry.
+
+(EVM testnets were supported until they were dropped: an EVM wallet
+submits the transaction itself, so the only proof chassis could get was
+a public transaction hash, which anyone could redeem.)
 
 **Stellar (testnet).** Build a transaction from the payer's account
 with a `payment` (or `path_payment_strict_receive`) of at least the
@@ -59,41 +63,27 @@ const receipt = await fetchJson(apiUrl('payment/verify/stellar/premium'), {
 ```
 
 chassis submits the envelope to Horizon itself, waits for the result,
-and checks its operations. Because chassis submits it, a transaction
-can only ever be redeemed once.
+and checks its operations. Only someone holding the signed envelope can
+redeem a payment, which normally means only the payer's own page.
 
-**EVM (Sepolia, Polygon Amoy).** Send a plain USDC `transfer(destination,
-amount)` call (at least the price, in USDC's 6 decimals) to the network's
-USDC contract, then submit the transaction hash. chassis waits up to 90
-seconds for it to be mined:
-
-```js
-const receipt = await fetchJson(apiUrl('payment/verify/evm/premium'), {
-  method: 'POST', headers: {'Content-Type': 'application/json'},
-  body: JSON.stringify({network: 'sepolia', tx_hash: txHash}),
-});
-```
-
-Both bodies may also carry `destination` and `min_amount`, what the
+The body may also carry `destination` and `min_amount`, what the
 page expected. They are never trusted, only compared, so a page whose
 copy of the price has drifted from `pricing/<item-id>` gets a clear
 error instead of a confusing underpayment.
 
-Both return the same receipt:
-`{verified: true, chain, network, destination, asset: "USDC", amount_usd, tx_hash, receipt}`.
+It returns a receipt:
+`{verified: true, chain: "stellar", network: "stellar-testnet", destination, asset: "USDC", amount_usd, tx_hash, receipt}`.
 A transaction that doesn't pay enough, pays someone else, failed, or was
 already redeemed on this node gets an error instead.
 
 **Limits in this version:**
 
-- **Redemption is remembered per node, in memory.** "Already redeemed"
-  is a set in the running process: a restarted node, or a different
-  node holding the same app, will accept the same proof again. For
-  Stellar that can't happen (Horizon refuses a resubmitted transaction),
-  but an EVM hash can be redeemed again that way.
-- **An EVM proof isn't bound to its payer.** A transaction hash is
-  public, so whoever submits it first gets the receipt, whether or not
-  they sent it.
+- **Redemption is remembered per node, in memory.** The network applies
+  a transaction once (its sequence number can't be reused), but Horizon
+  answers a resubmission with the original success. So the payment moves
+  once, while a restarted node, or another node holding the same app,
+  would credit it again. The running process refuses a second
+  redemption; nothing else does yet.
 - **`receipt` is not yet checkable.** It is a signature by the node's
   key over a message that isn't returned, so nothing can verify it.
   Treat it as an opaque token.
@@ -141,10 +131,9 @@ On the node's bare origin:
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET/HEAD | `/payment/networks` | The chains and tokens payments can use (also answers on app origins) |
+| GET/HEAD | `/payment/networks` | The network payments use (Stellar testnet), with its USDC issuer and Horizon URL (also answers on app origins) |
 | GET/HEAD | `/create-app/payment-options` | `{price_usd, networks, chassis_wallet}`: how a [create-app](API.md#create-app) session can be paid for |
 | POST | `/create-app/pay/stellar` | Body `{xdr}`, as `payment/verify/stellar` but paying for a session. Starts the session at once and stops it if the payment fails. Returns `{session_id}` |
-| POST | `/create-app/pay/evm` | Body `{network, tx_hash}`, as `payment/verify/evm` but paying for a session. Returns `{session_id}` |
 | POST | `/create-app/pay/wallet` | Ask the chassis wallet to pay for one `/create-app` session ($1 USDC, Stellar testnet). Bare loopback origin only, and its `Origin` must be that origin. Returns `{request_id, approve_url}` |
 | POST | `/create-app/pay/wallet/<id>` | That request's state, as `wallet/requests/<id>`; once `paid`, also `session_id`. The first poll that sees it paid starts the sandbox, so one payment starts one session |
 
@@ -155,7 +144,6 @@ Namespace-scoped, mounted like the routes in
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `payment/verify/stellar/<item-id>` | Body `{xdr, destination?, min_amount?}`. Submits and verifies a Stellar USDC payment against this namespace's own `pricing/<item-id>`. Returns the receipt ([above](#paying-from-an-external-wallet)) |
-| POST | `payment/verify/evm/<item-id>` | Body `{network, tx_hash, destination?, min_amount?}`. Verifies an EVM USDC transfer against `pricing/<item-id>`. Returns the receipt |
 | GET | `wallet/available` | Whether the chassis wallet can pay for this app: `{available, wallet_origin?}`. Answers only on the app's own origin (per-app origins on) |
 | POST | `wallet/pay/<item-id>` | Ask the chassis wallet to pay this app's own `pricing/<item-id>` (Stellar destination required). Must carry the app's own `Origin`. Returns `{request_id, approve_url, status_path}`; the user approves at `approve_url` |
 | GET | `wallet/requests/<id>` | That pay request's state: `pending`, `processing`, `paid` (with `receipt`, same shape as `payment/verify`), `rejected` or `failed` (with `error`) |

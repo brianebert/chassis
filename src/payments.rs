@@ -1,6 +1,6 @@
 use super::*;
 
-// --- create-app payment: pay with USDC on Stellar or an EVM chain --------
+// --- create-app payment: pay with USDC on Stellar ---------------------
 //
 // Users pay their own network fee on every chain (no fee sponsorship
 // yet). The UI is entirely data-driven
@@ -8,30 +8,28 @@ use super::*;
 // is a change to the constants below only - CREATE_APP_PAGE's markup/JS
 // never names a specific chain or token.
 //
-// Stellar: the wallet only signs (Stellar Wallets Kit's signTransaction
-// does not submit) - chassis itself submits the signed XDR to Horizon.
+// The wallet only signs (Stellar Wallets Kit's signTransaction does not
+// submit) - chassis itself submits the signed XDR to Horizon. Horizon
+// answers a resubmission of an already-applied transaction with the
+// original success (confirmed live). The network applies it only once -
+// its sequence number can't be reused - so the payer pays once, but
+// resubmitting doesn't fail either: the only thing stopping a second
+// redemption is `claim_payment_source`, which is in memory and per process. (EVM chains were dropped: their only proof
+// was a public transaction hash, which anyone could redeem.)
 //
-// EVM (Ethereum/Polygon): MetaMask both signs and submits in one call
-// (eth_sendTransaction) - there is no way to get a signed-but-unbroadcast
-// raw transaction out of MetaMask's dapp-facing provider. So the browser
-// gets a tx hash back immediately, and mining can take the better part of
-// a minute.
-//
-// Both handlers below start the Tenki sandbox the moment a payment is
+// The handlers below start the Tenki sandbox the moment a payment is
 // *submitted* - not once it's confirmed - then independently verify the
 // actual on-chain effect (destination, asset, amount) from the chain's own
-// data (Horizon's decoded operation list; the EVM transaction's own
-// calldata) in the background, rather than trusting the client's claim of
+// data (Horizon's decoded operation list) in the background, rather than trusting the client's claim of
 // having paid. If that verification doesn't pan out - the transaction
 // fails, never mines, or has already been redeemed - the session just
 // started is killed the same way a user-initiated stop is
 // (kill_unpaid_create_app_session). This trades a small window of free
 // compute (the time it takes verification to fail) for not making a
-// paying user wait out Horizon/RPC latency before they can start working -
+// paying user wait out Horizon latency before they can start working -
 // a deliberate choice, not an oversight.
 
 pub(crate) const CREATE_APP_PRICE_USD_WHOLE: u64 = 1;
-pub(crate) const USDC_DECIMALS: u32 = 6;
 
 pub(crate) struct StellarNetworkConfig {
     pub(crate) horizon_base: &'static str,
@@ -46,47 +44,16 @@ pub(crate) const STELLAR_TESTNET: StellarNetworkConfig = StellarNetworkConfig {
 // these are public receiving addresses, not credentials.
 pub(crate) const STELLAR_PAYMENT_DESTINATION: &str = "GCLYEKS37OTHS3LIOZOUR2SNQBZVFBP6UEAEKTX6VWD6FVIQK6YZSLV3";
 
-pub(crate) struct EvmNetworkConfig {
-    pub(crate) key: &'static str,
-    pub(crate) label: &'static str,
-    pub(crate) chain_id_hex: &'static str,
-    pub(crate) rpc_url: &'static str,
-    pub(crate) usdc_contract: &'static str,
-}
-
-pub(crate) const EVM_NETWORKS: &[EvmNetworkConfig] = &[
-    EvmNetworkConfig {
-        key: "sepolia",
-        label: "Ethereum Sepolia",
-        chain_id_hex: "0xaa36a7",
-        rpc_url: "https://ethereum-sepolia-rpc.publicnode.com",
-        usdc_contract: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
-    },
-    EvmNetworkConfig {
-        key: "amoy",
-        label: "Polygon Amoy",
-        chain_id_hex: "0x13882",
-        rpc_url: "https://polygon-amoy-bor-rpc.publicnode.com",
-        usdc_contract: "0x41E94Eb019C0762f9Bfcf9Fb1E58725BfB0e7582",
-    },
-];
-pub(crate) const EVM_PAYMENT_DESTINATION: &str = "0xDA4F8bed3c0BD6a18Fe7Da8b22b3664C7f2ccfa1";
-
 #[derive(Serialize)]
 pub(crate) struct PaymentNetworkOption {
     pub(crate) key: &'static str,
     pub(crate) chain: &'static str,
     pub(crate) label: &'static str,
-    // Where the client sends the payment - public receiving addresses, not
-    // secrets, so safe to hand out here. The client needs these to build
-    // (Stellar) or encode (EVM) the payment itself.
+    // Where the client sends the payment - a public receiving address, not
+    // a secret, so safe to hand out here. The client needs it to build the
+    // payment itself.
     pub(crate) destination: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) chain_id_hex: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) usdc_issuer: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) usdc_contract: Option<&'static str>,
+    pub(crate) usdc_issuer: &'static str,
     pub(crate) tokens: &'static [&'static str],
 }
 
@@ -99,28 +66,14 @@ pub(crate) struct PaymentOptionsResponse {
 }
 
 pub(crate) fn handle_payment_options(chassis_wallet: bool) -> Result<Vec<u8>> {
-    let mut networks = vec![PaymentNetworkOption {
+    let networks = vec![PaymentNetworkOption {
         key: "stellar-testnet",
         chain: "stellar",
         label: "Stellar Testnet",
         destination: STELLAR_PAYMENT_DESTINATION,
-        chain_id_hex: None,
-        usdc_issuer: Some(STELLAR_TESTNET.usdc_issuer),
-        usdc_contract: None,
+        usdc_issuer: STELLAR_TESTNET.usdc_issuer,
         tokens: &["USDC"],
     }];
-    for network in EVM_NETWORKS {
-        networks.push(PaymentNetworkOption {
-            key: network.key,
-            chain: "evm",
-            label: network.label,
-            destination: EVM_PAYMENT_DESTINATION,
-            chain_id_hex: Some(network.chain_id_hex),
-            usdc_issuer: None,
-            usdc_contract: Some(network.usdc_contract),
-            tokens: &["USDC"],
-        });
-    }
     serde_json::to_vec(&PaymentOptionsResponse {
         price_usd: CREATE_APP_PRICE_USD_WHOLE,
         networks,
@@ -130,7 +83,7 @@ pub(crate) fn handle_payment_options(chassis_wallet: bool) -> Result<Vec<u8>> {
 }
 
 /// Every on-chain payment `context` (e.g. `stellar:<hash>`,
-/// `stellar-xdr:<xdr>`, or `evm:<network>:<tx_hash>`) that has ever been
+/// or `stellar-xdr:<xdr>`) that has ever been
 /// claimed - kept for the process's lifetime, since a real transaction
 /// hash (or signed blob) is unique forever and the whole point is to make
 /// sure it's only ever redeemed once. Confirmed live this was actually
@@ -156,12 +109,6 @@ pub(crate) fn claim_payment_source(context: &str) -> bool {
 #[derive(Deserialize)]
 pub(crate) struct StellarPaymentRequest {
     pub(crate) xdr: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct EvmPaymentRequest {
-    pub(crate) network: String,
-    pub(crate) tx_hash: String,
 }
 
 /// Submits a signed transaction to Horizon and waits for its result.
@@ -404,173 +351,16 @@ pub(crate) fn handle_create_app_wallet(
     ("200 OK", json_body(value))
 }
 
-/// Polls the given EVM network's own RPC for `tx_hash`'s receipt until it's
-/// mined (or this call times out), then independently decodes the actual
-/// transaction's own calldata (not the client's claim) to confirm it's a
-/// `transfer(address,uint256)` call paying at least `min_units` to
-/// `destination` on `contract`. Returns the confirmed amount, in the
-/// token's smallest unit. Shared by /create-app's fixed-destination flow
-/// below and the generic payment-widget flow further down, which supplies
-/// its own destination/amount instead of `EVM_PAYMENT_DESTINATION`/
-/// `CREATE_APP_PRICE_USD_WHOLE`.
-pub(crate) async fn verify_evm_payment(
-    network: &EvmNetworkConfig,
-    contract: &str,
-    destination: &str,
-    min_units: u128,
-    tx_hash: &str,
-) -> Result<u128> {
-    let http = reqwest::Client::new();
-
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let receipt = loop {
-        let rpc_response: serde_json::Value = http
-            .post(network.rpc_url)
-            .json(&serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "eth_getTransactionReceipt",
-                "params": [tx_hash],
-            }))
-            .send()
-            .await
-            .context("calling eth_getTransactionReceipt")?
-            .json()
-            .await
-            .context("parsing eth_getTransactionReceipt response")?;
-        match rpc_response.get("result") {
-            Some(result) if !result.is_null() => break result.clone(),
-            _ => {
-                if Instant::now() >= deadline {
-                    anyhow::bail!("timed out waiting for transaction {tx_hash} to be mined");
-                }
-                tokio::time::sleep(Duration::from_secs(3)).await;
-            }
-        }
-    };
-
-    let receipt_status = receipt.get("status").and_then(|v| v.as_str());
-    if receipt_status != Some("0x1") {
-        anyhow::bail!(
-            "transaction {tx_hash} did not succeed on-chain (status {:?})",
-            receipt_status
-        );
-    }
-    let receipt_to = receipt
-        .get("to")
-        .and_then(|v| v.as_str())
-        .context("receipt missing 'to' field")?;
-    if !receipt_to.eq_ignore_ascii_case(contract) {
-        anyhow::bail!("transaction {tx_hash} was not sent to the USDC contract");
-    }
-
-    let tx_response: serde_json::Value = http
-        .post(network.rpc_url)
-        .json(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "eth_getTransactionByHash",
-            "params": [tx_hash],
-        }))
-        .send()
-        .await
-        .context("calling eth_getTransactionByHash")?
-        .json()
-        .await
-        .context("parsing eth_getTransactionByHash response")?;
-    let input = tx_response
-        .get("result")
-        .and_then(|v| v.get("input"))
-        .and_then(|v| v.as_str())
-        .context("transaction response missing input data")?;
-    let input = input.strip_prefix("0x").unwrap_or(input);
-    // transfer(address,uint256): 4-byte selector + two 32-byte (64 hex
-    // char) words - the address is right-aligned in its word, so only its
-    // last 40 hex chars (20 bytes) are the actual address.
-    if input.len() < 8 + 64 + 64 || &input[0..8] != "a9059cbb" {
-        anyhow::bail!("transaction {tx_hash} is not an ERC-20 transfer() call");
-    }
-    let recipient = format!("0x{}", &input[8 + 24..8 + 64]);
-    if !recipient.eq_ignore_ascii_case(destination) {
-        anyhow::bail!("transaction {tx_hash} does not pay {destination}");
-    }
-    let amount_hex = &input[8 + 64..8 + 128];
-    let amount = u128::from_str_radix(amount_hex, 16).context("parsing transfer amount")?;
-    if amount < min_units {
-        anyhow::bail!(
-            "transaction {tx_hash} pays {amount} units, less than the required {min_units}"
-        );
-    }
-    Ok(amount)
-}
-
-pub(crate) async fn handle_evm_payment(
-    store: FsStore,
-    endpoint: Endpoint,
-    docs: Docs,
-    gossip: Gossip,
-    presence_peers: SharedPresencePeers,
-    provider: SharedProviderInfo,
-    body: &[u8],
-) -> Result<Vec<u8>> {
-    let request: EvmPaymentRequest =
-        serde_json::from_slice(body).bad_request("parsing evm payment request")?;
-    let network = EVM_NETWORKS
-        .iter()
-        .find(|n| n.key == request.network)
-        .with_context(|| format!("unknown network {:?}", request.network))?;
-
-    // Unlike Stellar's XDR, an EVM tx_hash is already the permanent, unique
-    // identity of this exact submitted transaction (MetaMask both signs and
-    // broadcasts in one step) - claim it directly, before starting
-    // anything, so two rapid submissions of the same hash can't each
-    // eagerly start their own sandbox.
-    let source = format!("evm:{}:{}", network.key, request.tx_hash);
-    if !claim_payment_source(&source) {
-        anyhow::bail!(
-            "transaction {} has already been redeemed for a create-app session",
-            request.tx_hash
-        );
-    }
-
-    let session_id =
-        start_create_app_session(store, endpoint, docs, gossip, presence_peers, provider)?;
-
-    let required = 10u128.pow(USDC_DECIMALS) * CREATE_APP_PRICE_USD_WHOLE as u128;
-    let tx_hash = request.tx_hash;
-    let session_id_for_task = session_id.clone();
-    tokio::spawn(async move {
-        match verify_evm_payment(
-            network,
-            network.usdc_contract,
-            EVM_PAYMENT_DESTINATION,
-            required,
-            &tx_hash,
-        )
-        .await
-        {
-            Ok(_) => mark_payment_confirmed(&session_id_for_task),
-            Err(error) => kill_unpaid_create_app_session(
-                &session_id_for_task,
-                format!("payment did not complete: {error:?}"),
-            ),
-        }
-    });
-
-    serde_json::to_vec(&CreateAppStartResponse { session_id })
-        .context("encoding create-app response")
-}
-
 // --- Generic payment-acceptance component (for the app creator) ---
 //
 // Everything above is /create-app's own fixed-price, fixed-destination
 // flow. These generic siblings power `payment-widget.js` in the
 // app-creator harness so a *generated* app (e.g. a shop) can accept
 // payments to its own wallet for a flexible amount, reusing
-// verify_stellar_payment/verify_evm_payment above so the on-chain
+// verify_stellar_payment above so the on-chain
 // verification logic is identical, proven code - only the destination and
 // USD amount are caller-supplied. The token/network/asset list stays
-// scoped to the same configured testnet USDC contracts as /create-app,
+// scoped to the same testnet USDC as /create-app,
 // not an arbitrary asset a generated app could name.
 
 #[derive(Serialize)]
@@ -578,16 +368,8 @@ pub(crate) struct GenericPaymentNetworkOption {
     pub(crate) key: &'static str,
     pub(crate) chain: &'static str,
     pub(crate) label: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) chain_id_hex: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) usdc_issuer: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) usdc_contract: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) horizon_base: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) rpc_url: Option<&'static str>,
+    pub(crate) usdc_issuer: &'static str,
+    pub(crate) horizon_base: &'static str,
     pub(crate) tokens: &'static [&'static str],
 }
 
@@ -601,30 +383,14 @@ pub(crate) struct GenericPaymentNetworksResponse {
 /// use), so any generated app's `payment-widget.js` can build a transaction
 /// without hardcoding a chain, issuer, or contract address.
 pub(crate) fn handle_payment_networks() -> Result<Vec<u8>> {
-    let mut networks = vec![GenericPaymentNetworkOption {
+    let networks = vec![GenericPaymentNetworkOption {
         key: "stellar-testnet",
         chain: "stellar",
         label: "Stellar Testnet",
-        chain_id_hex: None,
-        usdc_issuer: Some(STELLAR_TESTNET.usdc_issuer),
-        usdc_contract: None,
-        horizon_base: Some(STELLAR_TESTNET.horizon_base),
-        rpc_url: None,
+        usdc_issuer: STELLAR_TESTNET.usdc_issuer,
+        horizon_base: STELLAR_TESTNET.horizon_base,
         tokens: &["USDC"],
     }];
-    for network in EVM_NETWORKS {
-        networks.push(GenericPaymentNetworkOption {
-            key: network.key,
-            chain: "evm",
-            label: network.label,
-            chain_id_hex: Some(network.chain_id_hex),
-            usdc_issuer: None,
-            usdc_contract: Some(network.usdc_contract),
-            horizon_base: None,
-            rpc_url: Some(network.rpc_url),
-            tokens: &["USDC"],
-        });
-    }
     serde_json::to_vec(&GenericPaymentNetworksResponse { networks })
         .context("encoding payment networks")
 }
@@ -663,8 +429,8 @@ pub(crate) struct PricingEntry {
 
 #[derive(Deserialize, Default)]
 pub(crate) struct PricingDestination {
+    // Older entries may also carry an `evm` address; serde ignores it.
     pub(crate) stellar: Option<String>,
-    pub(crate) evm: Option<String>,
 }
 
 /// Reads and parses `pricing/<item_id>` from `namespace_text`'s own
@@ -709,16 +475,6 @@ pub(crate) async fn read_pricing_entry(
 #[derive(Deserialize)]
 pub(crate) struct GenericStellarPaymentRequest {
     pub(crate) xdr: String,
-    #[serde(default)]
-    pub(crate) destination: Option<String>,
-    #[serde(default)]
-    pub(crate) min_amount: Option<f64>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct GenericEvmPaymentRequest {
-    pub(crate) network: String,
-    pub(crate) tx_hash: String,
     #[serde(default)]
     pub(crate) destination: Option<String>,
     #[serde(default)]
@@ -812,81 +568,6 @@ pub(crate) fn stellar_payment_receipt(
         tx_hash: hash,
         receipt,
     })
-}
-
-/// `POST /<app>/payment/verify/evm/<item_id>` - the generic counterpart to
-/// `handle_evm_payment`, charging whatever `pricing/<item_id>` says on the
-/// app's own document instead of /create-app's fixed constants, and instead
-/// of trusting the caller's own `destination`/`min_amount`.
-pub(crate) async fn handle_generic_evm_payment(
-    store: &FsStore,
-    endpoint: &Endpoint,
-    provider_ids: &[iroh::EndpointId],
-    docs: &Docs,
-    namespace_text: &str,
-    item_id: &str,
-    body: &[u8],
-) -> Result<Vec<u8>> {
-    let request: GenericEvmPaymentRequest =
-        serde_json::from_slice(body).bad_request("parsing evm payment request")?;
-    let pricing = read_pricing_entry(store, endpoint, provider_ids, docs, namespace_text, item_id)
-        .await?;
-    let destination = pricing.destination.evm.as_deref().with_context(|| {
-        format!("item {item_id:?} has no evm destination configured in pricing/{item_id}")
-    })?;
-    if let Some(claimed) = request.destination.as_deref() {
-        if claimed != destination {
-            anyhow::bail!(
-                "this app's registered evm destination for {item_id:?} ({destination}) \
-                 doesn't match what the client expected ({claimed}) - check \
-                 mountPaymentWidget's destination option against pricing/{item_id}"
-            );
-        }
-    }
-    if let Some(claimed) = request.min_amount {
-        if (claimed - pricing.amount_usd).abs() > f64::EPSILON {
-            anyhow::bail!(
-                "this app's registered price for {item_id:?} (${}) doesn't match what the \
-                 client expected (${claimed}) - check mountPaymentWidget's amountUsd option \
-                 against pricing/{item_id}",
-                pricing.amount_usd
-            );
-        }
-    }
-    let network = EVM_NETWORKS
-        .iter()
-        .find(|n| n.key == request.network)
-        .with_context(|| format!("unknown network {:?}", request.network))?;
-    let min_units = (pricing.amount_usd * 10f64.powi(USDC_DECIMALS as i32)).round() as u128;
-    let amount = verify_evm_payment(
-        network,
-        network.usdc_contract,
-        destination,
-        min_units,
-        &request.tx_hash,
-    )
-    .await?;
-
-    let source = format!("evm:{}:{}", network.key, request.tx_hash);
-    if !claim_payment_source(&source) {
-        anyhow::bail!(
-            "transaction {} has already been redeemed elsewhere",
-            request.tx_hash
-        );
-    }
-    let receipt = sign_payment_receipt(endpoint, &source);
-    let amount_usd = amount as f64 / 10f64.powi(USDC_DECIMALS as i32);
-    serde_json::to_vec(&PaymentReceiptResponse {
-        verified: true,
-        chain: "evm",
-        network: network.key.to_string(),
-        destination: destination.to_string(),
-        asset: "USDC",
-        amount_usd,
-        tx_hash: request.tx_hash,
-        receipt,
-    })
-    .context("encoding payment receipt response")
 }
 
 /// Namespace-scoped admin page at `/pricing` (`/<name>/pricing` or

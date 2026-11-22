@@ -578,34 +578,6 @@ pub(crate) async fn handle_empty_host_request(
         };
     }
 
-    if method == "POST" && path == "/create-app/pay/evm" {
-        return match handle_evm_payment(
-            store.clone(),
-            endpoint.clone(),
-            docs.clone(),
-            gossip.clone(),
-            presence_peers.clone(),
-            provider.clone(),
-            &body,
-        )
-        .await
-        {
-            Ok(body) => {
-                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
-            }
-            Err(error) => {
-                let body = format!("{:?}\n", error);
-                write_async_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "text/plain; charset=utf-8",
-                    body.as_bytes(),
-                )
-                .await
-            }
-        };
-    }
-
     // Generic payment-acceptance component for the app creator (see the
     // "Generic payment-acceptance component" block above /create-app's
     // page) - available on every node, unlike /create-app itself, since
@@ -904,34 +876,6 @@ pub(crate) async fn handle_empty_host_request(
     if method == "POST" && document_path.starts_with("/payment/verify/stellar/") {
         let item_id = &document_path["/payment/verify/stellar/".len()..];
         let response = handle_generic_stellar_payment(
-            &store,
-            &endpoint,
-            &provider_ids,
-            &docs,
-            route_namespace,
-            item_id,
-            &body,
-        )
-        .await;
-        return match response {
-            Ok(body) => {
-                write_async_http_response(&mut stream, "200 OK", "application/json", &body).await
-            }
-            Err(error) => {
-                let body = format!("{:?}\n", error);
-                write_async_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "text/plain; charset=utf-8",
-                    body.as_bytes(),
-                )
-                .await
-            }
-        };
-    }
-    if method == "POST" && document_path.starts_with("/payment/verify/evm/") {
-        let item_id = &document_path["/payment/verify/evm/".len()..];
-        let response = handle_generic_evm_payment(
             &store,
             &endpoint,
             &provider_ids,

@@ -29,10 +29,8 @@
   <input id="amount" type="number" step="0.01" min="0" placeholder="0.10">
   <label for="description">Description (optional)</label>
   <input id="description" placeholder="e.g. One run of the simulation">
-  <label for="stellar">Stellar destination (optional)</label>
+  <label for="stellar">Stellar destination</label>
   <input id="stellar" placeholder="G...">
-  <label for="evm">EVM destination (optional)</label>
-  <input id="evm" placeholder="0x...">
   <button type="submit">Save pricing</button>
   <p id="status"></p>
 </form>
@@ -70,7 +68,6 @@ function fillForm(entry) {
   document.getElementById('amount').value = entry.amount_usd ?? '';
   document.getElementById('description').value = entry.description || '';
   document.getElementById('stellar').value = (entry.destination || {}).stellar || '';
-  document.getElementById('evm').value = (entry.destination || {}).evm || '';
 }
 
 // A namespace this node only just created (e.g. a create-app session
@@ -158,13 +155,10 @@ document.getElementById('form').addEventListener('submit', async (event) => {
     const amountUsd = parseFloat(document.getElementById('amount').value);
     const description = document.getElementById('description').value.trim();
     const stellar = document.getElementById('stellar').value.trim();
-    const evm = document.getElementById('evm').value.trim();
     if (!itemId) throw new Error('item id is required');
     if (!Number.isFinite(amountUsd) || amountUsd <= 0) throw new Error('amount must be a positive number');
-    if (!stellar && !evm) throw new Error('at least one destination (Stellar or EVM) is required');
-    const destination = {};
-    if (stellar) destination.stellar = stellar;
-    if (evm) destination.evm = evm;
+    if (!stellar) throw new Error('a Stellar destination is required');
+    const destination = {stellar};
     const pricing = { amount_usd: amountUsd, destination };
     if (description) pricing.description = description;
     const blob = await fetchJson(absoluteUrl('blob'), {

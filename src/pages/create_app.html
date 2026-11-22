@@ -253,53 +253,6 @@ async function payOnStellar(network) {
   return started.session_id;
 }
 
-async function payOnEvm(network) {
-  if (!window.ethereum) throw new Error('MetaMask is not available');
-  setPayStatus('Connecting to MetaMask...');
-  const [account] = await window.ethereum.request({ method: 'eth_requestAccounts' });
-
-  setPayStatus('Switching network...');
-  try {
-    await window.ethereum.request({
-      method: 'wallet_switchEthereumChain',
-      params: [{ chainId: network.chain_id_hex }],
-    });
-  } catch (switchError) {
-    if (switchError && switchError.code === 4902) {
-      throw new Error('Add ' + network.label + ' to MetaMask first, then try again.');
-    }
-    throw switchError;
-  }
-
-  // ERC-20 transfer(address,uint256), encoded by hand - one fixed call
-  // shape doesn't need a whole ABI-encoding library.
-  const selector = 'a9059cbb';
-  const destinationWord = network.destination.replace(/^0x/, '').toLowerCase().padStart(64, '0');
-  const amountUnits = BigInt(paymentOptions.price_usd) * 1000000n; // USDC: 6 decimals
-  const amountWord = amountUnits.toString(16).padStart(64, '0');
-  const data = '0x' + selector + destinationWord + amountWord;
-
-  setPayStatus('Approve the payment in MetaMask...');
-  const txHash = await window.ethereum.request({
-    method: 'eth_sendTransaction',
-    params: [{ from: account, to: network.usdc_contract, data, value: '0x0' }],
-  });
-
-  // Starts the sandbox immediately, before the transaction has even been
-  // mined (which can take the better part of a minute) - chassis polls for
-  // the receipt in the background and kills the sandbox if it never mines
-  // or doesn't turn out to be a qualifying payment.
-  setPayStatus('Starting your sandbox while the payment confirms...');
-  const payResp = await fetch(pathPrefix() + '/create-app/pay/evm', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ network: network.key, tx_hash: txHash }),
-  });
-  if (!payResp.ok) throw new Error(await payResp.text());
-  const started = await payResp.json();
-  return started.session_id;
-}
-
 function enterSandboxUi(sessionId) {
   activeSessionId = sessionId;
   document.getElementById('form').hidden = true;
@@ -315,7 +268,7 @@ payButton.addEventListener('click', async () => {
     // gesture, or the browser blocks it.
     const sessionId = network.chain === 'chassis-wallet'
       ? await payWithChassisWallet(window.open('', 'chassis-wallet', 'popup,width=460,height=700'))
-      : network.chain === 'stellar' ? await payOnStellar(network) : await payOnEvm(network);
+      : await payOnStellar(network);
     enterSandboxUi(sessionId);
   } catch (err) {
     setPayStatus('Payment failed: ' + (err && err.message ? err.message : String(err)));

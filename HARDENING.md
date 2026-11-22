@@ -165,18 +165,23 @@ Most important first.
    document, and no defence against `apps/<name>` takeover beyond
    last-writer-wins.
 
-6. **Payment proofs can be redeemed more than once, and receipts can't
-   be checked.** The "already redeemed" set (`claim_payment_source`,
-   `src/payments.rs`) lives in process memory, so a restarted node or a
-   second node holding the same app accepts the same proof again. Stellar
-   is safe in practice, because chassis submits the signed envelope and
-   Horizon refuses a resubmission. An EVM proof is a public transaction
-   hash, so anyone can redeem it, first come first served.
-   `sign_payment_receipt` signs a message containing a timestamp it
+6. **A payment can be redeemed again after a restart or on another
+   node, and receipts can't be checked.** The "already redeemed" set
+   (`claim_payment_source`, `src/payments.rs`) lives in process memory,
+   and Horizon answers a resubmitted transaction with its original
+   success (confirmed live). The network applies the transaction only
+   once, since its sequence number can't be reused, so the payer pays
+   once, but a restarted node or a second node would credit that one
+   payment again. That matters most for
+   `/create-app`, where one payment could start a second paid sandbox.
+   Only a holder of the signed envelope can do it, normally the payer.
+   `sign_payment_receipt` also signs a message containing a timestamp it
    doesn't return, so no one can verify a receipt. Fix: persist redeemed
-   sources in `DATA_DIR`, bind an EVM proof to its payer (a signature by
-   the sending address over the app and item), and return the signed
-   message with the signature. See [PAYMENTS.md](PAYMENTS.md#paying-from-an-external-wallet).
+   transactions in `DATA_DIR`, refuse a transaction applied more than a
+   few minutes before it is submitted for verification, and return the
+   signed message with the signature. EVM payments, whose proof was a
+   public transaction hash anyone could redeem, were removed. See
+   [PAYMENTS.md](PAYMENTS.md#paying-from-an-external-wallet).
 
 ## Data integrity
 
