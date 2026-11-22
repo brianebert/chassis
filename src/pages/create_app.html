@@ -34,7 +34,7 @@
   <iframe id="preview" hidden></iframe>
 </div>
 <script>
-// This page is served unchanged regardless of which sidecar or reverse-
+// This page is served unchanged regardless of which node or reverse-
 // proxy prefix loaded it (e.g. nobody.news fronts chassis at /apps/...),
 // so a hardcoded absolute path like '/create-app' silently breaks under
 // any such prefix - exactly the bug that already broke chat's Send button
@@ -49,7 +49,7 @@ function pathPrefix() {
 
 // Checked once on load, not polled - whitelist status doesn't change while
 // this tab is open, and an admin adding this endpoint id happens entirely
-// out of band (see [[project_ios_chassis_architecture]]).
+// out of band, in the proxy host's allowlist file.
 (async () => {
   try {
     const r = await fetch(pathPrefix() + '/create-app/whitelist-status');
@@ -57,7 +57,7 @@ function pathPrefix() {
     const el = document.getElementById('whitelist-status');
     if (j.mode === 'disabled') {
       el.hidden = false;
-      el.textContent = j.message || 'App creation is not configured on this sidecar.';
+      el.textContent = j.message || 'App creation is not configured on this node.';
       document.getElementById('form').hidden = true;
     } else if (j.mode === 'proxied' && j.whitelisted === false) {
       el.hidden = false;

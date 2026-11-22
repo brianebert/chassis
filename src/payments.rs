@@ -2,8 +2,8 @@ use super::*;
 
 // --- create-app payment: pay with USDC on Stellar or an EVM chain --------
 //
-// Users pay their own network fee on every chain (no sponsorship yet - see
-// [[project_create_app_wallet_payments]]). The UI is entirely data-driven
+// Users pay their own network fee on every chain (no fee sponsorship
+// yet). The UI is entirely data-driven
 // off GET /create-app/payment-options, so adding a token or network later
 // is a change to the constants below only - CREATE_APP_PAGE's markup/JS
 // never names a specific chain or token.
@@ -264,7 +264,7 @@ pub(crate) async fn handle_stellar_payment(
     body: &[u8],
 ) -> Result<Vec<u8>> {
     let request: StellarPaymentRequest =
-        serde_json::from_slice(body).context("parsing stellar payment request")?;
+        serde_json::from_slice(body).bad_request("parsing stellar payment request")?;
 
     // Dedup on the raw signed blob itself, before anything else - Horizon
     // doesn't confirm this one succeeded until the background task below
@@ -514,7 +514,7 @@ pub(crate) async fn handle_evm_payment(
     body: &[u8],
 ) -> Result<Vec<u8>> {
     let request: EvmPaymentRequest =
-        serde_json::from_slice(body).context("parsing evm payment request")?;
+        serde_json::from_slice(body).bad_request("parsing evm payment request")?;
     let network = EVM_NETWORKS
         .iter()
         .find(|n| n.key == request.network)
@@ -682,7 +682,7 @@ pub(crate) async fn read_pricing_entry(
     item_id: &str,
 ) -> Result<PricingEntry> {
     let namespace =
-        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+        iroh_docs::NamespaceId::from_str(namespace_text).bad_request("parsing document namespace")?;
     let doc = docs
         .open(namespace)
         .await?
@@ -741,7 +741,7 @@ pub(crate) struct PaymentReceiptResponse {
 /// to `handle_stellar_payment`, charging whatever `pricing/<item_id>` says
 /// on the app's own document instead of /create-app's fixed constants, and
 /// instead of trusting the caller's own `destination`/`min_amount` (the
-/// real security fix - see [[project_payment_destination_spoofing_todo]]).
+/// fix for a copied page redirecting payments - see PAYMENTS.md).
 pub(crate) async fn handle_generic_stellar_payment(
     store: &FsStore,
     endpoint: &Endpoint,
@@ -752,7 +752,7 @@ pub(crate) async fn handle_generic_stellar_payment(
     body: &[u8],
 ) -> Result<Vec<u8>> {
     let request: GenericStellarPaymentRequest =
-        serde_json::from_slice(body).context("parsing stellar payment request")?;
+        serde_json::from_slice(body).bad_request("parsing stellar payment request")?;
     let pricing = read_pricing_entry(store, endpoint, provider_ids, docs, namespace_text, item_id)
         .await?;
     let destination = pricing.destination.stellar.as_deref().with_context(|| {
@@ -828,7 +828,7 @@ pub(crate) async fn handle_generic_evm_payment(
     body: &[u8],
 ) -> Result<Vec<u8>> {
     let request: GenericEvmPaymentRequest =
-        serde_json::from_slice(body).context("parsing evm payment request")?;
+        serde_json::from_slice(body).bad_request("parsing evm payment request")?;
     let pricing = read_pricing_entry(store, endpoint, provider_ids, docs, namespace_text, item_id)
         .await?;
     let destination = pricing.destination.evm.as_deref().with_context(|| {

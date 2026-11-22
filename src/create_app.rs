@@ -346,9 +346,8 @@ pub(crate) async fn run_create_app_session(
     // env is still sent for backward compatibility with the old
     // filesystem-snapshot template (BOTTOM_UP_TENKI_TEMPLATE_ID rollback) -
     // it's a confirmed no-op for the current memory-snapshot template,
-    // which already has BUDGET_USD/MODEL baked in at build time (see
-    // quiet-harbor-lantern.md's successor: the tuple was bound via
-    // BuildTemplate's build_secrets, never persisted in the template/build
+    // which already has BUDGET_USD/MODEL baked in at build time (the
+    // tuple was bound via BuildTemplate's build_secrets, never persisted in the template/build
     // objects - confirmed absent from both live). ANTHROPIC_API_KEY is no
     // longer sent here at all - the template's own write-secret-env step
     // bakes in the literal placeholder "secrets://CLAUDE_KEY", and
@@ -513,7 +512,7 @@ pub(crate) async fn run_create_app_session_inner(
     // below, where it's set instead. Publishing it here, immediately after
     // ExposePort, used to hand the browser a URL before Tenki's edge route
     // had actually finished propagating (a confirmed few-second gap even
-    // after ExposePort succeeds - see [[reference-tenki-api-gotchas]]).
+    // after ExposePort succeeds, confirmed live).
     // The browser's own iframe had no way to detect a bad load (cross-
     // origin), so it blindly reloaded the iframe on a fixed schedule for
     // the first ~30s as a workaround - which also nuked the input field's
@@ -701,14 +700,14 @@ pub(crate) async fn run_create_app_session_inner(
         .context("getting default author")?;
     set_collection_hash(store, &app_doc, author, "app.collection", app_hash).await?;
     // Set unconditionally, same posture as ProviderInfo persistence: it's
-    // free for an app that never creates a topic (other sidecars just find
+    // free for an app that never creates a topic (other nodes just find
     // an empty topics/ prefix once, per TOPICS_WATCH_KEY's own discovery
     // design), and it means CHASSIS_REFERENCE's multi-room pattern - which
     // this generated app may or may not actually use - works fleet-wide the
     // moment the user publishes, with no separate step. This only takes
     // effect once the app is published via the landing page's own Publish
     // button (apps/ directory discovery is what reads this key on other
-    // sidecars); create-app itself only ever lands the result in Imported.
+    // nodes); create-app itself only ever lands the result in Imported.
     let topics_watch_hash =
         add_raw_blob(store, Bytes::from_static(b"true"), TOPICS_WATCH_KEY).await?;
     set_collection_hash(store, &app_doc, author, TOPICS_WATCH_KEY, topics_watch_hash).await?;
@@ -725,7 +724,7 @@ pub(crate) async fn run_create_app_session_inner(
 
     // NOTE: requesting a chat topic does NOT happen here - confirmed live
     // that it can't, by design: at this point the app has only ever landed
-    // in this sidecar's own Imported state (its own document exists, but
+    // in this node's own Imported state (its own document exists, but
     // nothing has told the fleet's `apps/` registry about it yet - that's a
     // separate, later, user-initiated action from the landing page's own
     // Publish button). A request fired here would fail validation every

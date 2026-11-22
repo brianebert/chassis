@@ -128,9 +128,9 @@ pub(crate) async fn mint_private_chat_topic(
 
 /// An entry under the shared `administration` topic's own `requests/`
 /// prefix - see "Give the app-creator a way to request a topic" in the
-/// chat write-ticket reform plan. Written by any sidecar that can reach
-/// `administration` (every sidecar, by design - see the doc comment on
-/// `request_chat_topic_registration`); consumed only by whichever sidecar
+/// chat write-ticket reform plan. Written by any node that can reach
+/// `administration` (every node, by design - see the doc comment on
+/// `request_chat_topic_registration`); consumed only by whichever node
 /// holds chat's real master ticket (`handle_administration_request`).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct AdministrationTopicRequest {
@@ -405,10 +405,9 @@ pub(crate) async fn handle_directory_entry(
             },
         );
     });
-    // No eager spawn here - navigate-triggered sync (see
-    // PROPOSAL-navigate-triggered-sync.md) only starts this namespace's
+    // No eager spawn here - navigate-triggered sync only starts this namespace's
     // live-sync task once a local request scoped to it arrives, via
-    // `ensure_namespace_syncing`. A peer syncing *through* this sidecar
+    // `ensure_namespace_syncing`. A peer syncing *through* this node
     // before that happens is handled by the vendor-patched `iroh-docs`
     // lazy-reactivate accept path instead (see vendor/README-patch.md).
 }
@@ -525,7 +524,7 @@ pub(crate) async fn run_apps_directory_watch_once(
     root_namespace: iroh_docs::NamespaceId,
     root_ticket: Option<String>,
 ) -> Result<()> {
-    // With a ticket: parse+import as always. Without one (this sidecar
+    // With a ticket: parse+import as always. Without one (this node
     // rejoined the root document from a persisted namespace id instead -
     // see `join_root_document`), the document is already local from a
     // past import, so just reopen it by id - no ticket needed to recover
@@ -592,10 +591,10 @@ pub(crate) async fn run_apps_directory_watch_once(
         .context("subscribing to apps directory doc")?;
     // Belt-and-suspenders against `doc.subscribe()` silently missing a live
     // event - confirmed to actually happen (2026-09-19: apps/hi.boo synced
-    // into the root document's local replica on two other sidecars, visible
+    // into the root document's local replica on two other nodes, visible
     // to a direct get_many, but neither one's live event stream ever
     // delivered the InsertRemote for it, so ProviderInfo/the landing page
-    // never saw it, on both sidecars, indefinitely). Rather than one more
+    // never saw it, on both nodes, indefinitely). Rather than one more
     // instance of the sleep/wake/gossip-neighbor class of bug already
     // tracked elsewhere, just re-run the same query this task already does
     // at startup on a short timer - cheap (a local read of a doc that's
@@ -710,14 +709,14 @@ pub(crate) async fn handle_apps_directory_entry(
             return;
         };
         // Demoting to "Imported" on unpublish should only happen on the
-        // sidecar that actually published this app (i.e. holds write
+        // node that actually published this app (i.e. holds write
         // access to it, checked the same way the landing page's own
-        // can_write gate does) - every other sidecar only ever knew about
+        // can_write gate does) - every other node only ever knew about
         // this namespace because it discovered the apps/ entry, never
         // because anyone there deliberately imported it, so it should
-        // disappear from that sidecar's landing page entirely instead of
+        // disappear from that node's landing page entirely instead of
         // silently reappearing under Imported. Confirmed requirement
-        // 2026-09-19: an app must not auto-propagate into other sidecars'
+        // 2026-09-19: an app must not auto-propagate into other nodes'
         // Imported lists just by having been published at some point.
         let is_origin = provider_snapshot(provider)
             .doc_namespace
@@ -760,12 +759,12 @@ pub(crate) async fn handle_apps_directory_entry(
     }
     // directory_provider_ids is a one-time snapshot of the root ticket's
     // nodes, captured when this watcher started - it never includes a
-    // sidecar that joined or started publishing later. Widen with every
+    // node that joined or started publishing later. Widen with every
     // presence-known peer at fetch time, same fix as is_published_app's
     // identical self-referential/stale-provider gap: confirmed live
     // 2026-10-03 that this was silently dropping newly published apps
-    // (apps/fun) from every other sidecar's Apps list forever, since the
-    // publishing sidecar's own id was never in the frozen snapshot.
+    // (apps/fun) from every other node's Apps list forever, since the
+    // publishing node's own id was never in the frozen snapshot.
     let presence_ids: Vec<_> = presence_peers
         .read()
         .expect("presence peers lock poisoned")
@@ -852,8 +851,8 @@ pub(crate) async fn handle_apps_directory_entry(
     seen.insert(key.clone(), (hash, discovered.namespace.clone()));
     println!("apps directory: discovered {} at {key:?}", discovered.namespace);
     let name = key_name;
-    // Never clobber a write ticket this sidecar already holds for this
-    // namespace: a sidecar that both publishes an app and watches apps/
+    // Never clobber a write ticket this node already holds for this
+    // namespace: a node that both publishes an app and watches apps/
     // would otherwise downgrade its own write access to read-only the
     // moment it observes its own published (necessarily write-ticket-free)
     // entry.
@@ -882,7 +881,7 @@ pub(crate) async fn handle_apps_directory_entry(
     // different from any other locally-known-but-idle document and gets
     // reclaimed by the normal idle sweep; if present, `spawn_topics_watch_once`
     // takes over and keeps this namespace permanently synced from here on -
-    // the same promise `BOTTOM_UP_WATCH_TOPICS`'s hardcoded per-sidecar list
+    // the same promise `BOTTOM_UP_WATCH_TOPICS`'s hardcoded per-node list
     // used to make, now discovered automatically instead.
     tokio::spawn(check_topics_watch_marker(
         store.clone(),

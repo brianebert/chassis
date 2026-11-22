@@ -49,7 +49,7 @@ pub(crate) async fn read_generic_collection(
     provider_ids: &[iroh::EndpointId],
     hash: &str,
 ) -> Result<(&'static str, &'static str, Vec<u8>)> {
-    let hash = Hash::from_str(hash).context("parsing collection hash")?;
+    let hash = parse_hash(hash).bad_request("parsing collection hash")?;
     ensure_local(store, endpoint, provider_ids, hash).await?;
     let collection = load_collection(store, hash, "requested")
         .await
@@ -79,7 +79,7 @@ pub(crate) async fn read_generic_blob(
     rest: &str,
 ) -> Result<(&'static str, &'static str, Vec<u8>)> {
     let (hash, name) = rest.split_once('/').unwrap_or((rest, "blob"));
-    let hash = Hash::from_str(hash).context("parsing blob hash")?;
+    let hash = parse_hash(hash).bad_request("parsing blob hash")?;
     ensure_local(store, endpoint, provider_ids, hash).await?;
     let bytes = store.get_bytes(hash).await.context("reading blob")?;
     Ok(("200 OK", mime_for_name(name), bytes.to_vec()))
@@ -133,12 +133,12 @@ pub(crate) async fn app_collection_entry(
     name: &str,
 ) -> Result<(&'static str, &'static str, Vec<u8>)> {
     ensure_local(store, endpoint, provider_ids, app_hash).await?;
-    // Not load_collection: that's a purely local read, and on a sidecar
+    // Not load_collection: that's a purely local read, and on a node
     // that hasn't fetched this app's content before, the collection's
     // metadata blob (referenced by app_hash's hash sequence but not fetched
     // by the ensure_local call above, which only ensures app_hash itself)
     // may not be local yet - confirmed live 2026-09-19 as a real "loading
-    // app collection" 500 on a sidecar's first visit to a just-discovered
+    // app collection" 500 on a node's first visit to a just-discovered
     // app. load_downloaded_collection explicitly fetches the metadata blob
     // first, matching hydrate_app_collection_hash's already-working pattern.
     let downloader = store.downloader(endpoint);

@@ -56,7 +56,7 @@ pub(crate) struct DocDeleteResponse {
 }
 
 /// Same payload as iroh-docs' own `DocTicket` (a `Capability` plus the
-/// nodes to contact), with one addition: this sidecar's locally-registered
+/// nodes to contact), with one addition: this node's locally-registered
 /// name for the namespace, if it has one. Implements the same
 /// `iroh_tickets::Ticket` trait `DocTicket` does - postcard bytes, then
 /// base32-no-padding with a `KIND` prefix - just under its own `"app"`
@@ -128,14 +128,14 @@ impl AppTicket {
 
 #[derive(Serialize)]
 pub(crate) struct TicketResponse {
-    /// This sidecar's own name for the namespace, if it has one - i.e. an
+    /// This node's own name for the namespace, if it has one - i.e. an
     /// entry exists for it in `ProviderInfo` (via `/doc` create/import, or
     /// discovered through the apps/topics directory watchers). `None` for a
     /// namespace only ever reached directly (`/documents/<ns>/ticket`)
     /// without ever being locally registered under a name. Together with
     /// `namespace` and the ticket fields below, this response is a
     /// self-contained "app ticket" - portable and safe to hand to
-    /// `POST /doc?name=&ticket=` later, on this sidecar or any other, to
+    /// `POST /doc?name=&ticket=` later, on this node or any other, to
     /// rebind the same name to the same document. Chassis never persists
     /// this itself; storing (or not, for an ephemeral app) is entirely the
     /// caller's call.
@@ -164,10 +164,10 @@ pub(crate) async fn handle_generic_blob_upload(store: &FsStore, body: &[u8]) -> 
 /// page-name index - out of exactly this primitive, client-side.
 pub(crate) async fn handle_generic_collection_patch(store: &FsStore, body: &[u8]) -> Result<Vec<u8>> {
     let request: CollectionPatchRequest =
-        serde_json::from_slice(body).context("parsing collection patch request")?;
+        serde_json::from_slice(body).bad_request("parsing collection patch request")?;
     let current = match &request.base {
         Some(hash) => {
-            let hash = Hash::from_str(hash).context("parsing base collection hash")?;
+            let hash = parse_hash(hash).bad_request("parsing base collection hash")?;
             load_collection(store, hash, "base").await?
         }
         None => Collection::default(),
@@ -176,13 +176,13 @@ pub(crate) async fn handle_generic_collection_patch(store: &FsStore, body: &[u8]
         .upsert
         .iter()
         .map(|entry| {
-            let hash = Hash::from_str(&entry.hash).context("parsing upsert hash")?;
+            let hash = parse_hash(&entry.hash).bad_request("parsing upsert hash")?;
             let match_hash = entry
                 .match_hash
                 .as_deref()
-                .map(Hash::from_str)
+                .map(parse_hash)
                 .transpose()
-                .context("parsing upsert match_hash")?;
+                .bad_request("parsing upsert match_hash")?;
             Ok((entry.name.clone(), hash, match_hash))
         })
         .collect::<Result<Vec<(String, Hash, Option<Hash>)>>>()?;
@@ -193,9 +193,9 @@ pub(crate) async fn handle_generic_collection_patch(store: &FsStore, body: &[u8]
             let hash = entry
                 .hash
                 .as_deref()
-                .map(Hash::from_str)
+                .map(parse_hash)
                 .transpose()
-                .context("parsing removal hash")?;
+                .bad_request("parsing removal hash")?;
             Ok((entry.name.clone(), hash))
         })
         .collect::<Result<Vec<(Option<String>, Option<Hash>)>>>()?;
@@ -252,7 +252,7 @@ pub(crate) async fn handle_generic_doc_publish(
     body: &[u8],
 ) -> Result<Vec<u8>> {
     let namespace =
-        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+        iroh_docs::NamespaceId::from_str(namespace_text).bad_request("parsing document namespace")?;
     let doc = docs
         .open(namespace)
         .await?
@@ -262,8 +262,8 @@ pub(crate) async fn handle_generic_doc_publish(
         .await
         .context("getting default author")?;
     let request: DocPublishRequest =
-        serde_json::from_slice(body).context("parsing doc publish request")?;
-    let hash = Hash::from_str(&request.hash).context("parsing publish hash")?;
+        serde_json::from_slice(body).bad_request("parsing doc publish request")?;
+    let hash = parse_hash(&request.hash).bad_request("parsing publish hash")?;
     let actual_size = store
         .get_bytes(hash)
         .await
@@ -298,7 +298,7 @@ pub(crate) async fn handle_generic_doc_delete(
     key: &str,
 ) -> Result<Vec<u8>> {
     let namespace =
-        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+        iroh_docs::NamespaceId::from_str(namespace_text).bad_request("parsing document namespace")?;
     let doc = docs
         .open(namespace)
         .await?
@@ -381,7 +381,7 @@ pub(crate) async fn current_gossip_neighbors(
 
 pub(crate) async fn handle_generic_neighbors(gossip: &Gossip, namespace_text: &str) -> Result<Vec<u8>> {
     let namespace =
-        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+        iroh_docs::NamespaceId::from_str(namespace_text).bad_request("parsing document namespace")?;
     let neighbors = current_gossip_neighbors(gossip, namespace)
         .await?
         .into_iter()
@@ -400,7 +400,7 @@ pub(crate) async fn handle_generic_ticket(
     namespace_text: &str,
 ) -> Result<Vec<u8>> {
     let namespace =
-        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+        iroh_docs::NamespaceId::from_str(namespace_text).bad_request("parsing document namespace")?;
     let name = provider_snapshot(provider)
         .doc_namespace
         .get(namespace_text)
@@ -466,7 +466,7 @@ pub(crate) struct PublishAppResponse {
 /// scan are keyed on already-authenticated `AppsDirectoryEntry` values, so a
 /// forged claim can't trigger a false collision. Deliberately local-only -
 /// it reads from `store` without forcing a fetch for anything not already
-/// hydrated, since this sidecar's own apps/ directory watch normally keeps
+/// hydrated, since this node's own apps/ directory watch normally keeps
 /// every live entry local already, and a publish shouldn't block on a
 /// network round-trip for a courtesy check. That makes this a good-faith
 /// guard against accidental aliasing, not an authoritative fleet-wide
@@ -501,7 +501,7 @@ pub(crate) async fn find_other_name_for_namespace(
     Ok(None)
 }
 
-/// Publishes `apps/<name>` on the root document, proving this sidecar holds
+/// Publishes `apps/<name>` on the root document, proving this node holds
 /// write access to `namespace` without ever putting that write secret on
 /// the wire: it looks the namespace up in what this process already knows
 /// locally (via `provider`, populated by prior `/doc` import-or-create calls), and
@@ -522,19 +522,19 @@ pub(crate) async fn handle_publish_app(
     let root_namespace =
         root_namespace.context("no root document configured (BOTTOM_UP_ROOT_TICKET not set)")?;
     let request: PublishAppRequest =
-        serde_json::from_slice(body).context("parsing publish-app request")?;
+        serde_json::from_slice(body).bad_request("parsing publish-app request")?;
     let namespace = iroh_docs::NamespaceId::from_str(&request.namespace)
-        .context("parsing app namespace")?;
+        .bad_request("parsing app namespace")?;
 
     let snapshot = provider_snapshot(provider);
     let app_info = snapshot
         .doc_namespace
         .get(&namespace.to_string())
-        .context("namespace is not known locally on this sidecar; create or import it via /doc first")?;
+        .context("namespace is not known locally on this node; create or import it via /doc first")?;
     let write_ticket_text = app_info
         .write_ticket
         .as_ref()
-        .context("this sidecar does not hold write access to that namespace")?;
+        .context("this node does not hold write access to that namespace")?;
     let Capability::Write(secret) = DocTicket::from_str(write_ticket_text)
         .context("parsing stored write ticket")?
         .capability
@@ -557,9 +557,9 @@ pub(crate) async fn handle_publish_app(
     let proof = secret.sign(&apps_proof_message(&name, namespace));
 
     // Deliberately not app_info.read_ticket: that field only records
-    // whichever ticket string this sidecar was most recently imported via
+    // whichever ticket string this node was most recently imported via
     // /doc with for this namespace, which can itself be a write ticket
-    // (e.g. after recovering this sidecar's own write access via /doc). The
+    // (e.g. after recovering this node's own write access via /doc). The
     // apps/ directory is broadly readable by design, so what gets published
     // here must be a freshly-minted, genuinely read-only share regardless of
     // what this process happens to have cached - reusing app_info.read_ticket
@@ -598,7 +598,7 @@ pub(crate) async fn handle_publish_app(
     // Best-effort, fired right here rather than from create-app's own
     // publish flow - confirmed live that calling this any earlier (e.g.
     // from inside create-app, when the app has only ever reached this
-    // sidecar's own Imported state) fails validation every time, since
+    // node's own Imported state) fails validation every time, since
     // nothing has published it to `apps/` yet at that point. Here, the app
     // genuinely is published - this call's own write above already landed -
     // so `is_published_app`'s check against `apps/` can actually succeed.
@@ -690,16 +690,16 @@ pub(crate) struct ForgetImportResponse {
     pub(crate) forgotten: bool,
 }
 
-/// Removes an Imported (not-published) namespace from this sidecar's own
+/// Removes an Imported (not-published) namespace from this node's own
 /// `ProviderInfo` - the landing page's "Imported" list is driven entirely by
 /// `provider.doc_namespace`, so this is what actually makes an entry
 /// disappear from it. Deliberately local-only, same posture as unpublish
-/// ("delete" never destroys shared data, only this sidecar's own knowledge
-/// of it - see RESTART_CHECKLIST.md's "Write-capability leaks are not
-/// revocable" section): the underlying document is untouched and anyone
-/// still holding its ticket (including this same sidecar, later) can
+/// ("delete" never destroys shared data, only this node's own knowledge
+/// of it, since write capabilities can't be revoked - HARDENING.md, trust
+/// model #3): the underlying document is untouched and anyone
+/// still holding its ticket (including this same node, later) can
 /// re-import it. Unlike `handle_delete_app`, this has no author gate - it
-/// doesn't need one, since it can't affect any other sidecar's state, only
+/// doesn't need one, since it can't affect any other node's state, only
 /// this process's own bookkeeping.
 pub(crate) fn handle_forget_import(provider: &SharedProviderInfo, namespace: &str) -> Result<Vec<u8>> {
     if namespace.is_empty() {
@@ -727,7 +727,7 @@ pub(crate) async fn handle_generic_doc_list(
     last: Option<usize>,
 ) -> Result<Vec<u8>> {
     let namespace =
-        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+        iroh_docs::NamespaceId::from_str(namespace_text).bad_request("parsing document namespace")?;
     let doc = docs
         .open(namespace)
         .await?
@@ -881,7 +881,7 @@ pub(crate) fn top_level_named_path(path: &str) -> Option<(&str, &str)> {
 /// `app.collection`) can serve its own client.js through this alone.
 pub(crate) async fn resolve_app_hash(docs: &Docs, namespace_text: &str) -> Result<Hash> {
     let namespace =
-        iroh_docs::NamespaceId::from_str(namespace_text).context("parsing document namespace")?;
+        iroh_docs::NamespaceId::from_str(namespace_text).bad_request("parsing document namespace")?;
     let doc = docs
         .open(namespace)
         .await?
@@ -900,12 +900,12 @@ pub(crate) async fn get_doc_entry_hash(doc: &iroh_docs::api::Doc, key: &'static 
 
 /// Candidate provider ids for fetching content that isn't local yet, for a
 /// given namespace: the namespace's currently-stored ticket's nodes, merged
-/// with every peer this sidecar currently believes reachable via presence
+/// with every peer this node currently believes reachable via presence
 /// (see `PresenceState`).
 ///
 /// The ticket alone is a snapshot frozen at whatever moment it was last
 /// imported - relying on it exclusively is what let a message sit
-/// permanently unfetchable on three sidecars while a fourth held it fine
+/// permanently unfetchable on three nodes while a fourth held it fine
 /// (`crosstest`/`general`, found and fixed live 2026-08-29): the stored
 /// ticket named only the namespace's original publisher, and a peer who
 /// authored content later was never added to it, so every on-demand fetch
@@ -917,9 +917,8 @@ pub(crate) async fn get_doc_entry_hash(doc: &iroh_docs::api::Doc, key: &'static 
 ///
 /// Still not exhaustive: a peer that's reachable but was never a presence
 /// heartbeat participant (e.g. it only ever joined this one namespace's
-/// gossip topic, never the root document) won't show up here either. See
-/// PROPOSAL-navigate-triggered-sync.md's follow-up notes on this function
-/// for what a more complete fix would add.
+/// gossip topic, never the root document) won't show up here either. A more
+/// complete fix would also ask the namespace's own gossip neighbors.
 pub(crate) fn provider_ids_for_namespace(
     provider: &ProviderInfo,
     presence_peers: &SharedPresencePeers,

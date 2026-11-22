@@ -446,10 +446,10 @@ pub(crate) async fn handle_empty_host_request(
         return write_async_http_response(&mut stream, "200 OK", "application/json", &body).await;
     }
 
-    // Lets a caller (install-sidecar.sh, chiefly) discover which root
-    // document THIS sidecar actually joined, over HTTP, instead of reaching
+    // Lets a caller (install-chassis.sh, chiefly) discover which root
+    // document THIS node actually joined, over HTTP, instead of reaching
     // onto its filesystem for `.iroh-root-namespace` - the only way to make
-    // "fetch a root ticket from some other sidecar" genuinely host-
+    // "fetch a root ticket from some other node" genuinely host-
     // independent rather than assuming a shared local disk.
     if (method == "GET" || method == "HEAD") && path == "/root-namespace" {
         let body = serde_json::to_vec(&serde_json::json!({
@@ -471,8 +471,8 @@ pub(crate) async fn handle_empty_host_request(
 
     // The from-scratch app creation flow (as opposed to importing an
     // existing app's ticket, which the landing page's "import app" button
-    // already handles) - see the design plan for the full Tenki sandbox
-    // architecture this drives.
+    // already handles) - see the "Create app" comment block above
+    // for the Tenki sandbox architecture this drives.
     if (method == "GET" || method == "HEAD") && path == "/create-app" {
         return write_async_http_response(
             &mut stream,
@@ -484,8 +484,8 @@ pub(crate) async fn handle_empty_host_request(
     }
 
     // Resource-server half of the Tenki-proxy design (see
-    // [[project_ios_chassis_architecture]]): only ever does anything useful
-    // on whichever sidecar holds the real Tenki key and a configured
+    // `TENKI_PROXY_URL_ENV` in src/tenki.rs): only ever does anything useful
+    // on whichever node holds the real Tenki key and a configured
     // whitelist file - everywhere else this 400s the same way create-app
     // itself does when unconfigured, no special-casing by hostname needed.
     if method == "POST" && path.starts_with("/tenki-proxy/") {
@@ -541,7 +541,7 @@ pub(crate) async fn handle_empty_host_request(
                 let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
-                    "500 Internal Server Error",
+                    error_status(&error),
                     "text/plain; charset=utf-8",
                     body.as_bytes(),
                 )
@@ -608,7 +608,7 @@ pub(crate) async fn handle_empty_host_request(
 
     // Generic payment-acceptance component for the app creator (see the
     // "Generic payment-acceptance component" block above /create-app's
-    // page) - available on every sidecar, unlike /create-app itself, since
+    // page) - available on every node, unlike /create-app itself, since
     // any generated app anywhere can embed payment-widget.js and pay to its
     // own wallet. Bare top-level paths, not under any /documents/<ns>/ or
     // /<name>/ prefix, so a generated app's own pathPrefix()-relative fetch
@@ -622,7 +622,7 @@ pub(crate) async fn handle_empty_host_request(
                 let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
-                    "500 Internal Server Error",
+                    error_status(&error),
                     "text/plain; charset=utf-8",
                     body.as_bytes(),
                 )
@@ -640,7 +640,7 @@ pub(crate) async fn handle_empty_host_request(
                 let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
-                    "500 Internal Server Error",
+                    error_status(&error),
                     "text/plain; charset=utf-8",
                     body.as_bytes(),
                 )
@@ -729,7 +729,7 @@ pub(crate) async fn handle_empty_host_request(
                 let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
-                    "500 Internal Server Error",
+                    error_status(&error),
                     "text/plain; charset=utf-8",
                     body.as_bytes(),
                 )
@@ -758,7 +758,7 @@ pub(crate) async fn handle_empty_host_request(
                 let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
-                    "500 Internal Server Error",
+                    error_status(&error),
                     "text/plain; charset=utf-8",
                     body.as_bytes(),
                 )
@@ -800,11 +800,7 @@ pub(crate) async fn handle_empty_host_request(
                         .await
                 }
                 Err(error) => {
-                    let status = if error.downcast_ref::<AuthorMismatch>().is_some() {
-                        "403 Forbidden"
-                    } else {
-                        "500 Internal Server Error"
-                    };
+                    let status = error_status(&error);
                     let body = format!("{:?}\n", error);
                     write_async_http_response(
                         &mut stream,
@@ -903,8 +899,8 @@ pub(crate) async fn handle_empty_host_request(
     // to this app's document, it only reads the publisher's own already-
     // written pricing/<item_id> entry (see read_pricing_entry) and the
     // caller's own on-chain transaction. No app-agnostic flat route exists
-    // for this anymore - see [[project_payment_destination_spoofing_todo]]
-    // for why a client-supplied destination/amount was never safe to trust.
+    // for this anymore: a client-supplied destination/amount was never safe
+    // to trust (see PAYMENTS.md).
     if method == "POST" && document_path.starts_with("/payment/verify/stellar/") {
         let item_id = &document_path["/payment/verify/stellar/".len()..];
         let response = handle_generic_stellar_payment(
@@ -985,7 +981,7 @@ pub(crate) async fn handle_empty_host_request(
                 let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
-                    "500 Internal Server Error",
+                    error_status(&error),
                     "text/plain; charset=utf-8",
                     body.as_bytes(),
                 )
@@ -1003,7 +999,7 @@ pub(crate) async fn handle_empty_host_request(
                 let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
-                    "500 Internal Server Error",
+                    error_status(&error),
                     "text/plain; charset=utf-8",
                     body.as_bytes(),
                 )
@@ -1026,11 +1022,7 @@ pub(crate) async fn handle_empty_host_request(
                         .await
                 }
                 Err(error) => {
-                    let status = if error.downcast_ref::<AuthorMismatch>().is_some() {
-                        "403 Forbidden"
-                    } else {
-                        "500 Internal Server Error"
-                    };
+                    let status = error_status(&error);
                     let body = format!("{:?}\n", error);
                     write_async_http_response(
                         &mut stream,
@@ -1056,7 +1048,7 @@ pub(crate) async fn handle_empty_host_request(
                     let body = format!("{:?}\n", error);
                     write_async_http_response(
                         &mut stream,
-                        "500 Internal Server Error",
+                        error_status(&error),
                         "text/plain; charset=utf-8",
                         body.as_bytes(),
                     )
@@ -1075,7 +1067,7 @@ pub(crate) async fn handle_empty_host_request(
                 let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
-                    "500 Internal Server Error",
+                    error_status(&error),
                     "text/plain; charset=utf-8",
                     body.as_bytes(),
                 )
@@ -1093,7 +1085,7 @@ pub(crate) async fn handle_empty_host_request(
                 let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
-                    "500 Internal Server Error",
+                    error_status(&error),
                     "text/plain; charset=utf-8",
                     body.as_bytes(),
                 )
@@ -1128,7 +1120,7 @@ pub(crate) async fn handle_empty_host_request(
                 let body = format!("{:?}\n", error);
                 write_async_http_response(
                     &mut stream,
-                    "500 Internal Server Error",
+                    error_status(&error),
                     "text/plain; charset=utf-8",
                     body.as_bytes(),
                 )
@@ -1453,7 +1445,7 @@ mod tests {
             "0.0.0.0:4939",
             "[::]:4939",
             "192.168.1.10:4939",
-            "10.10.10.1:4919",
+            "198.51.100.1:4919",
             "203.0.113.7:80",
             "[2001:db8::1]:4939",
             // IPv4-mapped loopback: refused, since the socket is IPv6.

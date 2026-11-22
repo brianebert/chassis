@@ -88,8 +88,8 @@ pub(crate) async fn supervise_provider_live_sync(
 }
 
 /// How long a namespace can go without a local request before the idle
-/// sweep tears down its live-sync task. Not a considered final answer - see
-/// PROPOSAL-navigate-triggered-sync.md's "Out of scope" section.
+/// sweep tears down its live-sync task. A working default, not a tuned
+/// value.
 pub(crate) const NAMESPACE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub(crate) const NAMESPACE_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -136,8 +136,7 @@ pub(crate) fn record_global_activity() {
 /// (resetting the idle clock) whether or not a spawn was needed. A no-op for
 /// any namespace not present in `provider` - notably the root registry
 /// document, which isn't tracked there and is synced unconditionally for
-/// the process's whole lifetime regardless of local request activity (see
-/// PROPOSAL-navigate-triggered-sync.md's Tier 1).
+/// the process's whole lifetime regardless of local request activity.
 ///
 /// Fires the spawn and returns immediately rather than waiting for the
 /// task's initial reconciliation to finish - the same fire-and-forget
@@ -202,7 +201,7 @@ pub(crate) fn ensure_namespace_syncing(
 /// worth investigating on its own, not a case worth building more machinery
 /// around here).
 ///
-/// Confirmed live (disposable sidecar, temporarily shortened timers) that
+/// Confirmed live (disposable node, temporarily shortened timers) that
 /// this forced-abort fallback path does fire if a namespace goes idle while
 /// its live-sync task is still in `run_provider_live_sync_once`'s initial
 /// setup (import/start_sync/subscribe) rather than already parked in its

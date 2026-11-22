@@ -1,14 +1,14 @@
 use super::*;
 
-/// EndpointIds of other sidecars seen in the root document's `presence/`
+/// EndpointIds of other nodes seen in the root document's `presence/`
 /// prefix (see `supervise_presence`). Used as a fallback bootstrap source for
 /// every namespace's own live-sync task, alongside whatever a namespace's own
-/// DocTicket embeds - critical for a namespace's own origin sidecar, whose
+/// DocTicket embeds - critical for a namespace's own origin node, whose
 /// stored ticket can end up listing no one but itself (self-fetched via
 /// `/doc`, see vendor/README-patch.md's iroh-gossip incident writeup),
 /// leaving it with no other way to learn a real peer address to dial after a
 /// restart. Empty and never populated when `BOTTOM_UP_ROOT_TICKET` isn't set
-/// - purely additive, doesn't change behavior for a sidecar not opted into
+/// - purely additive, doesn't change behavior for a node not opted into
 /// the root document.
 ///
 /// Deliberately no time-based staleness cutoff: an EndpointId doesn't expire
@@ -31,7 +31,7 @@ use super::*;
 /// That "wait for a strictly newer heartbeat" rule has its own gap, though:
 /// two mutually-isolated peers can never produce the newer heartbeat each is
 /// waiting on from the other, since the same stalled channel carries both
-/// (confirmed live - see project_presence_suppression_deadlock memory).
+/// (confirmed live, 2026-10-09).
 /// `retry_backoff` closes it without reintroducing the time-based "assume
 /// alive" cutoff rejected above - it paces a periodic *real* dial attempt
 /// (see `retry_suppressed_candidates`) against each suppressed id, doubling
@@ -209,12 +209,12 @@ pub(crate) async fn refreshed_sync_peers(
 /// addresses by id, already proven for `refreshed_sync_peers`'s own
 /// fallback case. A ticket's *embedded* direct-socket hint is deliberately
 /// discarded here, not just supplemented: it's frozen at ticket-mint time
-/// (often self-referential on these sidecars, see `root_doc_presence_ids`),
+/// (often self-referential on these nodes, see `root_doc_presence_ids`),
 /// never refreshed the way `refreshed_sync_peers` refreshes it via
 /// `remote_info`, and used to silently shadow a fresher presence-derived
 /// entry for the same id (dedup kept whichever source listed the id first).
-/// Relay-based resolution has since been confirmed reliable
-/// (project_iroh_services_relay_preset memory) where stale embedded
+/// Relay-based resolution has since been confirmed reliable (since the
+/// network moved to the iroh-services relay preset) where stale embedded
 /// addresses have not - prefer it unconditionally rather than racing a
 /// live lookup against a potentially-dead cached one.
 pub(crate) fn merged_peer_addrs(
@@ -251,8 +251,7 @@ pub(crate) fn merged_peer_addrs(
 /// a still-reachable peer.
 ///
 /// Built to fix a real, confirmed gap: 4939/4949/4950's actual configured
-/// root tickets are all self-referential (list only themselves - see
-/// session history/reference_chassis_git_remote memory), so
+/// root tickets are all self-referential (list only themselves), so
 /// `docs_alpn_self_skip` throws away the ticket's only node on every
 /// restart, and reconnection has been surviving purely on incidental luck
 /// (whichever `apps/*` entry was last republished happening to embed a
@@ -310,7 +309,7 @@ pub(crate) struct RootJoin {
 /// `ROOT_NAMESPACE_FILE` so a *later* restart can rejoin without it), or,
 /// absent that, a namespace this same `DATA_DIR` persisted from some past
 /// run's ticket-based join. The env var always wins when both are present -
-/// pointing a sidecar at a different root document is just setting it once
+/// pointing a node at a different root document is just setting it once
 /// more, same as today.
 ///
 /// A completely new instance has no way around supplying the ticket at
@@ -325,7 +324,7 @@ pub(crate) struct RootJoin {
 /// A persisted-but-no-longer-locally-known namespace (`DATA_DIR` wiped, or
 /// never actually finished importing) degrades to "no root document
 /// configured" - logged, not a hard error - the same graceful fallback as
-/// a sidecar that never had either source set.
+/// a node that never had either source set.
 pub(crate) async fn join_root_document(bottom_up_dir: &Path, docs: &Docs) -> Result<Option<RootJoin>> {
     let namespace_file = bottom_up_dir.join(ROOT_NAMESPACE_FILE);
     if let Ok(raw_root_ticket_text) = std::env::var(ROOT_TICKET_ENV) {
@@ -498,15 +497,15 @@ pub(crate) async fn supervise_presence(
     }
 }
 
-/// Publishes this sidecar's own liveness into the root document's
+/// Publishes this node's own liveness into the root document's
 /// `presence/<endpoint-id>` on a timer, and merges every other id seen there
 /// into `presence_peers` (see `PresenceState` for why this is a merge, never
 /// a wholesale replace, and carries no time-based staleness cutoff). The root
 /// document is deliberately the source for this instead of any individual
-/// namespace's own ticket: every sidecar rejoins it reliably on restart
+/// namespace's own ticket: every node rejoins it reliably on restart
 /// (its ticket comes from `BOTTOM_UP_ROOT_TICKET`, minted once and never
 /// self-reimported), unlike a namespace's own ticket, which for that
-/// namespace's origin sidecar can end up self-referential and useless for
+/// namespace's origin node can end up self-referential and useless for
 /// bootstrapping (see `merged_peer_addrs`, `vendor/README-patch.md`).
 ///
 /// Also the *only* reactivation path the root document's own gossip topic
@@ -516,7 +515,7 @@ pub(crate) async fn supervise_presence(
 /// `/documents/<root-namespace>/...` directly, so that path never fires
 /// here. Confirmed live (2026-09-01): the root topic dropped to zero gossip
 /// neighbors fleet-wide and sat there for ~16h with nothing to notice or
-/// react, while `chat`/`crosstest` on the same sidecars recovered fine
+/// react, while `chat`/`crosstest` on the same nodes recovered fine
 /// because *something* kept hitting their routes. This tick is that
 /// something for presence: every tick nudges sync with a merged peer list
 /// (ticket nodes plus whatever `presence_peers` has independently learned);
@@ -596,14 +595,12 @@ pub(crate) async fn run_presence_once(
         // other on-demand fetch does (that would be circular - presence
         // augmenting itself), so without this a peer only reachable this
         // way (e.g. after a self-fetch+reimport restart left
-        // `root_provider_ids` effectively self-only, see
-        // project_bottom_up_deployment_topology memory) could never surface
+        // `root_provider_ids` effectively self-only) could never surface
         // as a presence candidate at all, even while perfectly reachable -
         // confirmed live 2026-09-11 against `crosstest`'s stuck message.
         // `current_gossip_neighbors`'s ~300ms subscribe-and-drain cost is
         // exactly why `provider_ids_for_namespace` deliberately avoids it on
-        // the hot per-request content-serving path (see
-        // PROPOSAL-navigate-triggered-sync.md) - that tradeoff doesn't apply
+        // the hot per-request content-serving path - that tradeoff doesn't apply
         // here, since this only runs once per `PRESENCE_HEARTBEAT_INTERVAL`
         // (5 minutes), not per request.
         let mut heartbeat_provider_ids = root_provider_ids.clone();
@@ -687,8 +684,8 @@ pub(crate) async fn run_presence_once(
         // traffic on every single empty tick along the way.
         // Escalation (forced leave+reimport+restart after sustained
         // isolation) was disabled fleet-wide 2026-09-04 for a sleep-traffic
-        // experiment (proving zero network traffic across a real sleep -
-        // see project_chassis_sleep_traffic_experiment memory) and re-enabled
+        // experiment (proving zero network traffic across a real sleep) and
+        // re-enabled
         // here alone on 2026-09-13, after the root document sat at zero
         // gossip neighbors on both nobody.news (never sleeps - no lid, no
         // IDLE_SYNC_TIMEOUT configured) and 4939 simultaneously, silently

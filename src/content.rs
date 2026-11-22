@@ -418,7 +418,7 @@ pub(crate) async fn ensure_local(
     if remote_provider_ids.is_empty() {
         anyhow::bail!(
             "blob {hash} is not local and no remote providers are known for this document \
-             (only this sidecar's own id is a listed provider - its stored ticket is likely \
+             (only this node's own id is a listed provider - its stored ticket is likely \
              self-referential from a self-fetch+reimport during a restart)"
         );
     }
@@ -525,7 +525,7 @@ pub(crate) fn collection_entries(collection: &Collection) -> Vec<(String, Hash)>
         .collect()
 }
 
-/// Walks every namespace this sidecar knows about locally and collects the
+/// Walks every namespace this node knows about locally and collects the
 /// content hash every current (latest-per-key, non-superseded) doc entry
 /// points at, plus - one level deep - every file hash a collection-shaped
 /// entry's own manifest lists. This is chassis's own definition of "live,"
@@ -541,8 +541,8 @@ pub(crate) async fn collect_live_hashes(
 ) -> Result<HashSet<Hash>> {
     // The root document (apps/ registry, etc.) is joined via a separate
     // mechanism (`join_root_document`) and is deliberately never inserted
-    // into `provider.doc_namespace` - that map is for sidecar-local named
-    // imports, not the one shared root every sidecar also joins. Without
+    // into `provider.doc_namespace` - that map is for node-local named
+    // imports, not the one shared root every node also joins. Without
     // this, nothing ever walked the root document's own entries, so any
     // blob only the root document referenced (an `apps/<name>` description,
     // for instance) had no protection at all - confirmed live 2026-10-08
@@ -717,10 +717,17 @@ pub(crate) fn parse_optional_hash(value: &str, label: &str) -> Result<Option<Has
     if value.is_empty() {
         return Ok(None);
     }
+    parse_hash(value).map(Some).with_context(|| format!("parsing {label}"))
+}
+
+/// `Hash::from_str` for text that came from outside: a request, a URL or a
+/// peer's document. Hash's own parser panics (an assertion inside
+/// data-encoding) on any length other than 64 hex or 52 base32 characters,
+/// which would kill the request's task and drop its connection unanswered,
+/// so only the 64-character hex form chassis itself writes gets through.
+pub(crate) fn parse_hash(value: &str) -> Result<Hash> {
     if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        anyhow::bail!("{label} is not a 64-character hex hash");
+        anyhow::bail!("{value:?} is not a 64-character hex hash");
     }
-    Hash::from_str(value)
-        .map(Some)
-        .with_context(|| format!("parsing {label}"))
+    Hash::from_str(value).context("parsing hash")
 }

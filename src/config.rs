@@ -23,7 +23,7 @@ pub(crate) const PROVIDER_INFO_FILE: &str = ".iroh-doc-index-provider.json";
 pub(crate) const ROOT_NAMESPACE_FILE: &str = ".iroh-root-namespace";
 pub(crate) const IROH_SERVICES_API_KEY_FILE: &str = "iroh_api_key.txt";
 // Authenticated relay for iroh-services: the auth token minted from this
-// sidecar's own iroh_api_key.txt is attached to this one relay URL (see
+// node's own iroh_api_key.txt is attached to this one relay URL (see
 // bind_endpoint_with_services), not layered onto the default n0 relay map.
 pub(crate) const IROH_SERVICES_RELAY_URL: &str = "https://ervr76tpngmrs5erx.usw1.relay.iroh-svc.com";
 pub(crate) const DATA_DIR_ENV: &str = "DATA_DIR";
@@ -38,7 +38,7 @@ pub(crate) const ROOT_TICKET_ENV: &str = "BOTTOM_UP_ROOT_TICKET";
 pub(crate) const SLEEP_AWARE_SYNC_ENV: &str = "BOTTOM_UP_SLEEP_AWARE_SYNC";
 // Local installs only (see "Per-app browser origins" below): serve each app
 // on its own http://<app>.localhost:<port> origin. Never set on a
-// reverse-proxied public sidecar - it also gates the chassis wallet.
+// reverse-proxied public node - it also gates the chassis wallet.
 pub(crate) const APP_ORIGINS_ENV: &str = "BOTTOM_UP_APP_ORIGINS";
 // "0" turns the chassis wallet off even with per-app origins on.
 pub(crate) const WALLET_ENV: &str = "BOTTOM_UP_WALLET";
@@ -53,7 +53,7 @@ pub(crate) const APPS_KEY_PREFIX: &str = "apps/";
 /// UTF-8 bytes. Written once, at doc-creation time only (see
 /// `handle_doc_request`'s no-ticket branch) - never overwritten on a later
 /// import or rename, so it can't flap between whatever different local
-/// names different write-capable sidecars happen to call it. Read
+/// names different write-capable nodes happen to call it. Read
 /// best-effort (local-only, no network fetch) on import when the caller
 /// supplied no explicit name, as a more meaningful default than the
 /// namespace-hash fallback. Advisory only, same trust level as any other
@@ -65,11 +65,11 @@ pub(crate) const APP_NAME_KEY: &str = "name";
 /// child-document directory worth proactively watching (see
 /// `spawn_topics_watch_once`) - i.e. it wants the same eager, permanent
 /// discovery `BOTTOM_UP_WATCH_TOPICS` used to grant only to a hardcoded,
-/// per-process namespace list, set identically on every sidecar by hand.
+/// per-process namespace list, set identically on every node by hand.
 /// Self-declared and advisory; a fleet member discovers it automatically
 /// via the same apps/ registry pipeline that already carries names and
 /// descriptions, so a newly-published topic-bearing app needs no
-/// launch-config change on any sidecar to be picked up.
+/// launch-config change on any node to be picked up.
 pub(crate) const TOPICS_WATCH_KEY: &str = "topics.watch";
 pub(crate) const TOPICS_KEY_PREFIX: &str = "topics/";
 /// Self-declared key on a generated app's own document holding a private
@@ -85,8 +85,8 @@ pub(crate) const TOPICS_KEY_PREFIX: &str = "topics/";
 pub(crate) const PRIVATE_CHAT_TOPIC_KEY: &str = "chat.private-topic";
 pub(crate) const PRESENCE_KEY_PREFIX: &str = "presence/";
 // Every tick, run_presence_once writes a fresh PresenceEntry{last_seen_ms}
-// under this sidecar's own key - a new content hash every time, since the
-// timestamp always differs - and every other sidecar's live-sync engine
+// under this node's own key - a new content hash every time, since the
+// timestamp always differs - and every other node's live-sync engine
 // then re-fetches it via ensure_local. At 60s this was measured (2026-09-06,
 // via the new /stats-chart.html transport history) as a precise, permanent
 // ~250-300KB direct-channel burst every 60 seconds across the fleet, purely

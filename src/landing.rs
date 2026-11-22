@@ -43,7 +43,7 @@ pub(crate) async fn published_apps_by_namespace(
 }
 
 /// Read-ticket button always shown; write-ticket button only when this
-/// sidecar actually holds a `NamespaceSecret` for the namespace (i.e.
+/// node actually holds a `NamespaceSecret` for the namespace (i.e.
 /// `can_write`) - there's nothing to write-ticket otherwise. Both fetch the
 /// same `GET .../ticket` response and each displays only its own field
 /// client-side (see the click handler below), so copying one never hands
@@ -74,7 +74,7 @@ pub(crate) async fn landing_page(
             continue;
         }
         // write_ticket presence is what actually gates whether this
-        // sidecar's own /apps calls (publish, delete, edit-description) can
+        // node's own /apps calls (publish, delete, edit-description) can
         // succeed - see handle_publish_app/handle_delete_app - so it's also
         // the right signal for which controls to even show. Best-effort,
         // not exact: delete is really gated on root-doc entry authorship,
@@ -259,7 +259,7 @@ pub(crate) async fn landing_page(
       }}
       if (btn.classList.contains('forget-btn')) {{
         const namespace = btn.dataset.namespace;
-        if (!confirm('Remove ' + name + ' from this sidecar\'s Imported list? (Its data is untouched - anyone with its ticket, including this sidecar later, can re-import it.)')) return;
+        if (!confirm('Remove ' + name + ' from this node\'s Imported list? (Its data is untouched - anyone with its ticket, including this node later, can re-import it.)')) return;
         const response = await fetch(
           '{prefix}/imports/' + encodeURIComponent(namespace) + '/delete',
           {{ method: 'POST' }}

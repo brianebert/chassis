@@ -31,7 +31,7 @@ pub(crate) async fn read_self_declared_name(store: &FsStore, doc: &iroh_docs::ap
 /// Writes a doc's self-declared `APP_NAME_KEY` entry. Called exactly once,
 /// right after a brand-new document is created (`handle_doc_request`'s
 /// no-ticket branch) - never on import or rename, so two write-capable
-/// sidecars calling the same doc different local names can't make this
+/// nodes calling the same doc different local names can't make this
 /// value flap. Failure is logged, not propagated - this is a nice-to-have
 /// default for future importers, not something the create itself should
 /// fail over.
@@ -62,7 +62,7 @@ pub(crate) async fn write_self_declared_name(docs: &Docs, doc: &iroh_docs::api::
 /// `spawn_topics_watch_once` takes over and keeps the namespace
 /// permanently synced from here on, watching its `TOPICS_KEY_PREFIX` for
 /// child documents - the same promise `BOTTOM_UP_WATCH_TOPICS`'s hardcoded,
-/// manually-kept-in-sync-across-every-sidecar namespace list used to make,
+/// manually-kept-in-sync-across-every-node namespace list used to make,
 /// now discovered automatically from the app's own content instead.
 ///
 /// Deliberately does not attempt to bound how many topics stay
@@ -73,7 +73,7 @@ pub(crate) async fn write_self_declared_name(docs: &Docs, doc: &iroh_docs::api::
 /// less. A hard "only one synced at a time" cap was considered and
 /// rejected: it would tear down a still-open topic the moment a second one
 /// is opened (in another tab, or by another user hitting this same
-/// sidecar), and would thrash on every switch between two topics someone
+/// node), and would thrash on every switch between two topics someone
 /// is legitimately going back and forth between - a real regression with
 /// no resource saving beyond what the idle timeout already provides.
 pub(crate) async fn check_topics_watch_marker(
@@ -123,8 +123,7 @@ pub(crate) async fn check_topics_watch_marker(
 /// like the same peer here unless `X-Forwarded-For` is parsed and trusted,
 /// which isn't worth the added complexity for a first line of defense.
 /// Deliberately generous (comfortably covers a real admin burst - e.g.
-/// reimporting a dozen topic tickets in a loop, see
-/// RESTART_CHECKLIST.md's step 4) while still capping sustained abuse to a
+/// reimporting a dozen topic tickets in a loop after a restart) while still capping sustained abuse to a
 /// small fraction of what an unlimited endpoint could otherwise absorb.
 pub(crate) const DOC_CREATE_RATE_LIMIT: usize = 30;
 pub(crate) const DOC_CREATE_RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -164,7 +163,7 @@ pub(crate) fn check_doc_create_rate_limit() -> bool {
 /// known - the same job `/import` used to do. Without `ticket`: mints a
 /// brand-new empty document and registers it under `name` - what
 /// `/document/<name>` used to do. Both paths converge immediately after:
-/// validate/reserve the name, record it in this sidecar's own `ProviderInfo`,
+/// validate/reserve the name, record it in this node's own `ProviderInfo`,
 /// spawn its live-sync task, and respond with what was resolved or minted.
 /// Parameters are read from the query string, not the body - this is purely
 /// a control-plane action with no document content of its own to upload.
@@ -276,7 +275,7 @@ pub(crate) async fn handle_doc_request(
             let namespace_id = secret.id();
             // Always (re-)import with the write capability, even if this
             // namespace is already locally known - confirmed live this
-            // matters, not just defensive: a sidecar that already discovered
+            // matters, not just defensive: a node that already discovered
             // this namespace read-only via apps/ (ordinary fleet-wide
             // discovery, unrelated to this feature) stays stuck on
             // "Replica allows read access only" forever if opening it is
@@ -519,9 +518,47 @@ impl std::fmt::Display for AuthorMismatch {
 
 impl std::error::Error for AuthorMismatch {}
 
+/// The caller's request was malformed (a body that doesn't parse, a hash or
+/// namespace that isn't one). Kept as a distinct error type, like
+/// `AuthorMismatch`, so HTTP dispatch answers 400 instead of 500.
+#[derive(Debug)]
+pub(crate) struct BadRequest(pub(crate) String);
+
+impl std::fmt::Display for BadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BadRequest {}
+
+/// `.bad_request("parsing X")` in place of `.context("parsing X")` where the
+/// value being parsed came from the caller.
+pub(crate) trait BadRequestContext<T> {
+    fn bad_request(self, what: &str) -> Result<T>;
+}
+
+impl<T, E: std::fmt::Display> BadRequestContext<T> for std::result::Result<T, E> {
+    fn bad_request(self, what: &str) -> Result<T> {
+        self.map_err(|error| anyhow::Error::new(BadRequest(format!("{what}: {error}"))))
+    }
+}
+
+/// The HTTP status for a failed request: 403 for a refused delete, 400 for a
+/// malformed request, otherwise 500.
+pub(crate) fn error_status(error: &anyhow::Error) -> &'static str {
+    if error.chain().any(|cause| cause.is::<AuthorMismatch>()) {
+        "403 Forbidden"
+    } else if error.chain().any(|cause| cause.is::<BadRequest>()) {
+        "400 Bad Request"
+    } else {
+        "500 Internal Server Error"
+    }
+}
+
 /// Deletes the current entry at `key`, but only if it was written by
 /// `author` (this process's own `docs.author_default()`) - "same signer
-/// must delete", enforced at sidecar-process granularity since that's the
+/// must delete", enforced at node-process granularity since that's the
 /// only identity bottom_up has today (one persistent default author per
 /// DATA_DIR, not per HTTP caller). A key with no current entry is treated
 /// as already-gone (idempotent no-op: `Ok(false)`, no `doc.del` call) -
@@ -550,4 +587,34 @@ pub(crate) async fn delete_doc_entry_as_owner(
         .await
         .with_context(|| format!("deleting doc entry {key}"))?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod error_status_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_requests_are_400_refused_deletes_403_and_the_rest_500() {
+        let parse: std::result::Result<serde_json::Value, _> = serde_json::from_slice(b"not json");
+        let bad = parse.bad_request("parsing request").context("handling request").unwrap_err();
+        assert_eq!(error_status(&bad), "400 Bad Request");
+        let refused = anyhow::Error::new(AuthorMismatch { key: "k".into() }).context("deleting");
+        assert_eq!(error_status(&refused), "403 Forbidden");
+        let internal = anyhow::anyhow!("disk full").context("storing blob");
+        assert_eq!(error_status(&internal), "500 Internal Server Error");
+    }
+}
+
+#[cfg(test)]
+mod parse_hash_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_hashes_are_errors_not_panics() {
+        for text in ["", "zz", "nothex", &"a".repeat(52), &"g".repeat(64), &"a".repeat(65)] {
+            assert!(parse_hash(text).is_err(), "{text:?}");
+        }
+        let hash = Hash::new(b"x").to_hex().to_string();
+        assert_eq!(parse_hash(&hash).unwrap().to_hex().to_string(), hash);
+    }
 }
