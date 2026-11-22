@@ -19,9 +19,10 @@ More at [chassis.engineering](https://chassis.engineering).
   pointing `app.collection` at a new collection. Every node that holds the
   document picks up the change.
 - **Capabilities, not accounts.** Holding a document's write ticket is
-  what lets you write it. A node can use every capability it holds, which
-  is why chassis listens only on loopback. See [HARDENING.md](HARDENING.md)
-  for the trust model.
+  what lets you write it. A node can use every capability it holds, for
+  whoever reaches its HTTP port, so it listens only on loopback: its
+  security boundary is this machine plus the browser-origin controls in
+  [HARDENING.md](HARDENING.md#trust-model).
 - **A shared root document** lists running nodes (`presence/`) and
   published apps (`apps/<name>`, each signed by the app's own write key),
   so a new node finds the network and its apps on its own.
@@ -40,9 +41,16 @@ tar -xzf /tmp/chassis-macos.tar.gz -C /tmp
 /tmp/chassis-macos/install-chassis.sh
 ```
 
-The installer runs chassis under `launchd` on port 4919 and joins it to
-the public chassis network. Open http://localhost:4919/ to see the apps.
-Read `install-chassis.sh` first: it explains what access it grants.
+> **What the installer grants.** It joins your node to the public
+> network with a root ticket that has *write* access to the shared root
+> document, the same ticket every installer ships, and it writes a
+> shared, public relay key. Anyone with the installer can write the root
+> document. See [HARDENING.md, trust model #2 and #4](HARDENING.md#trust-model)
+> for what that does and doesn't expose, and read `install-chassis.sh`
+> before running it.
+
+The installer runs chassis under `launchd` on port 4919. Open
+[http://localhost:4919/](http://localhost:4919/) to see the apps.
 
 Release binaries (v8 on) are signed with a Developer ID certificate
 (Team ID `8LZB8WN288`) and notarized by Apple. Check one with
@@ -50,9 +58,47 @@ Release binaries (v8 on) are signed with a Developer ID certificate
 installs only a binary signed by that team; `--check-update` says
 whether a newer release exists.
 
+## Quickstart: your first app
+
+With a node running (installed above, so on port 4919), this publishes a
+one-page app from a terminal. Every step is an ordinary call to the API
+in [API.md](API.md).
+
+```sh
+NODE=http://127.0.0.1:4919
+
+# 1. The node is up: prints a JSON stats snapshot.
+curl -s $NODE/stats.json | head -c 200; echo
+
+# 2. Create a document named "hello". The reply includes its write
+#    ticket; this node keeps a copy, so you don't need to save it.
+curl -s -X POST "$NODE/doc?name=hello"; echo
+
+# 3. Upload a page as a blob.
+echo '<!doctype html><title>Hello</title><h1>Hello from chassis</h1>' > index.html
+HASH=$(curl -s --data-binary @index.html $NODE/hello/blob | python3 -c 'import json,sys; print(json.load(sys.stdin)["hash"])')
+
+# 4. Make a collection (a name-to-blob list) holding that one file.
+COLLECTION=$(curl -s -H 'Content-Type: application/json' \
+  -d "{\"upsert\":[{\"name\":\"index.html\",\"hash\":\"$HASH\"}]}" $NODE/hello/collection)
+
+# 5. Point the document's app.collection key at it. That makes it an app.
+curl -s -H 'Content-Type: application/json' -d "$COLLECTION" $NODE/hello/doc/app.collection; echo
+```
+
+6. Open [http://hello.localhost:4919/](http://hello.localhost:4919/)
+   (or `http://127.0.0.1:4919/hello/` on a node without per-app origins).
+
+To change the page, repeat steps 3-5. Pass the current collection's
+hash as `"base"` in step 4, or the new collection replaces the old one
+instead of adding to it. To list the app for other nodes, publish it from
+the landing page. A page's own JavaScript calls the same routes relative
+to itself; [API.md](API.md#urls) has the helpers.
+
 ## Build from source
 
-Needs a recent stable Rust (built with 1.94). Builds on macOS and Linux.
+Tested with stable Rust 1.94 (no minimum supported version is set). Builds
+on macOS and Linux.
 
 ```sh
 cargo build --release
@@ -65,31 +111,46 @@ Useful settings, all environment variables:
 | Variable | Meaning |
 |---|---|
 | `DATA_DIR` | Where the node keeps its key, documents and blobs. Defaults to `bottom_up/` in the checkout; set it explicitly, one per node. |
-| `BOTTOM_UP_LISTEN` | HTTP listen address. Default `127.0.0.1:4939`. A name is resolved once and every address it resolves to is bound. chassis refuses a non-loopback address (see HARDENING.md). |
+| `BOTTOM_UP_LISTEN` | HTTP listen address. Default `127.0.0.1:4939`. A name is resolved once and every address it resolves to is bound. chassis refuses a non-loopback address (see [HARDENING.md](HARDENING.md#done)). |
 | `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` | Allow a non-loopback `BOTTOM_UP_LISTEN`. Only behind a reverse proxy or firewall: the node has no caller authentication. |
 | `BOTTOM_UP_ROOT_TICKET` | Ticket for the root document to join. Needed only the first time a `DATA_DIR` starts; `install-chassis.sh` has the public network's. Without it, the node runs on its own. |
 | `BOTTOM_UP_APP_ORIGINS=1` | Serve each app from its own `<name>.localhost` origin. Recommended for local installs. |
 
-To join the public network from a source build, a node also needs the
-network's relay key in `$DATA_DIR/iroh_api_key.txt`: the network's nodes
-connect through an authenticated relay. `install-chassis.sh` contains the
-key and writes that file; copy both it and the root ticket from there.
+To join the public network from a source build, a node needs the root
+ticket and the network's relay key, since the network's nodes connect
+through an authenticated relay. Both are plain assignments in
+`install-chassis.sh` (`ROOT_TICKET=` and `IROH_API_KEY=`), and carry the
+grants described under [Install](#install-macos-apple-silicon). From the
+checkout:
+
+```sh
+export DATA_DIR=$PWD/.data-4939
+eval "$(grep -E '^(ROOT_TICKET|IROH_API_KEY)=' install-chassis.sh)"
+mkdir -p "$DATA_DIR"
+printf '%s\n' "$IROH_API_KEY" > "$DATA_DIR/iroh_api_key.txt" && chmod 600 "$DATA_DIR/iroh_api_key.txt"
+BOTTOM_UP_ROOT_TICKET="$ROOT_TICKET" BOTTOM_UP_APP_ORIGINS=1 ./target/release/bottom_up
+```
+
+The root ticket is only read the first time a `DATA_DIR` starts.
 
 ## Writing apps
 
-[API.md](API.md) is the reference: the model, ready-made patterns (a
-shared feed, publishing a site, chat), and the full route table. An app
-is ordinary HTML, CSS and JavaScript that calls its own node's HTTP API.
+[API.md](API.md) is the reference: the terms, the model, how to build
+URLs, ready-made patterns (a shared feed, separate rooms) and the full
+route table. [PAYMENTS.md](PAYMENTS.md) covers charging for something and
+the node's own wallet. An app is ordinary HTML, CSS and JavaScript that
+calls its own node's HTTP API.
 
 ## Repository layout
 
 | Path | What |
 |---|---|
 | `src/` | The node. `main.rs` wires it together; `host.rs` is the HTTP server. |
-| `vendor/` | Patched copies of iroh-docs, iroh-gossip and netdev. `vendor/README-patch.md` explains each patch. |
+| `vendor/` | Patched copies of iroh-docs, iroh-gossip and netdev. [`vendor/README-patch.md`](vendor/README-patch.md) explains each patch. |
 | `install-chassis.sh`, `release/` | The macOS installer and release build. |
-| `API.md` | App developer reference. |
-| `HARDENING.md` | Trust model and open security issues. |
+| [`API.md`](API.md) | App developer reference. |
+| [`PAYMENTS.md`](PAYMENTS.md) | Payments and the chassis wallet. |
+| [`HARDENING.md`](HARDENING.md) | Trust model and open security issues. |
 
 ## License
 

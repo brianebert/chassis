@@ -1,4 +1,25 @@
-# Local patch: netdev 0.45.0
+# Vendored crate patches
+
+chassis builds against patched copies of three crates, applied through
+`[patch.crates-io]` in [`../Cargo.toml`](../Cargo.toml). Each section
+says what changed, why, how it was tested and how to drop it. Draft
+upstream issues are in [`upstream-issues/`](upstream-issues/); none has
+been filed yet.
+
+| Crate | Patch | Fixes |
+|---|---|---|
+| netdev 0.45.0 | [1. Bounded Wi-Fi query](#1-netdev-bounded-wi-fi-transmit-rate-query) | A macOS Wi-Fi query that could freeze the whole process |
+| iroh-gossip 0.101.0 | [2. Disconnect before active](#2-iroh-gossip-disconnect-a-peer-that-never-became-active) | A failed first dial that blocked redials forever |
+| iroh-gossip 0.101.0 | [3. Send-side peer bookkeeping](#3-iroh-gossip-register-peers-we-only-send-to) | The root cause of "stuck at zero gossip neighbors" |
+| iroh-gossip 0.101.0 | [4. Dial timeout](#4-iroh-gossip-time-out-dials) | A dial that never resolved, success or failure |
+| iroh-gossip 0.101.0 | [5. Diagnostic counters](#5-iroh-gossip-diagnostic-counters) | Diagnostics only, no behaviour change |
+| iroh-docs 0.101.0 | [6. Re-accept after leave](#6-iroh-docs-accept-sync-for-a-namespace-that-left) | Peers refused for a known but idle namespace |
+| iroh-docs 0.101.0 | [7. Join gossip after sync](#7-iroh-docs-tell-gossip-about-a-peer-after-a-successful-sync) | A missing path from "sync worked" to gossip |
+
+Incident dates refer to chassis's own nodes, identified by HTTP port
+(4939, 4949, 4950) or by host name.
+
+## 1. netdev: bounded Wi-Fi transmit-rate query
 
 `netdev-0.45.0/src/os/macos/wifi.rs`'s `get_wifi_transmit_rate` is patched
 to run the real CoreWLAN/XPC call on its own `std::thread`, with the caller
@@ -32,7 +53,7 @@ Confirmed via a reproduction (real `iroh::Endpoint` as the entry point,
 this one function patched with a controllable flag to simulate the hang
 instead of relying on real Wi-Fi flakiness) that an unpatched hang here can
 silently stall every timer in the entire process, not just interface
-monitoring - this is what caused the 4949 sidecar to go completely
+monitoring - this is what caused the 4949 node to go completely
 unresponsive for 9+ hours on 2026-08-21/22 while still answering plain HTTP
 requests normally. Also confirmed as a side effect of this fix: because the
 isolated thread is a plain, detached `std::thread` rather than a tokio
@@ -51,7 +72,7 @@ upstream ships an equivalent fix: remove its line from the
 `[patch.crates-io]` block, delete `vendor/netdev-0.45.0/`, bump the
 `netdev`/`iroh` versions, and confirm `cargo build` still resolves cleanly.
 
-# Local patch: iroh-gossip 0.101.0
+## 2. iroh-gossip: disconnect a peer that never became active
 
 `iroh-gossip-0.101.0/src/proto/hyparview.rs`'s `handle_connection_closed` is
 patched to emit `OutEvent::DisconnectPeer(peer)` even when the peer that
@@ -67,8 +88,8 @@ active/passive views, and its redial gate is `if queue.is_empty() {
 queue_dial(...) }` - once that peer's `Pending` queue has a single message
 in it from the failed attempt, it can never be empty again, so `queue_dial`
 is never called for that peer for the rest of the process's life. Every
-later `join_peers`/rejoin attempt for that peer (including main.rs's own
-wall-clock-gap-triggered restarts) just silently appends to the stuck
+later `join_peers`/rejoin attempt for that peer (including chassis's own
+wall-clock-gap-triggered restarts, `src/sleep_aware.rs`) just silently appends to the stuck
 queue and does nothing.
 
 The already-active branch (`remove_active` -> `remove_active_by_index`'s
@@ -80,8 +101,8 @@ host machine slept overnight, 4939 lost its gossip neighbors with
 4949/4950/nobody.news; 4949 and 4950 recovered a neighbor relationship with
 each other within hours, but neither ever recovered one with 4939, despite
 dozens of app-level rejoin attempts over 7+ hours (the existing
-wall-clock-gap sleep-detection fix, see main.rs, kept firing and kept being
-silently ineffective). Restarting each affected sidecar reset the actor's
+wall-clock-gap sleep-detection fix, `src/sleep_aware.rs`, kept firing and kept being
+silently ineffective). Restarting each affected node reset the actor's
 peer map and always cleared it - the strongest available evidence, since
 nothing short of a fresh `Gossip` actor ever did.
 
@@ -102,7 +123,7 @@ upstream ships an equivalent fix: remove its line from the
 `iroh-gossip`/`iroh-docs`/`iroh` versions, and confirm `cargo build` still
 resolves cleanly.
 
-# Local patch: iroh-gossip 0.101.0 (second patch, same crate)
+## 3. iroh-gossip: register peers we only send to
 
 `iroh-gossip-0.101.0/src/proto/state.rs`'s `handle_out_event` - the
 top-level, multi-topic forwarder that sits between each topic's own
@@ -123,8 +144,7 @@ Reason: `conns` was populated *only* by inbound `RecvMessage`, never by
 anything we send. A peer we only ever dial - which is every peer whose
 join attempt fails before it replies, and every peer we're retrying after
 a prior disconnect - was never registered. The next time that topic's own
-HyParView state correctly decided to disconnect them (see the first
-`iroh-gossip` patch above, which makes that decision correctly even for a
+HyParView state correctly decided to disconnect them (see #2, which makes that decision correctly even for a
 peer that never reached the active view), `handle_out_event` found no
 entry for the peer in `conns`, assumed some other topic must still need
 them, and silently dropped the `DisconnectPeer` instead of forwarding it
@@ -136,17 +156,15 @@ forever, on every future `JoinPeers` command, for every topic that peer
 participates in - not just the one that failed to disconnect them.
 
 This is the actual root cause of the "gossip stuck at zero neighbors for
-hours" mystery this project chased across multiple sessions (see
-`project-gossip-stuck-investigation` memory and
-`PROPOSAL-navigate-triggered-sync.md`). It fully explains what every prior
-mitigation attempt (the periodic full-peer-list rejoin already in
-`main.rs`, the empty-neighbor-triggered forced restart, and the
-`on_sync_finished` gossip-join patch below) was retrying against: a gate
+hours" problem this project chased for weeks. It fully explains what every prior
+mitigation attempt (the periodic full-peer-list rejoin in
+`src/presence.rs`, the empty-neighbor-triggered forced restart, and the
+`on_sync_finished` gossip-join patch, #7) was retrying against: a gate
 that closes itself, permanently, after a peer's *second* disconnect on a
 given topic if nothing else has recently received a message from them -
 which is the normal case for exactly the peers most likely to need a
 successful rejoin. Confirmed directly in production logs across all three
-local sidecars and nobody.news on 2026-08-30/31: each peer's first
+local nodes and nobody.news on 2026-08-30/31: each peer's first
 post-incident disconnect correctly forwarded (an earlier `RecvMessage` had
 incidentally already registered it in `conns`); every disconnect after
 that, for the rest of the process's life (~900 rejoin attempts over 9.75
@@ -171,12 +189,11 @@ second change and passing with it. Full existing `iroh-gossip` test suite
 (`cargo test --lib` and `cargo test --test sim --features test-utils`)
 still passes unmodified.
 
-Root cause is upstream, in `iroh-gossip`. Not yet filed as a draft issue.
+Root cause is upstream, in `iroh-gossip`. No draft issue written yet.
 
-Applied via the same `[patch.crates-io]` entry as the first `iroh-gossip`
-patch above - both live in this one vendored copy.
+Lives in the same vendored copy as #2.
 
-# Local patch: iroh-gossip 0.101.0 (third patch, same crate)
+## 4. iroh-gossip: time out dials
 
 `iroh-gossip-0.101.0/src/net.rs`'s `Dialer::queue_dial` now wraps its
 `Endpoint::connect` call in a 30-second timeout (`DIAL_TIMEOUT`, via a new
@@ -190,17 +207,17 @@ connection is enough), the whole connect future never resolves, success or
 failure. `queue_dial`'s own dedup (`is_pending`, keyed on
 `pending_dials`) means nothing can start a fresh dial to that peer until
 the stuck one completes - which, per `resolve_remote`'s code, might be
-never. This project's own docs-ALPN dials (`main.rs`'s
-`refreshed_sync_peers`/periodic resync) already wrap every connect in an
+never. chassis's own docs-ALPN dials (`refreshed_sync_peers` and the
+periodic resync in `src/presence.rs`) already wrap every connect in an
 explicit 10-second timeout for exactly this reason; `iroh-gossip`'s own
 dialer had no equivalent.
 
-Confirmed as a real, current incident (2026-08-31): one sidecar had five
+Confirmed in a real incident (2026-08-31): one node had five
 simultaneous dials - to every peer it knew about - never resolve for over
 an hour (no success, no failure logged), leaving it with zero gossip
-neighbors indefinitely, while sibling sidecars, whose dials to the same
+neighbors indefinitely, while sibling nodes, whose dials to the same
 peers failed and retried normally within the same window, kept working
-fine. This is a different failure from the two patches above: those are
+fine. This is a different failure from #2 and #3: those are
 about a dial that *fails* having its cleanup silently dropped; this one is
 about a dial that never resolves at all, bypassing that cleanup path
 entirely since it never reaches it.
@@ -219,14 +236,12 @@ outer bound trips) without the fix and passing with it. Full existing
 
 Root cause is upstream, in `iroh` itself (`resolve_remote`'s unbounded
 await) - this patch works around it defensively in `iroh-gossip` rather
-than fixing `iroh` directly, matching this project's `main.rs` already
-doing the same for its own docs-ALPN dials. Not yet filed as a draft
-issue.
+than fixing `iroh` directly, as chassis already does for its own
+docs-ALPN dials. No draft issue written yet.
 
-Applied via the same `[patch.crates-io]` entry as the other `iroh-gossip`
-patches above - all three live in this one vendored copy.
+Lives in the same vendored copy as #2 and #3.
 
-# Local patch: iroh-gossip 0.101.0 (fourth patch, same crate)
+## 5. iroh-gossip: diagnostic counters
 
 Adds `Gossip::diagnostic_counters() -> DiagnosticCounters`, backed by a new
 `AtomicDiagnosticCounters` struct shared between `Inner` (written from
@@ -237,11 +252,10 @@ based `Metrics` struct already in this file - this project doesn't enable
 `iroh-gossip`'s `"metrics"` feature (see `Cargo.toml`), so every existing
 `self.metrics.actor_tick_*.inc()` call already here is presently a no-op.
 
-Reason: investigating a 2026-09-03 incident (one local sidecar, `4949`,
-isolated from its whole fleet for hours) turned up a case none of the three
-patches above explain. A caller's `endpoint.connect(target, GOSSIP_ALPN)`
-against the stuck sidecar reported success - proving `iroh`'s own
-`Router`/`Endpoint::accept` path was healthy - yet the stuck sidecar's own
+Reason: a 2026-09-03 incident (node 4949 isolated from the rest of the
+network for hours) was a case none of #2-#4 explains. A caller's `endpoint.connect(target, GOSSIP_ALPN)`
+against the stuck node reported success - proving `iroh`'s own
+`Router`/`Endpoint::accept` path was healthy - yet the stuck node's own
 log never showed the `"connection established"` line `connection_loop`
 logs immediately once `event_loop`'s `local_rx` arm dequeues a
 `LocalActorMessage::HandleConnection`. That arm is the *only* place a
@@ -269,17 +283,17 @@ the same reason - so a future incident can show whether *only* `local_rx`
 is starved or whether the whole loop is unhealthy, without needing a fresh
 live-sampling session each time.
 
-Deliberately not a new periodic ticker: `bottom_up`'s own `main.rs` prints
-a snapshot (`gossip.diagnostic_counters()`) only at the two points that
-already log "zero gossip neighbors, forcing a leave-and-reimport/restart"
-(`run_presence_once`, `run_provider_live_sync_once`) - a real anomaly the
+Deliberately not a new periodic ticker: chassis prints a snapshot
+(`gossip.diagnostic_counters()`) only at the two points that already log
+"zero gossip neighbors, forcing a leave-and-reimport/restart"
+(`run_presence_once` in `src/presence.rs`, `run_provider_live_sync_once`
+in `src/live_sync.rs`) - a real anomaly the
 existing watchdog logic already detected. Zero added log volume during
 healthy operation; the counters exist for the one time they're needed.
 
-Applied via the same `[patch.crates-io]` entry as the other `iroh-gossip`
-patches above.
+Lives in the same vendored copy as #2-#4.
 
-# Local patch: iroh-docs 0.101.0
+## 6. iroh-docs: accept sync for a namespace that left
 
 `iroh-docs-0.101.0/src/engine/live.rs`'s `LiveActor::accept_sync_request` is
 patched to lazily call `start_sync(namespace, vec![])` before delegating to
@@ -301,17 +315,15 @@ independent of peer-list size); `leave()`'s `gossip.quit` is the only way
 to stop that timer, and it does so in the same branch that also revokes
 accept-eligibility. No achievable middle state exists in the public API.
 
-This is needed for `chassis`'s navigate-triggered-sync design (see
-`../PROPOSAL-navigate-triggered-sync.md`): syncing only namespaces
-currently being viewed, torn down after an idle window, and reactivated on
-demand. Reactivation triggered by a *local* HTTP request is easy (just call
-`start_sync` again from `main.rs`); reactivation triggered by an *incoming
+chassis needs this because it syncs only the namespaces currently in use:
+each one is torn down after an idle window and reactivated on demand.
+Reactivation triggered by a *local* HTTP request is easy (chassis just
+calls `start_sync` again); reactivation triggered by an *incoming
 peer connection* has no hook without this patch, and rejecting those
 connections as the steady state for any idle-but-known namespace would
 reintroduce, as routine behavior rather than a rare post-restart accident,
-the exact `RemoteAbort(NotFound)`-to-peers failure class already documented
-in `RESTART_CHECKLIST.md` and responsible for at least two real incidents
-here (2026-08-14, 2026-08-21).
+the `RemoteAbort(NotFound)`-to-peers failure that caused at least two
+real incidents here (2026-08-14, 2026-08-21).
 
 `start_sync` is already idempotent when the namespace is syncing, and fails
 cleanly (propagated as a rejection, same as today) if the namespace was
@@ -338,7 +350,7 @@ upstream ships an equivalent fix: remove its line from the
 `iroh-docs`/`iroh-gossip`/`iroh` versions, and confirm `cargo build` still
 resolves cleanly.
 
-# Local patch: iroh-docs 0.101.0 (second patch, same crate)
+## 7. iroh-docs: tell gossip about a peer after a successful sync
 
 `iroh-docs-0.101.0/src/engine/live.rs`'s `LiveActor::on_sync_finished` now
 also calls `self.gossip.join(namespace, vec![peer])` for the peer a sync
@@ -349,10 +361,9 @@ Reason: on success, the unpatched code only does two things -
 `register_useful_peer` (writes to a disk-persisted cache consulted only the
 *next* time `start_sync` runs from scratch for that namespace) and
 `broadcast_neighbors` (sends a `SyncReport` to gossip neighbors that
-*already* exist - a no-op if the active view is empty, which is exactly the
-observed steady state during the still-unresolved "gossip stuck at zero
-neighbors for hours" investigation, see the chassis repo's
-`project-gossip-stuck-investigation` memory). Neither branch ever tells
+*already* exist - a no-op if the active view is empty, which was the
+observed steady state during the "gossip stuck at zero neighbors for
+hours" incidents that #3 later explained). Neither branch ever tells
 gossip about the specific peer that was just proven reachable and
 protocol-correct. `join_peers` (`engine/live.rs:463`, the only other
 `gossip.join` call site) only runs from `start_sync`, using a caller-
@@ -367,8 +378,8 @@ it hits the `Occupied` branch and issues a single targeted
 to the already-running per-topic actor, not a fresh `subscribe_with_opts`
 call - no duplicate subscription, no restarted shuffle timer.
 
-Not proven as *sufficient* to fix the core "real peers fail to reach
-HyParView's active view for hours" mystery - only reasoned from source as a
+Not proven to fix anything on its own (it predates #3, which found the
+root cause) - only reasoned from source as a
 real, previously-missing gap. An isolating two-node integration test was
 attempted and discarded: a plain "node0 never bootstraps node1, node1 dials
 in" scenario turned out to already produce `NeighborUp` on node0's side via
@@ -386,9 +397,8 @@ the full existing `iroh-docs` test suite passing unmodified, not as an
 empirically-proven fix - validate its real effect by watching
 `/documents/<ns>/neighbors` on the real fleet.
 
-Root cause is upstream, in `iroh-docs` (same underlying gap class as the
-first patch above: no code path bridges "sync succeeded with peer X" to
+Root cause is upstream, in `iroh-docs` (the same kind of gap as #6: no
+code path bridges "sync succeeded with peer X" to
 "tell gossip about peer X").
 
-Applied via the same `[patch.crates-io]` entry as the first `iroh-docs`
-patch above - both live in this one vendored copy.
+Lives in the same vendored copy as #6.

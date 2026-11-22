@@ -1,9 +1,13 @@
 # chassis hardening notes
 
 What chassis trusts, what has been hardened, and what is still open.
-Checked against the code on 2026-11-16, and updated the same day when
-three open items were fixed. Function names are given instead of line
-numbers so this stays findable as files move.
+The trust model and Open are the current state; Done records fixes and
+says where each one lives.
+
+Last audited against the code at commit `4860cda` (2026-11-16). The
+signed-release item under Done was added with `0cfcdca` (2026-11-18).
+Function names are given instead of line numbers so this stays findable
+as files move.
 
 ## Trust model
 
@@ -13,11 +17,16 @@ Read this first. Several things that look like holes are deliberate.
    writable through a chassis if that chassis holds the document's write
    capability. There is no API key, login or auth header: anything that
    can reach a chassis's HTTP port can use every write capability it
-   holds. This is safe only because chassis listens on loopback
-   (`127.0.0.1:4939` by default, `BOTTOM_UP_LISTEN`), so "can reach the
-   port" means "is a program on this machine". chassis refuses to start on
-   any other address unless `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` says a
-   proxy or firewall is in front (see Done).
+   holds. chassis listens on loopback (`127.0.0.1:4939` by default,
+   `BOTTOM_UP_LISTEN`), so "can reach the port" means "is a program on
+   this machine, or a web page that machine's browser has open". Loopback
+   narrows who can call; it doesn't make every caller trustworthy. The
+   security boundary is this machine plus the browser-origin controls
+   under Done (per-app origins, `Origin` checks on POSTs) - any local
+   process can still use every capability the node holds. chassis refuses
+   to start on any other address unless
+   `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` says a proxy or firewall is in
+   front (see Done).
 
 2. **The public installer's root ticket grants write access to the fleet's
    root document, on purpose.** `install-chassis.sh` ships `ROOT_TICKET`
@@ -37,7 +46,7 @@ Read this first. Several things that look like holes are deliberate.
    - **Name takeover.** A valid proof shows the publisher endorsed *their
      own* namespace for a name, not that the name is theirs. Two
      publishers claiming the same `apps/<name>` race under iroh-docs'
-     last-writer-wins (Data integrity #8), so a root writer can point a
+     last-writer-wins (Data integrity #6), so a root writer can point a
      popular name at their own app. Whether nodes that already imported
      the old namespace follow the change has not been tested.
    - **Junk and spoofed presence.** A root writer can add arbitrary keys,
@@ -158,7 +167,7 @@ Most important first.
 
 ## Data integrity
 
-8. **Lost updates between writers.** Changing an app is: read the current
+6. **Lost updates between writers.** Changing an app is: read the current
    collection, `POST /collection` with `base`, then set `app.collection`.
    There is no compare-and-swap, so two writers (two tabs, or two nodes
    holding the same write capability) can start from the same base, and
