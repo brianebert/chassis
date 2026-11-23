@@ -10,22 +10,25 @@ use super::*;
 // (Sparrow, for one) shows the same addresses from the same words and
 // passphrase, so the recovery words still cover everything.
 //
-// BDK keeps the wallet; an Esplora server (Blockstream's or mempool.space's) is how
-// it sees the chain, so nothing runs in the background and a sleeping Mac
-// misses nothing: every look is a fresh query. That server learns this
-// wallet's addresses - BOTTOM_UP_BITCOIN_ESPLORA_URL points it at your own.
+// BDK keeps the wallet. It sees the chain through an Esplora server
+// (Blockstream's or mempool.space's), or through a bitcoind of your own
+// when BOTTOM_UP_BITCOIN_RPC_URL is set (src/bitcoin_rpc.rs) - the only way
+// to reach regtest. Either way nothing runs in the background and a
+// sleeping Mac misses nothing: every look is a fresh query. An Esplora
+// server learns this wallet's addresses; BOTTOM_UP_BITCOIN_ESPLORA_URL
+// points it at your own.
 //
 // The wallet held in memory has only public keys. Signing derives the
 // private keys from the seed for that one transaction and drops them.
 //
-// Test networks only, like the Stellar side: signet (default) or testnet4
-// via BOTTOM_UP_BITCOIN_NETWORK. Mainnet is a separate decision.
+// Test networks only, like the Stellar side: signet (default), testnet4 or
+// regtest via BOTTOM_UP_BITCOIN_NETWORK. Mainnet is a separate decision.
 
 use std::str::FromStr;
 
 use bdk_esplora::{esplora_client, EsploraAsyncExt};
 use bdk_wallet::{
-    bitcoin::{bip32::Xpriv, secp256k1::Secp256k1, Address, Amount, FeeRate, Network},
+    bitcoin::{bip32::Xpriv, secp256k1::Secp256k1, Address, Amount, BlockHash, FeeRate, Network, ScriptBuf, Transaction, Txid},
     descriptor::IntoWalletDescriptor,
     miniscript::descriptor::KeyMapWrapper,
     KeychainKind, SignOptions, Wallet,
@@ -41,12 +44,18 @@ const BITCOIN_PARALLEL_REQUESTS: usize = 4;
 // Confirmation target for the fee estimate, in blocks.
 const BITCOIN_FEE_TARGET_BLOCKS: u16 = 6;
 const BITCOIN_RECENT_TXS: usize = 10;
+// When nothing gives an estimate (regtest), in sat/vB.
+const BITCOIN_FALLBACK_FEE_RATE: f64 = 2.0;
 
 #[derive(Clone, Copy)]
 pub(crate) struct BitcoinNetwork {
     pub(crate) network: Network,
     pub(crate) name: &'static str,
+    /// Empty: no public Esplora server, so a bitcoind is required.
     esplora: &'static str,
+    /// bitcoind's name for the chain (getblockchaininfo), to catch a URL
+    /// pointing at the wrong daemon.
+    rpc_chain: &'static str,
     pub(crate) explorer_tx: &'static str,
     pub(crate) faucet: &'static str,
 }
@@ -57,6 +66,7 @@ const SIGNET: BitcoinNetwork = BitcoinNetwork {
     // Blockstream's, not mempool.space's: mempool.space was seen stalling
     // every request from this client for minutes after one full scan.
     esplora: "https://blockstream.info/signet/api",
+    rpc_chain: "signet",
     explorer_tx: "https://blockstream.info/signet/tx/",
     faucet: "https://signetfaucet.com/",
 };
@@ -64,15 +74,25 @@ const TESTNET4: BitcoinNetwork = BitcoinNetwork {
     network: Network::Testnet4,
     name: "testnet4",
     esplora: "https://mempool.space/testnet4/api",
+    rpc_chain: "testnet4",
     explorer_tx: "https://mempool.space/testnet4/tx/",
     faucet: "https://mempool.space/testnet4/faucet",
+};
+const REGTEST: BitcoinNetwork = BitcoinNetwork {
+    network: Network::Regtest,
+    name: "regtest",
+    esplora: "",
+    rpc_chain: "regtest",
+    explorer_tx: "",
+    faucet: "",
 };
 
 pub(crate) fn bitcoin_network() -> Result<BitcoinNetwork> {
     match std::env::var(BITCOIN_NETWORK_ENV).ok().as_deref().map(str::trim) {
         None | Some("") | Some("signet") => Ok(SIGNET),
         Some("testnet4") => Ok(TESTNET4),
-        Some(other) => anyhow::bail!("{BITCOIN_NETWORK_ENV}={other:?}: this chassis supports signet or testnet4 (test money only)"),
+        Some("regtest") => Ok(REGTEST),
+        Some(other) => anyhow::bail!("{BITCOIN_NETWORK_ENV}={other:?}: this chassis supports signet, testnet4 or regtest (test money only)"),
     }
 }
 
@@ -81,6 +101,58 @@ fn esplora_url(net: &BitcoinNetwork) -> String {
         .ok()
         .filter(|url| !url.trim().is_empty())
         .unwrap_or_else(|| net.esplora.to_string())
+}
+
+/// How this chassis sees the bitcoin chain.
+pub(crate) enum BitcoinBackend {
+    Esplora(esplora_client::AsyncClient),
+    Rpc(BitcoinRpc),
+}
+
+pub(crate) async fn bitcoin_backend(net: &BitcoinNetwork) -> Result<BitcoinBackend> {
+    if let Some(rpc) = BitcoinRpc::from_settings()? {
+        let chain = rpc.chain().await?;
+        if chain != net.rpc_chain {
+            anyhow::bail!("{BITCOIN_RPC_URL_ENV} is a {chain} bitcoind, but {BITCOIN_NETWORK_ENV} is {}", net.name);
+        }
+        return Ok(BitcoinBackend::Rpc(rpc));
+    }
+    let url = esplora_url(net);
+    if url.is_empty() {
+        anyhow::bail!("{} has no public Esplora server: set {BITCOIN_RPC_URL_ENV} and {BITCOIN_RPC_AUTH_FILE_ENV}", net.name);
+    }
+    Ok(BitcoinBackend::Esplora(
+        esplora_client::Builder::new(&url).timeout(20).build_async().context("building the Esplora client")?,
+    ))
+}
+
+impl BitcoinBackend {
+    pub(crate) async fn broadcast(&self, tx: &Transaction) -> Result<Txid> {
+        match self {
+            Self::Esplora(client) => {
+                client.broadcast(tx).await.context("broadcasting the transaction")?;
+                Ok(tx.compute_txid())
+            }
+            Self::Rpc(rpc) => rpc.broadcast(tx).await.context("broadcasting the transaction"),
+        }
+    }
+
+    async fn fee_rate_sat_vb(&self) -> f64 {
+        let estimate = match self {
+            Self::Esplora(client) => client
+                .get_fee_estimates()
+                .await
+                .ok()
+                .and_then(|estimates| esplora_client::convert_fee_rate(BITCOIN_FEE_TARGET_BLOCKS as usize, estimates))
+                .map(f64::from),
+            Self::Rpc(rpc) => rpc.fee_rate(BITCOIN_FEE_TARGET_BLOCKS).await,
+        };
+        estimate.unwrap_or(BITCOIN_FALLBACK_FEE_RATE).max(1.0)
+    }
+}
+
+pub(crate) fn fee_rate_from_sat_vb(sat_vb: f64) -> FeeRate {
+    FeeRate::from_sat_per_kwu((sat_vb.max(1.0) * 250.0).ceil() as u64)
 }
 
 /// The receive and change descriptors, with their private keys (BIP-86,
@@ -114,6 +186,9 @@ struct BitcoinState {
     key: (String, &'static str),
     wallet: Wallet,
     scanned: bool,
+    /// bitcoind backend: the last block applied, to continue from (and to
+    /// notice a reorg under it).
+    rpc_tip: Option<(u32, BlockHash)>,
 }
 
 static BITCOIN_STATE: OnceLock<tokio::sync::Mutex<Option<BitcoinState>>> = OnceLock::new();
@@ -122,50 +197,70 @@ fn bitcoin_state() -> &'static tokio::sync::Mutex<Option<BitcoinState>> {
     BITCOIN_STATE.get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
-/// Brings the in-memory wallet up to date with the chain: a full scan the
-/// first time (finds every address ever used from these words), then just
-/// the addresses already known.
+/// Brings the in-memory wallet up to date with the chain. Esplora: a full
+/// scan the first time (finds every address ever used from these words),
+/// then just the addresses already known. bitcoind: every block since the
+/// last one applied (all of them the first time, which is fine for regtest
+/// and nothing else), then the mempool.
 async fn synced<'a>(
     state: &'a mut Option<BitcoinState>,
     seed: &wallet::Seed,
     net: &BitcoinNetwork,
-    client: &esplora_client::AsyncClient,
+    backend: &BitcoinBackend,
 ) -> Result<&'a mut Wallet> {
     let key = (wallet_account_id(seed), net.name);
     if state.as_ref().is_none_or(|s| s.key != key) {
-        *state = Some(BitcoinState { key, wallet: watch_only_wallet(seed, net)?, scanned: false });
+        *state = Some(BitcoinState { key: key.clone(), wallet: watch_only_wallet(seed, net)?, scanned: false, rpc_tip: None });
     }
-    let state = state.as_mut().expect("just set");
-    if state.scanned {
-        let request = state.wallet.start_sync_with_revealed_spks();
-        let update = client.sync(request, BITCOIN_PARALLEL_REQUESTS).await.context("syncing with the Esplora server")?;
-        state.wallet.apply_update(update).context("applying the bitcoin sync")?;
-    } else {
-        let request = state.wallet.start_full_scan();
-        let update = client
-            .full_scan(request, BITCOIN_STOP_GAP, BITCOIN_PARALLEL_REQUESTS)
-            .await
-            .context("scanning with the Esplora server")?;
-        state.wallet.apply_update(update).context("applying the bitcoin scan")?;
-        state.scanned = true;
+    let current = state.as_mut().expect("just set");
+    match backend {
+        BitcoinBackend::Esplora(client) => {
+            if current.scanned {
+                let request = current.wallet.start_sync_with_revealed_spks();
+                let update = client.sync(request, BITCOIN_PARALLEL_REQUESTS).await.context("syncing with the Esplora server")?;
+                current.wallet.apply_update(update).context("applying the bitcoin sync")?;
+            } else {
+                let request = current.wallet.start_full_scan();
+                let update = client
+                    .full_scan(request, BITCOIN_STOP_GAP, BITCOIN_PARALLEL_REQUESTS)
+                    .await
+                    .context("scanning with the Esplora server")?;
+                current.wallet.apply_update(update).context("applying the bitcoin scan")?;
+                current.scanned = true;
+            }
+        }
+        BitcoinBackend::Rpc(rpc) => {
+            let (tip, _) = rpc.tip().await?;
+            if let Some((height, hash)) = current.rpc_tip {
+                if height > tip || rpc.block_hash(height).await? != hash {
+                    // The chain changed under the last block applied: start over.
+                    println!("chassis wallet: bitcoin chain reorganized below height {height}; rescanning");
+                    *current = BitcoinState { key, wallet: watch_only_wallet(seed, net)?, scanned: false, rpc_tip: None };
+                }
+            }
+            let from = current.rpc_tip.map_or(1, |(height, _)| height + 1);
+            if from <= tip {
+                for (height, block) in rpc.blocks(from, tip).await? {
+                    current.wallet.apply_block(&block, height).context("applying a block")?;
+                    current.rpc_tip = Some((height, block.block_hash()));
+                }
+            }
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            let mempool = rpc.mempool().await?;
+            current.wallet.apply_unconfirmed_txs(mempool.into_iter().map(|tx| (tx, now)));
+            current.scanned = true;
+        }
     }
-    Ok(&mut state.wallet)
-}
-
-fn esplora_client(net: &BitcoinNetwork) -> Result<esplora_client::AsyncClient> {
-    esplora_client::Builder::new(&esplora_url(net))
-        .timeout(20)
-        .build_async()
-        .context("building the Esplora client")
+    Ok(&mut current.wallet)
 }
 
 /// GET-like status for the wallet page: the next unused receive address,
 /// the balance, and recent transactions.
 pub(crate) async fn bitcoin_status(seed: &wallet::Seed) -> Result<serde_json::Value> {
     let net = bitcoin_network()?;
-    let client = esplora_client(&net)?;
+    let backend = bitcoin_backend(&net).await?;
     let mut state = bitcoin_state().lock().await;
-    let wallet = synced(&mut state, seed, &net, &client).await?;
+    let wallet = synced(&mut state, seed, &net, &backend).await?;
     let address = wallet.next_unused_address(KeychainKind::External);
     let balance = wallet.balance();
     let mut recent: Vec<_> = wallet
@@ -201,31 +296,29 @@ pub(crate) async fn bitcoin_status(seed: &wallet::Seed) -> Result<serde_json::Va
     }))
 }
 
-/// Sends `sats` to `to`, paying the Esplora server's fee estimate (or
-/// `fee_rate` sat/vB if given). Change goes back to this wallet.
-pub(crate) async fn bitcoin_send(seed: &wallet::Seed, to: &str, sats: u64, fee_rate: Option<f64>) -> Result<serde_json::Value> {
-    let net = bitcoin_network()?;
-    let to = Address::from_str(to.trim())
-        .context("that isn't a bitcoin address")?
-        .require_network(net.network)
-        .with_context(|| format!("that address isn't a {} address", net.name))?;
+/// Builds, signs and broadcasts a payment of `sats` to `script_pubkey` from
+/// this wallet (change comes back to it), at `fee_rate` sat/vB or the
+/// backend's estimate. Returns the transaction and its fee in sats.
+pub(crate) async fn bitcoin_pay_to_script(
+    seed: &wallet::Seed,
+    script_pubkey: ScriptBuf,
+    sats: u64,
+    fee_rate: Option<f64>,
+) -> Result<(Transaction, u64)> {
     if sats == 0 {
         anyhow::bail!("enter an amount in sats");
     }
-    let client = esplora_client(&net)?;
-    let fee_rate = match fee_rate {
+    let net = bitcoin_network()?;
+    let backend = bitcoin_backend(&net).await?;
+    let fee_rate = fee_rate_from_sat_vb(match fee_rate {
         Some(rate) => rate,
-        None => {
-            let estimates = client.get_fee_estimates().await.context("getting a fee estimate")?;
-            esplora_client::convert_fee_rate(BITCOIN_FEE_TARGET_BLOCKS as usize, estimates).map_or(1.0, f64::from)
-        }
-    };
-    let fee_rate = FeeRate::from_sat_per_kwu((fee_rate.max(1.0) * 250.0).ceil() as u64);
+        None => backend.fee_rate_sat_vb().await,
+    });
     let mut state = bitcoin_state().lock().await;
-    let wallet = synced(&mut state, seed, &net, &client).await?;
+    let wallet = synced(&mut state, seed, &net, &backend).await?;
     let mut psbt = {
         let mut builder = wallet.build_tx();
-        builder.add_recipient(to.script_pubkey(), Amount::from_sat(sats)).fee_rate(fee_rate);
+        builder.add_recipient(script_pubkey, Amount::from_sat(sats)).fee_rate(fee_rate);
         builder.finish().map_err(|error| anyhow::anyhow!("building the transaction: {error}"))?
     };
     {
@@ -240,12 +333,31 @@ pub(crate) async fn bitcoin_send(seed: &wallet::Seed, to: &str, sats: u64, fee_r
     }
     let fee = psbt.fee().context("reading the fee")?;
     let tx = psbt.extract_tx().context("extracting the transaction")?;
-    client.broadcast(&tx).await.context("broadcasting the transaction")?;
-    let txid = tx.compute_txid();
+    let txid = backend.broadcast(&tx).await?;
     println!("chassis wallet: sent {sats} sats on bitcoin {} in {txid} (fee {} sats)", net.name, fee.to_sat());
     // Record it locally so the balance moves before the next sync sees it.
-    wallet.apply_unconfirmed_txs([(tx, SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())]);
-    Ok(serde_json::json!({ "txid": txid.to_string(), "fee_sats": fee.to_sat(), "explorer_tx": net.explorer_tx }))
+    wallet.apply_unconfirmed_txs([(tx.clone(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())]);
+    Ok((tx, fee.to_sat()))
+}
+
+/// Sends `sats` to the address `to`.
+pub(crate) async fn bitcoin_send(seed: &wallet::Seed, to: &str, sats: u64, fee_rate: Option<f64>) -> Result<serde_json::Value> {
+    let net = bitcoin_network()?;
+    let to = Address::from_str(to.trim())
+        .context("that isn't a bitcoin address")?
+        .require_network(net.network)
+        .with_context(|| format!("that address isn't a {} address", net.name))?;
+    let (tx, fee_sats) = bitcoin_pay_to_script(seed, to.script_pubkey(), sats, fee_rate).await?;
+    Ok(serde_json::json!({ "txid": tx.compute_txid().to_string(), "fee_sats": fee_sats, "explorer_tx": net.explorer_tx }))
+}
+
+/// A fresh receive address of this wallet (for swap payouts).
+pub(crate) async fn bitcoin_receive_script(seed: &wallet::Seed) -> Result<ScriptBuf> {
+    let net = bitcoin_network()?;
+    let backend = bitcoin_backend(&net).await?;
+    let mut state = bitcoin_state().lock().await;
+    let wallet = synced(&mut state, seed, &net, &backend).await?;
+    Ok(wallet.reveal_next_address(KeychainKind::External).address.script_pubkey())
 }
 
 #[cfg(test)]

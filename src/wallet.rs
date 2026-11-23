@@ -129,6 +129,16 @@ fn strkey_decode(version: u8, text: &str) -> Result<[u8; 32]> {
     Ok(bytes[1..33].try_into().expect("32-byte slice"))
 }
 
+/// A signer key as Horizon lists it: G... (ed25519), T... (pre-authorized
+/// transaction) or X... (sha256 hash).
+pub fn stellar_signer_strkey(key: &StellarSignerKey) -> String {
+    match key {
+        StellarSignerKey::Ed25519(public) => strkey_encode(STRKEY_ACCOUNT, public),
+        StellarSignerKey::PreAuthTx(hash) => strkey_encode(19 << 3, hash),
+        StellarSignerKey::HashX(hash) => strkey_encode(23 << 3, hash),
+    }
+}
+
 pub fn stellar_account_id(public: &[u8; 32]) -> String {
     strkey_encode(STRKEY_ACCOUNT, public)
 }
@@ -335,6 +345,343 @@ impl StellarTransaction {
         envelope.var(&signature);
         use base64::Engine as _;
         Ok(base64::engine::general_purpose::STANDARD.encode(envelope.0))
+    }
+}
+
+// ---------------------------------------------------------------- multi-operation transactions
+//
+// What the BTC/USDC swap escrow needs beyond a single payment: several
+// operations (some with their own source account), CreateAccount,
+// SetOptions with ed25519 / pre-authorized-transaction / hash(x) signers,
+// AccountMerge, a minimum time, and envelopes carrying several signatures
+// (including a hash(x) preimage). Encoded per Stellar-transaction.x, like
+// StellarTransaction above, and decoded back so a counterparty's
+// transaction can be checked field by field.
+
+const OP_CREATE_ACCOUNT: u32 = 0;
+const OP_SET_OPTIONS: u32 = 5;
+const OP_ACCOUNT_MERGE: u32 = 8;
+const SIGNER_KEY_TYPE_ED25519: u32 = 0;
+const SIGNER_KEY_TYPE_PRE_AUTH_TX: u32 = 1;
+const SIGNER_KEY_TYPE_HASH_X: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StellarSignerKey {
+    Ed25519([u8; 32]),
+    /// The hash of a transaction that may then be applied with no signature.
+    PreAuthTx([u8; 32]),
+    /// sha256 of a preimage; revealing the preimage is the signature.
+    HashX([u8; 32]),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StellarOp {
+    Payment { destination: String, asset: StellarAsset, amount_stroops: i64 },
+    ChangeTrust { asset: StellarAsset, limit_stroops: i64 },
+    CreateAccount { destination: String, starting_balance_stroops: i64 },
+    /// Only the fields the escrow uses; `None` leaves a field unchanged.
+    SetOptions {
+        master_weight: Option<u32>,
+        thresholds: Option<(u32, u32, u32)>,
+        signer: Option<(StellarSignerKey, u32)>,
+    },
+    AccountMerge { destination: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StellarMultiTx {
+    pub source_public: [u8; 32],
+    /// Total fee for the whole transaction (Stellar charges per operation).
+    pub fee_stroops: u32,
+    pub sequence: i64,
+    /// Unix seconds; 0 = no bound.
+    pub min_time: u64,
+    pub max_time: u64,
+    pub memo_text: Option<String>,
+    /// Each operation, with its own source account if it isn't the
+    /// transaction's.
+    pub operations: Vec<(Option<[u8; 32]>, StellarOp)>,
+}
+
+/// One signature for an envelope.
+pub enum StellarSignature<'a> {
+    Ed25519(&'a [u8; 32]),
+    /// The preimage of a hash(x) signer.
+    HashXPreimage(&'a [u8]),
+}
+
+impl StellarMultiTx {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.operations.is_empty() || self.operations.len() > 100 {
+            anyhow::bail!("a transaction needs 1 to 100 operations");
+        }
+        let mut xdr = Xdr(Vec::new());
+        xdr.account(&self.source_public);
+        xdr.u32(self.fee_stroops);
+        xdr.i64(self.sequence);
+        xdr.u32(PRECOND_TIME);
+        xdr.u64(self.min_time);
+        xdr.u64(self.max_time);
+        match &self.memo_text {
+            None => xdr.u32(MEMO_NONE),
+            Some(text) => {
+                if text.len() > 28 {
+                    anyhow::bail!("memo text {text:?} is longer than 28 bytes");
+                }
+                xdr.u32(MEMO_TEXT);
+                xdr.var(text.as_bytes());
+            }
+        }
+        xdr.u32(self.operations.len() as u32);
+        for (source, op) in &self.operations {
+            match source {
+                None => xdr.u32(0),
+                Some(public) => {
+                    xdr.u32(1);
+                    xdr.account(public);
+                }
+            }
+            match op {
+                StellarOp::Payment { destination, asset, amount_stroops } => {
+                    xdr.u32(OP_PAYMENT);
+                    xdr.account_id(destination)?;
+                    xdr.asset(asset)?;
+                    xdr.i64(*amount_stroops);
+                }
+                StellarOp::ChangeTrust { asset, limit_stroops } => {
+                    if matches!(asset, StellarAsset::Native) {
+                        anyhow::bail!("an account can't add a trustline to XLM");
+                    }
+                    xdr.u32(OP_CHANGE_TRUST);
+                    xdr.asset(asset)?;
+                    xdr.i64(*limit_stroops);
+                }
+                StellarOp::CreateAccount { destination, starting_balance_stroops } => {
+                    xdr.u32(OP_CREATE_ACCOUNT);
+                    xdr.account_id(destination)?;
+                    xdr.i64(*starting_balance_stroops);
+                }
+                StellarOp::SetOptions { master_weight, thresholds, signer } => {
+                    xdr.u32(OP_SET_OPTIONS);
+                    xdr.u32(0); // inflationDest
+                    xdr.u32(0); // clearFlags
+                    xdr.u32(0); // setFlags
+                    let optional = |xdr: &mut Xdr, value: Option<u32>| match value {
+                        None => xdr.u32(0),
+                        Some(value) => {
+                            xdr.u32(1);
+                            xdr.u32(value);
+                        }
+                    };
+                    optional(&mut xdr, *master_weight);
+                    optional(&mut xdr, thresholds.map(|t| t.0));
+                    optional(&mut xdr, thresholds.map(|t| t.1));
+                    optional(&mut xdr, thresholds.map(|t| t.2));
+                    xdr.u32(0); // homeDomain
+                    match signer {
+                        None => xdr.u32(0),
+                        Some((key, weight)) => {
+                            xdr.u32(1);
+                            let (kind, bytes) = match key {
+                                StellarSignerKey::Ed25519(b) => (SIGNER_KEY_TYPE_ED25519, b),
+                                StellarSignerKey::PreAuthTx(b) => (SIGNER_KEY_TYPE_PRE_AUTH_TX, b),
+                                StellarSignerKey::HashX(b) => (SIGNER_KEY_TYPE_HASH_X, b),
+                            };
+                            xdr.u32(kind);
+                            xdr.fixed(bytes);
+                            xdr.u32(*weight);
+                        }
+                    }
+                }
+                StellarOp::AccountMerge { destination } => {
+                    xdr.u32(OP_ACCOUNT_MERGE);
+                    xdr.account_id(destination)?; // MuxedAccount, ed25519 arm
+                }
+            }
+        }
+        xdr.u32(0); // ext v0
+        Ok(xdr.0)
+    }
+
+    /// The transaction hash: what signers sign, and what a pre-authorized
+    /// transaction signer holds.
+    pub fn hash(&self, network_passphrase: &str) -> Result<[u8; 32]> {
+        let tx = self.encode()?;
+        let mut payload = Vec::with_capacity(36 + tx.len());
+        payload.extend_from_slice(&Sha256::digest(network_passphrase.as_bytes()));
+        payload.extend_from_slice(&ENVELOPE_TYPE_TX.to_be_bytes());
+        payload.extend_from_slice(&tx);
+        Ok(Sha256::digest(&payload).into())
+    }
+
+    /// The base64 TransactionEnvelope with these signatures (none for a
+    /// transaction a pre-authorized signer covers).
+    pub fn envelope_base64(&self, network_passphrase: &str, signatures: &[StellarSignature]) -> Result<String> {
+        let tx = self.encode()?;
+        let hash = self.hash(network_passphrase)?;
+        let mut envelope = Xdr(Vec::new());
+        envelope.u32(ENVELOPE_TYPE_TX);
+        envelope.0.extend_from_slice(&tx);
+        envelope.u32(signatures.len() as u32);
+        for signature in signatures {
+            match signature {
+                StellarSignature::Ed25519(secret) => {
+                    let key = iroh::SecretKey::from_bytes(secret);
+                    envelope.fixed(&key.public().as_bytes()[28..32]);
+                    envelope.var(&key.sign(&hash).to_bytes());
+                }
+                StellarSignature::HashXPreimage(preimage) => {
+                    if preimage.len() > 64 {
+                        anyhow::bail!("a hash(x) preimage can be at most 64 bytes");
+                    }
+                    let digest = Sha256::digest(preimage);
+                    envelope.fixed(&digest[28..32]);
+                    envelope.var(preimage);
+                }
+            }
+        }
+        use base64::Engine as _;
+        Ok(base64::engine::general_purpose::STANDARD.encode(envelope.0))
+    }
+
+    /// Reads back the transaction in a v1 envelope (its signatures are
+    /// ignored). Only the shapes `encode` writes are accepted.
+    pub fn decode_envelope_base64(envelope: &str) -> Result<Self> {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(envelope.trim()).context("envelope isn't base64")?;
+        let mut reader = XdrReader { bytes: &bytes, at: 0 };
+        if reader.u32()? != ENVELOPE_TYPE_TX {
+            anyhow::bail!("not a v1 transaction envelope");
+        }
+        reader.transaction()
+    }
+}
+
+struct XdrReader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl XdrReader<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8]> {
+        let end = self.at.checked_add(n).filter(|end| *end <= self.bytes.len()).context("XDR ends early")?;
+        let slice = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(slice)
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().expect("4 bytes")))
+    }
+    fn i64(&mut self) -> Result<i64> {
+        Ok(i64::from_be_bytes(self.take(8)?.try_into().expect("8 bytes")))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(self.take(8)?.try_into().expect("8 bytes")))
+    }
+    fn key32(&mut self) -> Result<[u8; 32]> {
+        Ok(self.take(32)?.try_into().expect("32 bytes"))
+    }
+    fn var(&mut self, max: usize) -> Result<Vec<u8>> {
+        let len = self.u32()? as usize;
+        if len > max {
+            anyhow::bail!("XDR field longer than {max} bytes");
+        }
+        let value = self.take(len)?.to_vec();
+        self.take((4 - len % 4) % 4)?;
+        Ok(value)
+    }
+    fn account(&mut self) -> Result<[u8; 32]> {
+        if self.u32()? != KEY_TYPE_ED25519 {
+            anyhow::bail!("only plain ed25519 accounts are supported");
+        }
+        self.key32()
+    }
+    fn account_id(&mut self) -> Result<String> {
+        Ok(stellar_account_id(&self.account()?))
+    }
+    fn asset(&mut self) -> Result<StellarAsset> {
+        match self.u32()? {
+            ASSET_TYPE_NATIVE => Ok(StellarAsset::Native),
+            ASSET_TYPE_CREDIT_ALPHANUM4 => {
+                let code: Vec<u8> = self.take(4)?.iter().copied().take_while(|b| *b != 0).collect();
+                let issuer = self.account_id()?;
+                Ok(StellarAsset::Credit4 { code: String::from_utf8(code).context("asset code isn't text")?, issuer })
+            }
+            other => anyhow::bail!("unsupported asset type {other}"),
+        }
+    }
+    fn optional_u32(&mut self) -> Result<Option<u32>> {
+        Ok(if self.u32()? == 0 { None } else { Some(self.u32()?) })
+    }
+    fn transaction(&mut self) -> Result<StellarMultiTx> {
+        let source_public = self.account()?;
+        let fee_stroops = self.u32()?;
+        let sequence = self.i64()?;
+        let (min_time, max_time) = match self.u32()? {
+            0 => (0, 0),
+            PRECOND_TIME => (self.u64()?, self.u64()?),
+            other => anyhow::bail!("unsupported preconditions type {other}"),
+        };
+        let memo_text = match self.u32()? {
+            MEMO_NONE => None,
+            MEMO_TEXT => Some(String::from_utf8(self.var(28)?).context("memo isn't text")?),
+            other => anyhow::bail!("unsupported memo type {other}"),
+        };
+        let count = self.u32()? as usize;
+        if count == 0 || count > 100 {
+            anyhow::bail!("{count} operations");
+        }
+        let mut operations = Vec::with_capacity(count);
+        for _ in 0..count {
+            let source = if self.u32()? == 0 { None } else { Some(self.account()?) };
+            let op = match self.u32()? {
+                OP_PAYMENT => StellarOp::Payment {
+                    destination: self.account_id()?,
+                    asset: self.asset()?,
+                    amount_stroops: self.i64()?,
+                },
+                OP_CHANGE_TRUST => StellarOp::ChangeTrust { asset: self.asset()?, limit_stroops: self.i64()? },
+                OP_CREATE_ACCOUNT => StellarOp::CreateAccount { destination: self.account_id()?, starting_balance_stroops: self.i64()? },
+                OP_ACCOUNT_MERGE => StellarOp::AccountMerge { destination: self.account_id()? },
+                OP_SET_OPTIONS => {
+                    for field in ["inflationDest", "clearFlags", "setFlags"] {
+                        if self.u32()? != 0 {
+                            anyhow::bail!("SetOptions with {field} isn't supported");
+                        }
+                    }
+                    let master_weight = self.optional_u32()?;
+                    let thresholds = match (self.optional_u32()?, self.optional_u32()?, self.optional_u32()?) {
+                        (None, None, None) => None,
+                        (Some(low), Some(medium), Some(high)) => Some((low, medium, high)),
+                        _ => anyhow::bail!("SetOptions must set all three thresholds or none"),
+                    };
+                    if self.u32()? != 0 {
+                        anyhow::bail!("SetOptions with homeDomain isn't supported");
+                    }
+                    let signer = if self.u32()? == 0 {
+                        None
+                    } else {
+                        let key = match self.u32()? {
+                            SIGNER_KEY_TYPE_ED25519 => StellarSignerKey::Ed25519(self.key32()?),
+                            SIGNER_KEY_TYPE_PRE_AUTH_TX => StellarSignerKey::PreAuthTx(self.key32()?),
+                            SIGNER_KEY_TYPE_HASH_X => StellarSignerKey::HashX(self.key32()?),
+                            other => anyhow::bail!("unsupported signer key type {other}"),
+                        };
+                        Some((key, self.u32()?))
+                    };
+                    StellarOp::SetOptions { master_weight, thresholds, signer }
+                }
+                other => anyhow::bail!("unsupported operation type {other}"),
+            };
+            operations.push((source, op));
+        }
+        if self.u32()? != 0 {
+            anyhow::bail!("transaction extensions aren't supported");
+        }
+        if self.at != self.bytes.len() && self.bytes.len() - self.at < 4 {
+            anyhow::bail!("trailing bytes after the transaction");
+        }
+        Ok(StellarMultiTx { source_public, fee_stroops, sequence, min_time, max_time, memo_text, operations })
     }
 }
 

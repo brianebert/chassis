@@ -45,6 +45,13 @@ mod wallet_store;
 use wallet_store::*;
 mod bitcoin_wallet;
 use bitcoin_wallet::*;
+mod bitcoin_rpc;
+use bitcoin_rpc::*;
+mod swap_htlc;
+mod swap_escrow;
+use swap_escrow::*;
+mod swap;
+use swap::*;
 mod app_origins;
 use app_origins::*;
 mod host;
@@ -403,6 +410,7 @@ async fn serve_document_host(
         .accept(BLOBS_ALPN, BlobsProtocol::new(&store, None))
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(DOCS_ALPN, docs.clone())
+        .accept(SWAP_ALPN, SwapProtocol)
         // Registered unconditionally, same as the other three handlers -
         // harmless when telemetry isn't configured for this chassis, since
         // ClientHost's own auth (verify_rcan) rejects any dial-in that
@@ -413,6 +421,7 @@ async fn serve_document_host(
             iroh_services::ClientHost::new(&endpoint),
         )
         .spawn();
+    spawn_swap_driver(endpoint.clone());
     let provider_info_path = bottom_up_dir.join(PROVIDER_INFO_FILE);
     let persisted_provider_info = load_provider_info(&provider_info_path)
         .await

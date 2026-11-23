@@ -148,7 +148,76 @@ async function walletHome() {
       } }, 'Get test XLM'),
       status),
     bitcoinCard(),
+    swapsCard(),
     el('div', { class: 'card' }, el('p', {}, el('strong', {}, 'Apps allowed to request payments')), apps));
+}
+
+// BTC/USDC swaps with another chassis (src/swap.rs). Offers are made here;
+// an incoming one waits for Accept, and everything after runs inside chassis.
+const swapStates = {
+  offered: 'offered - waiting for their bitcoin', incoming: 'offer for you', declined: 'declined',
+  locked: 'your bitcoin is locked - waiting for them to redeem', btc_redeemed: 'bitcoin received',
+  reclaiming: 'taking the USDC back', refunded: 'bitcoin refunded', done: 'done', expired: 'expired',
+};
+let swapTimer = null;
+function swapsCard() {
+  const card = el('div', { class: 'card' }, el('p', {}, el('strong', {}, 'Swaps')), el('p', { class: 'muted' }, 'Loading...'));
+  loadSwaps(card);
+  clearInterval(swapTimer);
+  swapTimer = setInterval(() => { if (document.body.contains(card)) loadSwaps(card, true); else clearInterval(swapTimer); }, 5000);
+  return card;
+}
+function input(placeholder, type) {
+  return el('input', { type: type || 'text', autocomplete: 'off', placeholder, style: 'width:100%;box-sizing:border-box;padding:6px;font:inherit;margin-top:0.4rem' });
+}
+async function loadSwaps(card, quiet) {
+  let r;
+  try { r = await api('swap/list'); } catch (e) { if (!quiet) { const p = el('p'); fail(p, e); card.replaceChildren(el('p', {}, el('strong', {}, 'Swaps')), p); } return; }
+  // Don't redraw over a form being filled in.
+  if (quiet && card.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
+  const status = el('p', { class: 'muted' });
+  const copy = el('button', { onclick: async () => { try { await navigator.clipboard.writeText(r.endpoint_id); copy.textContent = 'Copied'; } catch (e) { fail(status, e); } } }, 'Copy');
+  const peer = input("The other chassis's swap id");
+  const usdc = input('USDC you give', 'number');
+  const btc = input('Bitcoin you get, in sats', 'number');
+  let armed = false;
+  const offer = el('button', { onclick: async () => {
+    if (!peer.value.trim() || !(Number(usdc.value) > 0) || !Number.isInteger(Number(btc.value)) || Number(btc.value) <= 0) {
+      status.textContent = 'Enter their swap id, the USDC and the sats.'; return;
+    }
+    if (!armed) { armed = true; offer.textContent = 'Confirm: escrow ' + usdc.value + ' USDC for ' + sats(btc.value); return; }
+    offer.disabled = true;
+    status.textContent = 'Escrowing the USDC on Stellar and sending the offer...';
+    try { const o = await api('swap/offer', { peer: peer.value.trim(), usdc: Number(usdc.value), btc_sats: Number(btc.value) }); if (o.pending) status.textContent = o.note; loadSwaps(card, true); }
+    catch (e) { fail(status, e); offer.disabled = false; armed = false; offer.textContent = 'Offer'; }
+  } }, 'Offer');
+  [peer, usdc, btc].forEach((i) => i.addEventListener('input', () => { armed = false; offer.textContent = 'Offer'; }));
+  const rows = r.swaps.map((sw) => {
+    const terms = (sw.role === 'maker' ? 'You give ' : 'You get ') + (sw.usdc_stroops / 1e7) + ' USDC, ' +
+      (sw.role === 'maker' ? 'you get ' : 'you give ') + sats(sw.btc_sats);
+    const item = el('li', { style: 'margin-bottom:0.6rem' },
+      el('strong', {}, swapStates[sw.state] || sw.state), ' ', el('span', { class: 'muted' }, sw.id.slice(0, 8)), el('br'),
+      terms, el('br'),
+      el('span', { class: 'muted' }, sw.note));
+    if (sw.state === 'incoming') {
+      if (sw.validation && sw.validation !== 'ok') item.append(el('br'), el('span', { class: 'bad' }, 'Escrow check failed: ' + sw.validation));
+      let sure = false;
+      const accept = el('button', { onclick: async () => {
+        if (!sure) { sure = true; accept.textContent = 'Confirm: lock ' + sats(sw.btc_sats); return; }
+        accept.disabled = decline.disabled = true; status.textContent = 'Locking your bitcoin...';
+        try { const a = await api('swap/accept', { id: sw.id }); if (a.pending) status.textContent = a.note; loadSwaps(card, true); } catch (e) { fail(status, e); accept.disabled = decline.disabled = false; }
+      } }, 'Accept');
+      const decline = el('button', { onclick: async () => { try { await api('swap/decline', { id: sw.id }); loadSwaps(card); } catch (e) { fail(status, e); } } }, 'Decline');
+      if (sw.validation === 'ok') item.append(el('br'), accept, decline); else item.append(el('br'), decline);
+    }
+    return item;
+  });
+  card.replaceChildren(
+    el('p', {}, el('strong', {}, 'Swaps'), ' ', el('span', { class: 'muted' }, 'USDC on Stellar for bitcoin, with another chassis')),
+    el('p', { class: 'muted' }, "This chassis's swap id"), el('p', { class: 'mono address' }, r.endpoint_id), copy,
+    el('p', { class: 'muted' }, 'Offer USDC for bitcoin'), peer, usdc, btc, el('br'), offer,
+    rows.length ? el('ul', {}, ...rows) : el('p', { class: 'muted' }, 'No swaps yet.'),
+    status);
 }
 
 // Bitcoin from the same recovery words (BIP-86 Taproot), on a test network.

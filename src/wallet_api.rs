@@ -285,6 +285,26 @@ pub(crate) async fn wallet_api(
             let seed = load_wallet_seed(config).await?;
             bitcoin_send(&seed, to, sats, fee_rate).await
         }
+        "swap/list" => Ok(swap_list(endpoint, config)),
+        // Offer and accept move money in several steps (Stellar escrow,
+        // bitcoin lock) and can outlast the HTTP request, which the host
+        // cancels after HOST_REQUEST_TIMEOUT. So they run as their own
+        // tasks, which finish (and save the swap) whatever happens to the
+        // request; the page sees the outcome in the swap list.
+        "swap/offer" => {
+            let peer = request.get("peer").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let btc_sats = request.get("btc_sats").and_then(|v| v.as_u64()).context("enter the bitcoin amount in sats")?;
+            let usdc = request.get("usdc").and_then(|v| v.as_f64()).context("enter the USDC amount")?;
+            let usdc_stroops = wallet::to_stroops(usdc)?;
+            let endpoint = endpoint.clone();
+            swap_task(tokio::spawn(async move { swap_offer(&endpoint, config, &peer, btc_sats, usdc_stroops).await })).await
+        }
+        "swap/accept" => {
+            let id = request.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let endpoint = endpoint.clone();
+            swap_task(tokio::spawn(async move { swap_accept(&endpoint, config, &id).await })).await
+        }
+        "swap/decline" => swap_decline(endpoint, config, request.get("id").and_then(|v| v.as_str()).unwrap_or_default()).await,
         "disconnect" => {
             let namespace = request.get("namespace").and_then(|v| v.as_str()).unwrap_or_default();
             let _guard = wallet_lock().lock().await;
@@ -396,6 +416,16 @@ pub(crate) async fn wallet_api(
                 _ => anyhow::bail!("no such pay request action"),
             }
         }
+    }
+}
+
+/// Waits a while for a swap task; past that, tells the page it's still
+/// running (it keeps going regardless).
+async fn swap_task(task: tokio::task::JoinHandle<Result<serde_json::Value>>) -> Result<serde_json::Value> {
+    match tokio::time::timeout(Duration::from_secs(20), task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(join_error)) => anyhow::bail!("the swap task stopped: {join_error}"),
+        Err(_) => Ok(serde_json::json!({ "pending": true, "note": "still working; the swap list shows the outcome" })),
     }
 }
 
