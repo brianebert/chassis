@@ -4,8 +4,7 @@ use super::*;
 // The Stellar half of a BTC/USDC swap: a hash time locked escrow account
 // ---------------------------------------------------------------------
 //
-// The pattern from ~/esplora/src/escrow.rs, with Stellar "classic" signers
-// only (no smart contract):
+// Built from Stellar "classic" signers only (no smart contract):
 //
 // 1. The maker creates a fresh account E, gives it a USDC trustline, and
 //    pays the swap's USDC into it - one transaction, signed by the maker and

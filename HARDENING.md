@@ -46,7 +46,7 @@ Read this first. Several things that look like holes are deliberate.
    - **Name takeover.** A valid proof shows the publisher endorsed *their
      own* namespace for a name, not that the name is theirs. Two
      publishers claiming the same `apps/<name>` race under iroh-docs'
-     last-writer-wins (Data integrity #7), so a root writer can point a
+     last-writer-wins (Data integrity #8), so a root writer can point a
      popular name at their own app. Whether chassis that already imported
      the old namespace follow the change has not been tested.
    - **Junk and spoofed presence.** A root writer can add arbitrary keys,
@@ -130,6 +130,15 @@ Read this first. Several things that look like holes are deliberate.
   was refused in the same process, after a restart, and on a fresh chassis
   once the payment was over 10 minutes old. Tests:
   `payments::redemption_tests`.
+- **Swaps trust nothing a peer says until it's checked.** Swap messages
+  (`chassis/swap/1`, `src/swap.rs`) are accepted only from the swap's own
+  counterparty, capped at 64 KiB, and only after the owner's Accept does a
+  chassis move its own funds. The taker rebuilds the escrow's three
+  transactions and compares them byte for byte, then checks its signers,
+  thresholds and balance on Horizon (`validate_escrow`,
+  `src/swap_escrow.rs`); the maker checks the bitcoin lock pays the agreed
+  amount to the agreed script before redeeming. The wallet API that
+  drives swaps answers only POSTs from the wallet page's own origin.
 - **Non-loopback listening needs an explicit override.** At startup
   `resolve_listen_address` (`src/host.rs`) resolves `BOTTOM_UP_LISTEN`
   once, and `validate_listen_addresses` refuses the result if any address
@@ -189,9 +198,21 @@ Most important first.
    bind each payment to one chassis, e.g. a memo naming the chassis's endpoint
    id, which `payment-widget.js` would have to set.
 
+7. **A swap taker that goes offline can lose its bitcoin.** Once the
+   maker redeems the bitcoin (publishing the secret), the taker has until
+   `reclaim_after`, at least W/2 and 3 hours by default, to claim the
+   USDC. If its chassis is asleep or off for all of that, the maker's
+   chassis submits the pre-authorized reclaim and takes the USDC back
+   (`maker_watch`/`taker_watch`, `src/swap.rs`). That is inherent to hash
+   time locks, so the fix is operational: a longer
+   `BOTTOM_UP_SWAP_WINDOW_SECS`, keeping the taker awake for the swap, or
+   a watchtower that claims on the taker's behalf. Also: a taker that
+   crashes between broadcasting its lock and saving the lock's txid needs
+   its refund found by hand. See [SWAPS.md](SWAPS.md#staying-online).
+
 ## Data integrity
 
-7. **Lost updates between writers.** Changing an app is: read the current
+8. **Lost updates between writers.** Changing an app is: read the current
    collection, `POST /collection` with `base`, then set `app.collection`.
    There is no compare-and-swap, so two writers (two tabs, or two chassis
    holding the same write capability) can start from the same base, and

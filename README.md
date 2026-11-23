@@ -135,6 +135,7 @@ Useful settings, all environment variables:
 | `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` | Allow a non-loopback `BOTTOM_UP_LISTEN`. Only behind a reverse proxy or firewall: the chassis has no caller authentication. |
 | `BOTTOM_UP_ROOT_TICKET` | Ticket for the root document to join. Needed only the first time a `DATA_DIR` starts; `install-chassis.sh` has the public network's. Without it, the chassis runs on its own. |
 | `BOTTOM_UP_APP_ORIGINS=1` | Serve each app from its own `<name>.localhost` origin. Recommended for local installs. |
+| `BOTTOM_UP_BITCOIN_*`, `BOTTOM_UP_SWAP_WINDOW_SECS` | The wallet's bitcoin network and backend, and the swap window. See [SWAPS.md](SWAPS.md#the-bitcoin-wallet). |
 
 To join the public network from a source build, a chassis needs the root
 ticket and the network's relay key, since the network's chassis connect
@@ -159,8 +160,9 @@ The root ticket is only read the first time a `DATA_DIR` starts.
 [API.md](API.md) is the reference: the terms, the model, how to build
 URLs, ready-made patterns (a shared feed, separate rooms) and the full
 route table. [PAYMENTS.md](PAYMENTS.md) covers charging for something and
-the chassis's own wallet. An app is ordinary HTML, CSS and JavaScript that
-calls its own chassis's HTTP API.
+the chassis's own wallet. [SWAPS.md](SWAPS.md) covers the wallet's bitcoin
+and swapping BTC for USDC with another chassis. An app is ordinary HTML,
+CSS and JavaScript that calls its own chassis's HTTP API.
 
 ## Repository layout
 
@@ -171,6 +173,7 @@ calls its own chassis's HTTP API.
 | `install-chassis.sh`, `release/` | The macOS installer and release build. |
 | [`API.md`](API.md) | App developer reference. |
 | [`PAYMENTS.md`](PAYMENTS.md) | Payments and the chassis wallet. |
+| [`SWAPS.md`](SWAPS.md) | The wallet's bitcoin, and BTC/USDC swaps between chassis. |
 | [`HARDENING.md`](HARDENING.md) | Trust model and open security issues. |
 
 ## License

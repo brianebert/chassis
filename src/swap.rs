@@ -6,8 +6,7 @@ use super::*;
 //
 // The maker has USDC and wants bitcoin; the taker has bitcoin and wants
 // USDC. Settlement is the pair of hash time locks in src/swap_escrow.rs
-// (Stellar) and src/swap_htlc.rs (bitcoin), locked to the same sha256, the
-// pattern from ~/esplora:
+// (Stellar) and src/swap_htlc.rs (bitcoin), locked to the same sha256:
 //
 //   maker                                         taker
 //   Hello  ------------------------------------>  (its Stellar account)

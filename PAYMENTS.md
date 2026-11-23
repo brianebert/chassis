@@ -98,6 +98,9 @@ that limit an old payment could be credited again.
 
 ## The chassis wallet
 
+The wallet also holds bitcoin and can swap it for USDC with another
+chassis; that's in [SWAPS.md](SWAPS.md).
+
 Instead of a browser extension, an app can ask the chassis's own wallet to
 pay one of its `pricing/<item-id>` entries: `POST /wallet/pay/<item-id>`
 from the app's own origin. Then open the returned `approve_url` in a

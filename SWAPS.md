@@ -1,0 +1,144 @@
+# Bitcoin and swaps
+
+The chassis wallet holds bitcoin as well as Stellar USDC, and two chassis
+can swap one for the other directly, over iroh, with no exchange in
+between. Both run on test networks only. For the wallet itself (its
+words, where its key is stored, paying apps) see
+[PAYMENTS.md](PAYMENTS.md#the-chassis-wallet).
+
+Everything here is on the wallet page, `http://wallet.localhost:<port>/`,
+and its API. Apps can't use it: the API answers only POSTs that carry the
+wallet page's own `Origin` (see [Routes](#routes)).
+
+## The bitcoin wallet
+
+- **Keys:** the same recovery words and passphrase as the Stellar account
+  give a standard BIP-86 Taproot wallet (`m/86'/1'/0'/0/*` to receive,
+  `m/86'/1'/0'/1/*` for change). Any BIP-86 wallet, Sparrow for one,
+  shows the same addresses from the same words, so the words still cover
+  everything. The wallet in memory holds only public keys; signing derives
+  the private key for one transaction and drops it.
+- **Networks:** signet (the default), testnet4 or regtest, chosen with
+  `BOTTOM_UP_BITCOIN_NETWORK`. No mainnet.
+- **How it sees the chain:** through an Esplora server (Blockstream's for
+  signet, mempool.space's for testnet4), or through your own bitcoind when
+  `BOTTOM_UP_BITCOIN_RPC_URL` is set. Regtest needs bitcoind. An Esplora
+  server learns the wallet's addresses; `BOTTOM_UP_BITCOIN_ESPLORA_URL`
+  points it at your own. Nothing runs in the background: every look at the
+  wallet is a fresh query, so a sleeping Mac misses nothing.
+
+| Variable | Meaning |
+|---|---|
+| `BOTTOM_UP_BITCOIN_NETWORK` | `signet` (default), `testnet4` or `regtest` |
+| `BOTTOM_UP_BITCOIN_ESPLORA_URL` | Your own Esplora server instead of the public one |
+| `BOTTOM_UP_BITCOIN_RPC_URL` | A bitcoind's JSON-RPC URL, e.g. `http://127.0.0.1:18443` (regtest's default port). Used instead of Esplora when set; required for regtest and for swaps |
+| `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A file holding `user:password` for that bitcoind. bitcoind's own `.cookie` file works as is. The credential never goes in a plist or a command line |
+| `BOTTOM_UP_SWAP_WINDOW_SECS` | The swap window W (below). Default 21600 (6 hours), minimum 300 |
+
+## Swaps
+
+The **maker** has USDC and wants bitcoin; the **taker** has bitcoin and
+wants USDC. Each is a chassis, and each side needs bitcoind
+(`BOTTOM_UP_BITCOIN_RPC_URL`), because finding the transaction that spends
+the bitcoin lock is a bitcoind query. Only this direction exists so far.
+
+Settlement is two hash time locks on one secret:
+
+- **Bitcoin:** a P2WSH output the maker can spend with the secret, or the
+  taker can take back after `refund_after`:
+  `IF SHA256 <hash> EQUALVERIFY <maker key> ELSE <refund_after> CLTV DROP <taker key> ENDIF CHECKSIG`.
+  Each swap uses its own keys, derived from the wallet seed at
+  `m/7700'/1'/<index from the swap id>'`, so the words can always recover
+  them.
+- **Stellar:** a fresh escrow account holding the USDC, built from classic
+  signers only (no smart contract). Its master key has weight 0 and every
+  threshold is 2. Its signers are the taker's key (weight 1), the hash of
+  the secret (a `HashX` signer, weight 1), a pre-authorized reclaim
+  transaction (weight 2) and a pre-authorized close transaction
+  (weight 2). So the taker can claim the USDC only by signing *and*
+  revealing the secret, and the maker can take it back only by submitting
+  the reclaim, which is valid only after `reclaim_after`. The taker's
+  claim and the reclaim use the same sequence number, so only one of them
+  can ever apply.
+
+How a swap runs:
+
+1. The maker asks the taker's chassis for its Stellar account, creates
+   and funds the escrow, and sends the offer.
+2. The taker's chassis rebuilds the escrow's three transactions and
+   checks them byte for byte against what the offer says, then checks
+   the escrow's signers, thresholds and exact USDC balance on Horizon. The
+   wallet page shows the offer with that verdict.
+3. The taker's owner clicks Accept. The taker locks the bitcoin.
+4. After one confirmation the maker redeems the bitcoin, which publishes
+   the secret on the bitcoin chain.
+5. The taker reads the secret from that transaction and claims the USDC.
+6. After `reclaim_after`, the maker closes the escrow and gets its
+   reserve XLM back.
+
+After Accept everything runs by itself, every 10 seconds, from each
+swap's saved record (`swaps/<id>.json` in the wallet's directory, in
+`DATA_DIR`), across restarts. Messages travel on the iroh protocol
+`chassis/swap/1`, are accepted only from the swap's own counterparty, and
+are resent until acknowledged. Nothing a peer sends is trusted until it
+has been checked on bitcoin or on Horizon.
+
+### Timing
+
+With W the swap window, counted from the offer:
+
+| Time | What it allows |
+|---|---|
+| `reclaim_after` = offer + W | The maker can take the USDC back |
+| `refund_after` = `reclaim_after` - W/3 | The taker can take the bitcoin back |
+| before `refund_after` - W/6 | The only time the maker will redeem |
+
+So the maker sends its redeem at least W/6 before any refund becomes
+possible, and the taker then has at least W/2 (3 hours by default) to
+claim the USDC before the maker could reclaim it.
+
+### Staying online
+
+**The taker's chassis must be running during that W/2.** If the maker
+redeems the bitcoin and the taker's chassis is asleep or off until after
+`reclaim_after`, the maker's chassis reclaims the USDC: the taker has
+given up its bitcoin and gets nothing. A laptop asleep overnight is
+enough, with the default window. Keep the taker's chassis awake for the
+length of the swap, or set a longer window.
+
+The maker missing its chance is safe for both sides: if it doesn't
+redeem in time, the taker refunds its bitcoin and the maker reclaims its
+USDC, and both only lose time.
+
+### Other limits
+
+- **Declining still ties up the USDC.** If the taker declines or never
+  answers, the maker's USDC stays in the escrow until `reclaim_after`.
+- **A crash at the wrong moment.** The taker saves the refund terms
+  before broadcasting its lock, but not yet the lock's transaction id.
+  If the chassis dies between the broadcast and the save, the record
+  doesn't know which output to refund, and that has to be found by hand.
+- **Tested on regtest and Stellar testnet only.** All four outcomes were
+  run live: a completed swap, a bitcoin refund, a USDC reclaim, and the
+  escrow closing after a completed swap. Signet and testnet4 should work
+  with a bitcoind for them, but haven't been tried.
+
+## Routes
+
+On `http://wallet.localhost:<port>/` only. Every call is
+`POST /api/<route>` with a JSON body and `Origin:
+http://wallet.localhost:<port>`; anything else is refused. Errors come
+back as `{error}` with a 400.
+
+| Route | Request | Response |
+|---|---|---|
+| `bitcoin` | `{}` | `{network, address, address_index, confirmed_sats, pending_sats, spendable_sats, recent: [{txid, net_sats, confirmed_at}], explorer_tx, faucet}` |
+| `bitcoin/send` | `{address, sats, fee_rate?}` (`fee_rate` in sat/vB; estimated when omitted) | `{txid, fee_sats, explorer_tx}` |
+| `swap/list` | `{}` | `{endpoint_id, window_secs, swaps: [...]}`. Each swap is its saved record without its secret: `id`, `role` (`maker` or `taker`), `peer`, `state`, amounts (`btc_sats`, `usdc_stroops`), the times, transaction ids, the taker's `validation` verdict, a human `note`, and `finished` |
+| `swap/offer` | `{peer, btc_sats, usdc}`: the taker chassis's endpoint id, the bitcoin wanted in sats, and the USDC offered | The new swap, or `{pending: true}` if it takes over 20 seconds (it keeps running; `swap/list` shows the result) |
+| `swap/accept` | `{id}` | The swap after locking the bitcoin, or `{pending: true}` as above |
+| `swap/decline` | `{id}` | The declined swap |
+
+`state` is one of `offered`, `btc_redeemed`, `reclaiming` (maker),
+`incoming`, `declined`, `locked`, `refunded` (taker), `done` (either
+side) or `expired`.
