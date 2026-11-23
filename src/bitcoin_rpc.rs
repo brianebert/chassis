@@ -4,7 +4,7 @@ use super::*;
 // bitcoind JSON-RPC, for networks with no public Esplora server (regtest)
 // ---------------------------------------------------------------------
 //
-// BOTTOM_UP_BITCOIN_RPC_URL (e.g. http://10.10.10.3:18440) picks this
+// BOTTOM_UP_BITCOIN_RPC_URL (e.g. http://127.0.0.1:18443, regtest's default port) picks this
 // backend over Esplora. BOTTOM_UP_BITCOIN_RPC_AUTH_FILE names a file holding
 // `user:password` - the same shape as bitcoind's own .cookie file, which
 // works as is - so the credential never sits in chassis.conf, a plist or a
