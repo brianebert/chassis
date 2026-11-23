@@ -118,6 +118,18 @@ Read this first. Several things that look like holes are deliberate.
   binary, so it caught a corrupt download but not a tampered release.
   An install still on v7 or earlier runs its old updater for that one
   update, so the move to the first signed release is not checked.
+- **Payments are redeemed once per node, and receipts can be checked.**
+  Payments are Stellar only: EVM payments, whose only proof was a public
+  transaction hash anyone could redeem, were removed. Every redeemed
+  transaction hash is appended to `redeemed-payments.txt` in `DATA_DIR`
+  (mode 0600, fsynced before the redemption counts) and loaded at startup
+  (`claim_payment_source`, `load_redeemed_payments`, `src/payments.rs`),
+  and `verify_stellar_payment` refuses a transaction applied more than
+  `PAYMENT_MAX_AGE` before it is submitted. Receipts now carry the signed
+  message and the signer's endpoint id. Tested live on testnet: a replay
+  was refused in the same process, after a restart, and on a fresh node
+  once the payment was over 10 minutes old. Tests:
+  `payments::redemption_tests`.
 - **Non-loopback listening needs an explicit override.** At startup
   `resolve_listen_address` (`src/host.rs`) resolves `BOTTOM_UP_LISTEN`
   once, and `validate_listen_addresses` refuses the result if any address
@@ -165,23 +177,17 @@ Most important first.
    document, and no defence against `apps/<name>` takeover beyond
    last-writer-wins.
 
-6. **A payment can be redeemed again after a restart or on another
-   node, and receipts can't be checked.** The "already redeemed" set
-   (`claim_payment_source`, `src/payments.rs`) lives in process memory,
-   and Horizon answers a resubmitted transaction with its original
-   success (confirmed live). The network applies the transaction only
-   once, since its sequence number can't be reused, so the payer pays
-   once, but a restarted node or a second node would credit that one
-   payment again. That matters most for
-   `/create-app`, where one payment could start a second paid sandbox.
-   Only a holder of the signed envelope can do it, normally the payer.
-   `sign_payment_receipt` also signs a message containing a timestamp it
-   doesn't return, so no one can verify a receipt. Fix: persist redeemed
-   transactions in `DATA_DIR`, refuse a transaction applied more than a
-   few minutes before it is submitted for verification, and return the
-   signed message with the signature. EVM payments, whose proof was a
-   public transaction hash anyone could redeem, were removed. See
-   [PAYMENTS.md](PAYMENTS.md#paying-from-an-external-wallet).
+6. **One payment can be credited once per node, within 10 minutes.**
+   Horizon answers a resubmitted transaction with its original success
+   (confirmed live), so a signed envelope "verifies" again wherever it is
+   resubmitted. Each node refuses one it has already redeemed (see Done)
+   and any transaction applied more than `PAYMENT_MAX_AGE` (10 minutes)
+   earlier, but two nodes don't share their records: inside that window
+   the holder of the envelope, normally the payer, can redeem it once on
+   each. That matters most for `/create-app`, where it would start a
+   second paid sandbox on a second create-app node. Fix, if it matters:
+   bind each payment to one node, e.g. a memo naming the node's endpoint
+   id, which `payment-widget.js` would have to set.
 
 ## Data integrity
 

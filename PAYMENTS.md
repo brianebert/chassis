@@ -72,21 +72,25 @@ copy of the price has drifted from `pricing/<item-id>` gets a clear
 error instead of a confusing underpayment.
 
 It returns a receipt:
-`{verified: true, chain: "stellar", network: "stellar-testnet", destination, asset: "USDC", amount_usd, tx_hash, receipt}`.
-A transaction that doesn't pay enough, pays someone else, failed, or was
-already redeemed on this node gets an error instead.
+`{verified: true, chain: "stellar", network: "stellar-testnet", destination, asset: "USDC", amount_usd, tx_hash, receipt, receipt_message, receipt_signer}`.
+`receipt` is a hex ed25519 signature over `receipt_message`
+(`payment-receipt|stellar:<tx_hash>|<unix nanos>`) by `receipt_signer`,
+the node's endpoint id, which is its ed25519 public key. Anyone can check
+it.
+
+A transaction that doesn't pay enough, pays someone else or failed gets
+an error instead. So does one this node has already redeemed, and one
+applied more than 10 minutes before it was submitted here: Horizon
+answers a resubmitted transaction with its original success, so without
+that limit an old payment could be credited again.
 
 **Limits in this version:**
 
-- **Redemption is remembered per node, in memory.** The network applies
-  a transaction once (its sequence number can't be reused), but Horizon
-  answers a resubmission with the original success. So the payment moves
-  once, while a restarted node, or another node holding the same app,
-  would credit it again. The running process refuses a second
-  redemption; nothing else does yet.
-- **`receipt` is not yet checkable.** It is a signature by the node's
-  key over a message that isn't returned, so nothing can verify it.
-  Treat it as an opaque token.
+- **Each node keeps its own record.** A node remembers every
+  transaction it has redeemed, across restarts (`redeemed-payments.txt`
+  in `DATA_DIR`). Two different nodes holding the same app don't share
+  that record, so within the 10-minute window the payer could redeem one
+  payment once on each. Only the holder of the signed envelope can.
 - An app has no server of its own: a successful verification tells the
   payer's own page, and anything "unlocked" in that page runs in the
   payer's browser. Fine for tips and honest-customer flows; don't rely

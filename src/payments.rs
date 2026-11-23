@@ -84,9 +84,13 @@ pub(crate) fn handle_payment_options(chassis_wallet: bool) -> Result<Vec<u8>> {
 
 /// Every on-chain payment `context` (e.g. `stellar:<hash>`,
 /// or `stellar-xdr:<xdr>`) that has ever been
-/// claimed - kept for the process's lifetime, since a real transaction
-/// hash (or signed blob) is unique forever and the whole point is to make
-/// sure it's only ever redeemed once. Confirmed live this was actually
+/// claimed. `stellar:<hash>` claims are also written to
+/// `REDEEMED_PAYMENTS_FILE` in DATA_DIR and loaded back at startup
+/// (`load_redeemed_payments`), so a restart doesn't forget them: a
+/// transaction hash is unique forever, because the network never applies a
+/// sequence number twice, and the whole point is to make sure it's only
+/// ever redeemed once. `stellar-xdr:` claims only stop two concurrent
+/// submissions of one envelope, so they stay in memory. Confirmed live this was actually
 /// necessary, not just defensive: verifying the same already-paid
 /// transaction a second time (nothing stops a client from POSTing the same
 /// tx_hash/xdr twice) could otherwise start two sandbox sessions off one
@@ -99,11 +103,94 @@ pub(crate) fn payment_sources() -> &'static StdMutex<HashSet<String>> {
 /// Atomically checks whether `context` has already been redeemed and, if
 /// not, claims it - true means this is the first time, false means it was
 /// already spent.
-pub(crate) fn claim_payment_source(context: &str) -> bool {
-    payment_sources()
-        .lock()
-        .expect("payment source registry lock poisoned")
-        .insert(context.to_string())
+///
+/// A durable claim is written to disk before it counts, so a failed write
+/// refuses the redemption rather than risking a second one later.
+pub(crate) fn claim_payment_source(context: &str) -> Result<bool> {
+    let mut sources = payment_sources().lock().expect("payment source registry lock poisoned");
+    if sources.contains(context) {
+        return Ok(false);
+    }
+    if context.starts_with(DURABLE_PAYMENT_PREFIX) {
+        if let Some(path) = REDEEMED_PAYMENTS_PATH.get() {
+            append_redeemed_payment(path, context)?;
+        }
+    }
+    sources.insert(context.to_string());
+    Ok(true)
+}
+
+pub(crate) const REDEEMED_PAYMENTS_FILE: &str = "redeemed-payments.txt";
+const DURABLE_PAYMENT_PREFIX: &str = "stellar:";
+static REDEEMED_PAYMENTS_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Called once at startup: loads every payment this node has ever redeemed
+/// from DATA_DIR, and makes later claims append to the same file.
+pub(crate) fn load_redeemed_payments(data_dir: &Path) -> Result<usize> {
+    let path = data_dir.join(REDEEMED_PAYMENTS_FILE);
+    let recorded = read_redeemed_payments(&path)?;
+    let mut sources = payment_sources().lock().expect("payment source registry lock poisoned");
+    let before = sources.len();
+    sources.extend(recorded);
+    let loaded = sources.len() - before;
+    drop(sources);
+    let _ = REDEEMED_PAYMENTS_PATH.set(path);
+    Ok(loaded)
+}
+
+fn read_redeemed_payments(path: &Path) -> Result<Vec<String>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    Ok(text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect())
+}
+
+fn append_redeemed_payment(path: &Path, context: &str) -> Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path).with_context(|| format!("opening {}", path.display()))?;
+    file.write_all(format!("{context}\n").as_bytes())
+        .and_then(|()| file.sync_data())
+        .with_context(|| format!("recording a redeemed payment in {}", path.display()))
+}
+
+/// How long after a transaction is applied it can still be redeemed. A
+/// payer's page submits its signed envelope for verification at once, and
+/// chassis submits it to Horizon itself, so a genuine payment is seconds
+/// old. Horizon answers a resubmitted envelope with the original success,
+/// so without this an old payment could be redeemed again on any node that
+/// hasn't seen it; this narrows that to a few minutes.
+pub(crate) const PAYMENT_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Unix seconds for Horizon's `created_at` (always `YYYY-MM-DDTHH:MM:SSZ`).
+pub(crate) fn horizon_time(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T'
+        || bytes[13] != b':' || bytes[16] != b':' || bytes[19] != b'Z'
+    {
+        return None;
+    }
+    let field = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let (year, month, day) = (field(0..4)?, field(5..7)?, field(8..10)?);
+    let (hour, minute, second) = (field(11..13)?, field(14..16)?, field(17..19)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Days from 1970-01-01 to the date (Howard Hinnant's days_from_civil).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hour * 3_600 + minute * 60 + second).ok()
 }
 
 #[derive(Deserialize)]
@@ -175,6 +262,23 @@ pub(crate) async fn verify_stellar_payment(
         .and_then(|v| v.as_array())
         .context("Horizon operations response missing records")?;
 
+    // Horizon answers a resubmission of an already-applied transaction with
+    // its original success, so an old envelope "verifies" again. Refuse
+    // anything applied too long ago to be this submission.
+    let applied_at = records
+        .first()
+        .and_then(|op| op.get("created_at"))
+        .and_then(|v| v.as_str())
+        .and_then(horizon_time)
+        .context("Horizon operations response missing created_at")?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    if now.saturating_sub(applied_at) > PAYMENT_MAX_AGE.as_secs() {
+        anyhow::bail!(
+            "transaction {hash} was applied {} minutes ago, too long ago to redeem now",
+            now.saturating_sub(applied_at) / 60
+        );
+    }
+
     // A path payment (what the chassis wallet sends: XLM in, exactly the
     // priced USDC out) reports the same to/asset_*/amount fields for what
     // the destination actually received, so both shapes check identically.
@@ -217,7 +321,7 @@ pub(crate) async fn handle_stellar_payment(
     // doesn't confirm this one succeeded until the background task below
     // runs, so this is what stops two rapid submissions of the exact same
     // signed transaction from each eagerly starting their own sandbox.
-    if !claim_payment_source(&format!("stellar-xdr:{}", request.xdr)) {
+    if !claim_payment_source(&format!("stellar-xdr:{}", request.xdr))? {
         anyhow::bail!("this payment has already been submitted");
     }
 
@@ -236,18 +340,17 @@ pub(crate) async fn handle_stellar_payment(
         )
         .await
         {
-            Ok(hash) => {
-                if claim_payment_source(&format!("stellar:{hash}")) {
-                    mark_payment_confirmed(&session_id_for_task);
-                } else {
-                    kill_unpaid_create_app_session(
-                        &session_id_for_task,
-                        format!(
-                            "transaction {hash} has already been redeemed for a different session"
-                        ),
-                    );
-                }
-            }
+            Ok(hash) => match claim_payment_source(&format!("stellar:{hash}")) {
+                Ok(true) => mark_payment_confirmed(&session_id_for_task),
+                Ok(false) => kill_unpaid_create_app_session(
+                    &session_id_for_task,
+                    format!("transaction {hash} has already been redeemed for a different session"),
+                ),
+                Err(error) => kill_unpaid_create_app_session(
+                    &session_id_for_task,
+                    format!("couldn't record payment {hash}: {error:#}"),
+                ),
+            },
             Err(error) => {
                 kill_unpaid_create_app_session(
                     &session_id_for_task,
@@ -402,14 +505,16 @@ pub(crate) fn handle_payment_networks() -> Result<Vec<u8>> {
 /// directly rather than minting anything the caller could replay) so a
 /// generic payment receipt can never be reused to start a free create-app
 /// session.
-pub(crate) fn sign_payment_receipt(endpoint: &Endpoint, context: &str) -> String {
+/// Returns the signed message and the hex signature, so anyone holding the
+/// signer's endpoint id can check the receipt.
+pub(crate) fn sign_payment_receipt(endpoint: &Endpoint, context: &str) -> (String, String) {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let message = format!("payment-receipt|{context}|{nanos}");
     let signature = endpoint.secret_key().sign(message.as_bytes());
-    hex::encode(signature.to_bytes())
+    (message, hex::encode(signature.to_bytes()))
 }
 
 /// What an app's publisher put at `pricing/<item-id>` on their own
@@ -490,7 +595,12 @@ pub(crate) struct PaymentReceiptResponse {
     pub(crate) asset: &'static str,
     pub(crate) amount_usd: f64,
     pub(crate) tx_hash: String,
+    /// Hex ed25519 signature by `receipt_signer` over `receipt_message`.
     pub(crate) receipt: String,
+    /// `payment-receipt|stellar:<tx hash>|<unix nanos>`.
+    pub(crate) receipt_message: String,
+    /// The signing node's endpoint id: its ed25519 public key, hex.
+    pub(crate) receipt_signer: String,
 }
 
 /// `POST /<app>/payment/verify/stellar/<item_id>` - the generic counterpart
@@ -554,10 +664,10 @@ pub(crate) fn stellar_payment_receipt(
     hash: String,
 ) -> Result<PaymentReceiptResponse> {
     let source = format!("stellar:{hash}");
-    if !claim_payment_source(&source) {
+    if !claim_payment_source(&source)? {
         anyhow::bail!("transaction {hash} has already been redeemed elsewhere");
     }
-    let receipt = sign_payment_receipt(endpoint, &source);
+    let (receipt_message, receipt) = sign_payment_receipt(endpoint, &source);
     Ok(PaymentReceiptResponse {
         verified: true,
         chain: "stellar",
@@ -567,6 +677,8 @@ pub(crate) fn stellar_payment_receipt(
         amount_usd,
         tx_hash: hash,
         receipt,
+        receipt_message,
+        receipt_signer: endpoint.id().to_string(),
     })
 }
 
@@ -578,3 +690,36 @@ pub(crate) fn stellar_payment_receipt(
 /// the same `can_write` check every other write already goes through -
 /// this page is purely a convenience wrapper, not a new capability.
 pub(crate) const PRICING_ADMIN_PAGE: &str = include_str!("pages/pricing_admin.html");
+
+#[cfg(test)]
+mod redemption_tests {
+    use super::*;
+
+    #[test]
+    fn horizon_times_parse_to_unix_seconds() {
+        assert_eq!(horizon_time("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(horizon_time("2000-03-01T00:00:00Z"), Some(951_868_800));
+        assert_eq!(horizon_time("2026-11-22T03:04:05Z"), Some(1_795_316_645));
+        for bad in ["", "2026-11-22 03:04:05Z", "2026-13-01T00:00:00Z", "2026-11-22T03:04:05", "x026-11-22T03:04:05Z"] {
+            assert_eq!(horizon_time(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn redeemed_payments_survive_a_reload() {
+        let dir = std::env::temp_dir().join(format!("chassis-redeemed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(REDEEMED_PAYMENTS_FILE);
+        let _ = std::fs::remove_file(&path);
+        assert!(read_redeemed_payments(&path).unwrap().is_empty());
+        append_redeemed_payment(&path, "stellar:aa").unwrap();
+        append_redeemed_payment(&path, "stellar:bb").unwrap();
+        assert_eq!(read_redeemed_payments(&path).unwrap(), ["stellar:aa", "stellar:bb"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

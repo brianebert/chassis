@@ -297,6 +297,10 @@ async fn serve_document_host(
 ) -> Result<()> {
     println!("opening bottom_up filesystem blob store");
     let bottom_up_dir = runtime_dir(repo_root);
+    std::fs::create_dir_all(&bottom_up_dir)
+        .with_context(|| format!("creating {}", bottom_up_dir.display()))?;
+    let redeemed = load_redeemed_payments(&bottom_up_dir).context("loading redeemed payments")?;
+    println!("payments: {redeemed} redeemed transaction(s) on record");
     let store_root = bottom_up_dir.join(STORE_DIR);
     // `provider`/`store_cell`/`docs_cell` are created here, ahead of the
     // store itself, purely so the blob-gc protect callback below has
