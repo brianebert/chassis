@@ -418,7 +418,7 @@ pub(crate) async fn ensure_local(
     if remote_provider_ids.is_empty() {
         anyhow::bail!(
             "blob {hash} is not local and no remote providers are known for this document \
-             (only this node's own id is a listed provider - its stored ticket is likely \
+             (only this chassis's own id is a listed provider - its stored ticket is likely \
              self-referential from a self-fetch+reimport during a restart)"
         );
     }
@@ -525,7 +525,7 @@ pub(crate) fn collection_entries(collection: &Collection) -> Vec<(String, Hash)>
         .collect()
 }
 
-/// Walks every namespace this node knows about locally and collects the
+/// Walks every namespace this chassis knows about locally and collects the
 /// content hash every current (latest-per-key, non-superseded) doc entry
 /// points at, plus - one level deep - every file hash a collection-shaped
 /// entry's own manifest lists. This is chassis's own definition of "live,"
@@ -541,8 +541,8 @@ pub(crate) async fn collect_live_hashes(
 ) -> Result<HashSet<Hash>> {
     // The root document (apps/ registry, etc.) is joined via a separate
     // mechanism (`join_root_document`) and is deliberately never inserted
-    // into `provider.doc_namespace` - that map is for node-local named
-    // imports, not the one shared root every node also joins. Without
+    // into `provider.doc_namespace` - that map is for chassis-local named
+    // imports, not the one shared root every chassis also joins. Without
     // this, nothing ever walked the root document's own entries, so any
     // blob only the root document referenced (an `apps/<name>` description,
     // for instance) had no protection at all - confirmed live 2026-10-08

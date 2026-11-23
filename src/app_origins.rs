@@ -33,7 +33,7 @@ use super::*;
 // then runs the same verification and receipt path an external wallet's
 // payment goes through. Stellar testnet only for now. Never active behind a
 // reverse proxy (any Forwarded/X-Forwarded-* header) or on a non-loopback
-// Host, so a public node can't expose its operator's funds.
+// Host, so a public chassis can't expose its operator's funds.
 
 pub(crate) const APP_ORIGIN_RESERVED_LABELS: &[&str] = &["wallet", "www"];
 
@@ -171,7 +171,7 @@ pub(crate) fn is_admin_post_path(path: &str) -> bool {
 }
 
 /// Cross-site request forgery guard. No Origin header (curl, the installer,
-/// other nodes' server-side calls) is allowed through unchanged.
+/// other chassis' server-side calls) is allowed through unchanged.
 pub(crate) fn local_post_refusal(local: &LocalRequest, headers: &RequestHeaders, path: &str) -> Option<String> {
     let origin = headers.origin.as_deref()?;
     match origin_header_kind(origin, &local.port) {

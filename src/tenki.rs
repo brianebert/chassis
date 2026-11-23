@@ -5,7 +5,7 @@ use super::*;
 // block in src/host.rs). Every secret
 // here is file-based (env var holds a path, not the value), extending the
 // existing IROH_SERVICES_API_KEY_FILE convention to credentials that, unlike
-// that one, aren't per-node-provisioned.
+// that one, aren't per-chassis-provisioned.
 pub(crate) const TENKI_API_KEY_FILE_ENV: &str = "BOTTOM_UP_TENKI_API_KEY_FILE";
 // The Anthropic key is no longer read by chassis at all - the template's
 // own write-secret-env build step bakes in the literal placeholder
@@ -14,7 +14,7 @@ pub(crate) const TENKI_API_KEY_FILE_ENV: &str = "BOTTOM_UP_TENKI_API_KEY_FILE";
 // that matches the "claude-api" request policy. See CLAUDE_SECRET_POLICY
 // below for the session-time opt-in this requires.
 pub(crate) const CLAUDE_SECRET_POLICY: &str = "claude-api";
-// Reverse-proxy mode: when set, this node never holds the real Tenki API
+// Reverse-proxy mode: when set, this chassis never holds the real Tenki API
 // key at all - it signs every Tenki call with its own iroh identity key
 // (which it already has unconditionally) and sends it to another chassis
 // instance's /tenki-proxy/<method> route instead of api.tenki.cloud
@@ -26,16 +26,16 @@ pub(crate) const CLAUDE_SECRET_POLICY: &str = "claude-api";
 pub(crate) const TENKI_PROXY_URL_ENV: &str = "BOTTOM_UP_TENKI_PROXY_URL";
 // Overrides the message /create-app's page shows in "disabled" mode (see
 // handle_whitelist_status_request) in place of the default "App creation
-// is not configured on this node." - set only on nobody.news, where
+// is not configured on this chassis." - set only on nobody.news, where
 // create-app is permanently disabled (BOTTOM_UP_TENKI_PROXY_ONLY) and
 // visitors should be told to self-host their own chassis instead. Every
-// other node keeps the default, unset. Rendered via the page's own
+// other chassis keeps the default, unset. Rendered via the page's own
 // `textContent` assignment, so this is always plain text - deliberately
 // not turned into a real link yet, since there is no installer download to
 // point it at.
 pub(crate) const CREATE_APP_DISABLED_MESSAGE_ENV: &str = "BOTTOM_UP_CREATE_APP_DISABLED_MESSAGE";
-// Set on whichever node holds the real Tenki key purely to serve
-// /tenki-proxy/<method> on other, whitelisted nodes' behalf (nobody.news)
+// Set on whichever chassis holds the real Tenki key purely to serve
+// /tenki-proxy/<method> on other, whitelisted chassis' behalf (nobody.news)
 // - NOT to imply that host's own local /create-app should also work. Direct
 // mode's whole point is "this process can call Tenki with its own key," and
 // nothing about that check involves the whitelist at all (the whitelist only
@@ -48,11 +48,11 @@ pub(crate) const CREATE_APP_DISABLED_MESSAGE_ENV: &str = "BOTTOM_UP_CREATE_APP_D
 // entirely on such a host, independent of whether Tenki secrets are
 // otherwise configured for the proxy route's own forwarding use.
 pub(crate) const TENKI_PROXY_ONLY_ENV: &str = "BOTTOM_UP_TENKI_PROXY_ONLY";
-// Only meaningful on the node acting as the proxy (holds the real key).
+// Only meaningful on the chassis acting as the proxy (holds the real key).
 // Plain newline-delimited file, one hex EndpointId per line, '#' comments -
 // deliberately not a chassis doc: every other piece of shared state in this
 // project (presence/, topics/, apps/) is meant to replicate to peers, but a
-// proxy whitelist is node-local security config that should NOT be more
+// proxy whitelist is chassis-local security config that should NOT be more
 // widely readable/writable than the one process enforcing it. Maintained by
 // hand for now, no dynamic provisioning.
 pub(crate) const TENKI_PROXY_WHITELIST_FILE_ENV: &str = "BOTTOM_UP_TENKI_PROXY_WHITELIST_FILE";
@@ -149,7 +149,7 @@ pub(crate) fn read_tenki_secret_file(env_var: &str) -> Result<String> {
 /// How a session authenticates to Tenki's API. `Direct` is today's original
 /// behavior (this process holds the real key). `Proxied` is the new mode: no
 /// real Tenki key held locally at all - every call is signed with this
-/// node's own iroh identity and sent to another chassis instance's
+/// chassis's own iroh identity and sent to another chassis's
 /// /tenki-proxy/<method> route, which holds the real key and forwards on
 /// this caller's behalf once it verifies the signature and whitelist.
 pub(crate) enum TenkiAuth {
@@ -172,7 +172,7 @@ pub(crate) struct TenkiConfig {
 }
 
 /// `endpoint` supplies the iroh identity used to sign proxied requests -
-/// this node always has one regardless of whether it holds any Tenki
+/// this chassis always has one regardless of whether it holds any Tenki
 /// secret at all, which is exactly what makes proxied mode possible without
 /// a new credential to provision.
 pub(crate) fn load_tenki_config(endpoint: &Endpoint) -> Result<TenkiConfig> {
@@ -418,7 +418,7 @@ pub(crate) fn verify_tenki_proxy_request(
 
 /// Serves `POST /tenki-proxy/<method>` - the resource-server half of the
 /// Tenki-proxy design (see `TENKI_PROXY_URL_ENV`). Only useful on whichever
-/// node actually holds the real Tenki key (today, that would be
+/// chassis actually holds the real Tenki key (today, that would be
 /// nobody.news once reconfigured; the route itself has no hardcoded
 /// awareness of which host it's running on, it just naturally does nothing
 /// useful anywhere `load_tenki_config` resolves to `TenkiAuth::Proxied`
@@ -448,7 +448,7 @@ pub(crate) async fn handle_tenki_proxy_request(
 
     let config = load_tenki_config(endpoint)?;
     let TenkiAuth::Direct { api_key } = &config.auth else {
-        anyhow::bail!("this node is itself in proxied mode - it has no real Tenki key to forward with");
+        anyhow::bail!("this chassis is itself in proxied mode - it has no real Tenki key to forward with");
     };
     let caller = verify_tenki_proxy_request(&envelope, method, &whitelist)?;
     println!("{} tenki proxy: forwarding {method} for {caller}", unix_now_ms());
@@ -473,7 +473,7 @@ pub(crate) async fn handle_tenki_proxy_request(
     serde_json::to_vec(&result).context("encoding tenki proxy response")
 }
 
-/// Serves `GET /create-app/whitelist-status` - lets a node (and the
+/// Serves `GET /create-app/whitelist-status` - lets a chassis (and the
 /// create-app page's own JS) find out whether it's currently able to use
 /// create-app at all: `mode` is `"direct"` (holds its own real Tenki key,
 /// no whitelist question applies), `"proxied"` (relies on another chassis
@@ -481,7 +481,7 @@ pub(crate) async fn handle_tenki_proxy_request(
 /// `null` if the proxy couldn't be reached to ask), or `"disabled"` (no
 /// Tenki config at all). Deliberately does not go through
 /// `load_tenki_config` - that requires an Anthropic key file too, which has
-/// nothing to do with whether this node can reach the proxy at all and
+/// nothing to do with whether this chassis can reach the proxy at all and
 /// would make the status check fail for an unrelated reason.
 pub(crate) async fn handle_whitelist_status_request(endpoint: &Endpoint) -> Result<Vec<u8>> {
     let endpoint_id = endpoint.id();

@@ -65,7 +65,7 @@ pub(crate) fn resolve_listen_address(
 
 /// Refuses a listen address that resolves to anything but loopback, unless
 /// `allow_non_loopback` (from `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN`) says a
-/// proxy or firewall is in front. Write access belongs to the node, not the
+/// proxy or firewall is in front. Write access belongs to the chassis, not the
 /// caller, so a chassis reachable from the network hands every write
 /// capability it holds to whoever connects.
 ///
@@ -447,9 +447,9 @@ pub(crate) async fn handle_empty_host_request(
     }
 
     // Lets a caller (install-chassis.sh, chiefly) discover which root
-    // document THIS node actually joined, over HTTP, instead of reaching
+    // document THIS chassis actually joined, over HTTP, instead of reaching
     // onto its filesystem for `.iroh-root-namespace` - the only way to make
-    // "fetch a root ticket from some other node" genuinely host-
+    // "fetch a root ticket from some other chassis" genuinely host-
     // independent rather than assuming a shared local disk.
     if (method == "GET" || method == "HEAD") && path == "/root-namespace" {
         let body = serde_json::to_vec(&serde_json::json!({
@@ -485,7 +485,7 @@ pub(crate) async fn handle_empty_host_request(
 
     // Resource-server half of the Tenki-proxy design (see
     // `TENKI_PROXY_URL_ENV` in src/tenki.rs): only ever does anything useful
-    // on whichever node holds the real Tenki key and a configured
+    // on whichever chassis holds the real Tenki key and a configured
     // whitelist file - everywhere else this 400s the same way create-app
     // itself does when unconfigured, no special-casing by hostname needed.
     if method == "POST" && path.starts_with("/tenki-proxy/") {
@@ -580,7 +580,7 @@ pub(crate) async fn handle_empty_host_request(
 
     // Generic payment-acceptance component for the app creator (see the
     // "Generic payment-acceptance component" block above /create-app's
-    // page) - available on every node, unlike /create-app itself, since
+    // page) - available on every chassis, unlike /create-app itself, since
     // any generated app anywhere can embed payment-widget.js and pay to its
     // own wallet. Bare top-level paths, not under any /documents/<ns>/ or
     // /<name>/ prefix, so a generated app's own pathPrefix()-relative fetch

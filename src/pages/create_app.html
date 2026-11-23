@@ -34,7 +34,7 @@
   <iframe id="preview" hidden></iframe>
 </div>
 <script>
-// This page is served unchanged regardless of which node or reverse-
+// This page is served unchanged regardless of which chassis or reverse-
 // proxy prefix loaded it (e.g. nobody.news fronts chassis at /apps/...),
 // so a hardcoded absolute path like '/create-app' silently breaks under
 // any such prefix - exactly the bug that already broke chat's Send button
@@ -57,7 +57,7 @@ function pathPrefix() {
     const el = document.getElementById('whitelist-status');
     if (j.mode === 'disabled') {
       el.hidden = false;
-      el.textContent = j.message || 'App creation is not configured on this node.';
+      el.textContent = j.message || 'App creation is not configured on this chassis.';
       document.getElementById('form').hidden = true;
     } else if (j.mode === 'proxied' && j.whitelisted === false) {
       el.hidden = false;

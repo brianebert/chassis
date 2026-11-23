@@ -1,6 +1,6 @@
 # Payments and the chassis wallet
 
-How an app on chassis charges for something, and how the node's own
+How an app on chassis charges for something, and how the chassis's own
 wallet pays. The examples use the helpers defined in
 [API.md's URLs section](API.md#urls) (`apiUrl`, `fetchJson`).
 
@@ -11,7 +11,7 @@ itself trusts (the same model as `app.collection`). No terminal needed:
 visit `pricing` on the app itself (`/<name>/pricing`,
 `/documents/<namespace>/pricing`, or `/pricing` on its own origin) for a
 small form that does the same `blob` + `doc/pricing/<item-id>` writes as
-below. It's served wherever this node holds the app's write ticket, and
+below. It's served wherever this chassis holds the app's write ticket, and
 read-only otherwise. The script equivalent:
 
 ```js
@@ -75,20 +75,20 @@ It returns a receipt:
 `{verified: true, chain: "stellar", network: "stellar-testnet", destination, asset: "USDC", amount_usd, tx_hash, receipt, receipt_message, receipt_signer}`.
 `receipt` is a hex ed25519 signature over `receipt_message`
 (`payment-receipt|stellar:<tx_hash>|<unix nanos>`) by `receipt_signer`,
-the node's endpoint id, which is its ed25519 public key. Anyone can check
+the chassis's endpoint id, which is its ed25519 public key. Anyone can check
 it.
 
 A transaction that doesn't pay enough, pays someone else or failed gets
-an error instead. So does one this node has already redeemed, and one
+an error instead. So does one this chassis has already redeemed, and one
 applied more than 10 minutes before it was submitted here: Horizon
 answers a resubmitted transaction with its original success, so without
 that limit an old payment could be credited again.
 
 **Limits in this version:**
 
-- **Each node keeps its own record.** A node remembers every
+- **Each chassis keeps its own record.** A chassis remembers every
   transaction it has redeemed, across restarts (`redeemed-payments.txt`
-  in `DATA_DIR`). Two different nodes holding the same app don't share
+  in `DATA_DIR`). Two different chassis holding the same app don't share
   that record, so within the 10-minute window the payer could redeem one
   payment once on each. Only the holder of the signed envelope can.
 - An app has no server of its own: a successful verification tells the
@@ -98,7 +98,7 @@ that limit an old payment could be credited again.
 
 ## The chassis wallet
 
-Instead of a browser extension, an app can ask the node's own wallet to
+Instead of a browser extension, an app can ask the chassis's own wallet to
 pay one of its `pricing/<item-id>` entries: `POST /wallet/pay/<item-id>`
 from the app's own origin. Then open the returned `approve_url` in a
 popup (synchronously in the click handler, for Safari) and poll
@@ -131,7 +131,7 @@ active behind a reverse proxy.
 
 ## Routes
 
-On the node's bare origin:
+On the chassis's bare origin:
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -151,4 +151,4 @@ Namespace-scoped, mounted like the routes in
 | GET | `wallet/available` | Whether the chassis wallet can pay for this app: `{available, wallet_origin?}`. Answers only on the app's own origin (per-app origins on) |
 | POST | `wallet/pay/<item-id>` | Ask the chassis wallet to pay this app's own `pricing/<item-id>` (Stellar destination required). Must carry the app's own `Origin`. Returns `{request_id, approve_url, status_path}`; the user approves at `approve_url` |
 | GET | `wallet/requests/<id>` | That pay request's state: `pending`, `processing`, `paid` (with `receipt`, same shape as `payment/verify`), `rejected` or `failed` (with `error`) |
-| GET/HEAD | `pricing` | Form for setting `pricing/<item-id>` - the same `blob` + `doc` writes as above, served regardless of write access (read-only message if this node lacks it) |
+| GET/HEAD | `pricing` | Form for setting `pricing/<item-id>` - the same `blob` + `doc` writes as above, served regardless of write access (read-only message if this chassis lacks it) |

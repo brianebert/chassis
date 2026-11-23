@@ -13,7 +13,7 @@ as files move.
 
 Read this first. Several things that look like holes are deliberate.
 
-1. **Write access belongs to the node, not the caller.** A document is
+1. **Write access belongs to the chassis, not the caller.** A document is
    writable through a chassis if that chassis holds the document's write
    capability. There is no API key, login or auth header: anything that
    can reach a chassis's HTTP port can use every write capability it
@@ -23,7 +23,7 @@ Read this first. Several things that look like holes are deliberate.
    narrows who can call; it doesn't make every caller trustworthy. The
    security boundary is this machine plus the browser-origin controls
    under Done (per-app origins, `Origin` checks on POSTs) - any local
-   process can still use every capability the node holds. chassis refuses
+   process can still use every capability the chassis holds. chassis refuses
    to start on any other address unless
    `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` says a proxy or firewall is in
    front (see Done).
@@ -47,10 +47,10 @@ Read this first. Several things that look like holes are deliberate.
      own* namespace for a name, not that the name is theirs. Two
      publishers claiming the same `apps/<name>` race under iroh-docs'
      last-writer-wins (Data integrity #7), so a root writer can point a
-     popular name at their own app. Whether nodes that already imported
+     popular name at their own app. Whether chassis that already imported
      the old namespace follow the change has not been tested.
    - **Junk and spoofed presence.** A root writer can add arbitrary keys,
-     or fake `presence/` entries that make nodes dial addresses that don't
+     or fake `presence/` entries that make chassis dial addresses that don't
      answer. Nothing caps the root document's size.
    - **Revocation.** Write capabilities can't be revoked in iroh-docs; the
      only remedy for abuse is rotating to a new root namespace and
@@ -60,9 +60,9 @@ Read this first. Several things that look like holes are deliberate.
    write ticket can write it, from anywhere, forever (see 2). Never paste
    one where it could be shared, and rotate the namespace if one leaks.
 
-4. **The relay key in the installer is shared and public.** Fleet nodes
+4. **The relay key in the installer is shared and public.** Fleet chassis
    connect through an authenticated iroh-services relay, and the installer
-   includes the key so a new node can reach the fleet. Anyone can use that
+   includes the key so a new chassis can reach the fleet. Anyone can use that
    relay with it; the cost of abuse falls on the relay's account.
 
 ## Done
@@ -118,7 +118,7 @@ Read this first. Several things that look like holes are deliberate.
   binary, so it caught a corrupt download but not a tampered release.
   An install still on v7 or earlier runs its old updater for that one
   update, so the move to the first signed release is not checked.
-- **Payments are redeemed once per node, and receipts can be checked.**
+- **Payments are redeemed once per chassis, and receipts can be checked.**
   Payments are Stellar only: EVM payments, whose only proof was a public
   transaction hash anyone could redeem, were removed. Every redeemed
   transaction hash is appended to `redeemed-payments.txt` in `DATA_DIR`
@@ -127,7 +127,7 @@ Read this first. Several things that look like holes are deliberate.
   and `verify_stellar_payment` refuses a transaction applied more than
   `PAYMENT_MAX_AGE` before it is submitted. Receipts now carry the signed
   message and the signer's endpoint id. Tested live on testnet: a replay
-  was refused in the same process, after a restart, and on a fresh node
+  was refused in the same process, after a restart, and on a fresh chassis
   once the payment was over 10 minutes old. Tests:
   `payments::redemption_tests`.
 - **Non-loopback listening needs an explicit override.** At startup
@@ -139,7 +139,7 @@ Read this first. Several things that look like holes are deliberate.
   addresses. The host then binds exactly the validated addresses (all of
   them: `localhost` gets both 127.0.0.1 and ::1), never the name, so DNS
   can't hand the bind a different answer than the check saw. This is a
-  guard, not authentication: with the override set, the node is still
+  guard, not authentication: with the override set, the chassis is still
   open to whoever reaches it, over plain HTTP (Open #2 covers adding a
   token). Tests: `host::tests`.
 
@@ -157,7 +157,7 @@ Most important first.
 
 2. **No caller authentication when deliberately exposed.** With
    `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1`, every write capability on the
-   node is open to whoever reaches the port, in cleartext. Public nodes
+   chassis is open to whoever reaches the port, in cleartext. Public chassis
    today sit behind a TLS reverse proxy that limits which paths it
    forwards. Fix: a bearer-token check on mutating routes whenever the
    override is set.
@@ -177,29 +177,29 @@ Most important first.
    document, and no defence against `apps/<name>` takeover beyond
    last-writer-wins.
 
-6. **One payment can be credited once per node, within 10 minutes.**
+6. **One payment can be credited once per chassis, within 10 minutes.**
    Horizon answers a resubmitted transaction with its original success
    (confirmed live), so a signed envelope "verifies" again wherever it is
-   resubmitted. Each node refuses one it has already redeemed (see Done)
+   resubmitted. Each chassis refuses one it has already redeemed (see Done)
    and any transaction applied more than `PAYMENT_MAX_AGE` (10 minutes)
-   earlier, but two nodes don't share their records: inside that window
+   earlier, but two chassis don't share their records: inside that window
    the holder of the envelope, normally the payer, can redeem it once on
    each. That matters most for `/create-app`, where it would start a
-   second paid sandbox on a second create-app node. Fix, if it matters:
-   bind each payment to one node, e.g. a memo naming the node's endpoint
+   second paid sandbox on a second create-app chassis. Fix, if it matters:
+   bind each payment to one chassis, e.g. a memo naming the chassis's endpoint
    id, which `payment-widget.js` would have to set.
 
 ## Data integrity
 
 7. **Lost updates between writers.** Changing an app is: read the current
    collection, `POST /collection` with `base`, then set `app.collection`.
-   There is no compare-and-swap, so two writers (two tabs, or two nodes
+   There is no compare-and-swap, so two writers (two tabs, or two chassis
    holding the same write capability) can start from the same base, and
    the second write silently drops the first's change. The same
    last-writer-wins rule decides `apps/<name>` races in the root document.
    Options, cheapest first:
-   - **One writer per document.** Keep each write capability on one node;
-     an in-process mutex then fully fixes the same-node case.
+   - **One writer per document.** Keep each write capability on one chassis;
+     an in-process mutex then fully fixes the same-chassis case.
    - **A lease in the document itself** (owner, fencing token, expiry).
      Narrows the window but can't close it, since iroh-docs has no atomic
      compare-and-swap, and it adds latency to every write.

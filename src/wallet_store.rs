@@ -25,7 +25,7 @@ pub(crate) const WALLET_TOPUP_USDC: f64 = 10.0;
 // Friendbot for more.
 pub(crate) const WALLET_XLM_RESERVE_MARGIN: f64 = 5.0;
 // Horizon is load-balanced and can briefly fail, or 404 an account it
-// already has (a node a ledger or two behind, or just after Friendbot).
+// already has (a chassis a ledger or two behind, or just after Friendbot).
 // Treating either as "not funded" once showed a funded wallet as unfunded.
 pub(crate) const HORIZON_ATTEMPTS: u32 = 3;
 pub(crate) const HORIZON_RETRY_DELAY: Duration = Duration::from_secs(1);

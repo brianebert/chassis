@@ -259,10 +259,10 @@ pub(crate) async fn create_root_document(repo_root: &Path, store: &FsStore) -> R
         .context("sharing root write ticket")?;
     println!("root document namespace: {}", doc.id());
     println!(
-        "\nBOTTOM_UP_ROOT_TICKET (read-only; set on every node that should discover apps):\n{read_ticket}"
+        "\nBOTTOM_UP_ROOT_TICKET (read-only; set on every chassis that should discover apps):\n{read_ticket}"
     );
     println!(
-        "\nroot write ticket (liberal write access by design; use THIS as BOTTOM_UP_ROOT_TICKET on any node that should be able to POST /apps):\n{write_ticket}"
+        "\nroot write ticket (liberal write access by design; use THIS as BOTTOM_UP_ROOT_TICKET on any chassis that should be able to POST /apps):\n{write_ticket}"
     );
     println!(
         "\nNote: publishing proves possession of an app's own namespace, not exclusive ownership of a name - two publishers racing on the same apps/<name> key is an accepted, unresolved race (see HARDENING.md #8)."
@@ -480,7 +480,7 @@ pub(crate) async fn hydrate_doc_index_ticket_into(
     // never has either key, by construction (handle_create_topic always
     // starts one empty), so probing for them can only ever time out its
     // full ~4.5s budget rather than resolve early. That was the entire cost
-    // of a topic's first-ever open on a given node: ~9s of confirming an
+    // of a topic's first-ever open on a given chassis: ~9s of confirming an
     // answer that was already certain before the ticket was even parsed.
     let has_app_collection =
         !skip_shape_detection && key_exists_soon(&doc, "app.collection").await?;

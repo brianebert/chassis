@@ -31,7 +31,7 @@ pub(crate) async fn read_self_declared_name(store: &FsStore, doc: &iroh_docs::ap
 /// Writes a doc's self-declared `APP_NAME_KEY` entry. Called exactly once,
 /// right after a brand-new document is created (`handle_doc_request`'s
 /// no-ticket branch) - never on import or rename, so two write-capable
-/// nodes calling the same doc different local names can't make this
+/// chassis calling the same doc different local names can't make this
 /// value flap. Failure is logged, not propagated - this is a nice-to-have
 /// default for future importers, not something the create itself should
 /// fail over.
@@ -62,7 +62,7 @@ pub(crate) async fn write_self_declared_name(docs: &Docs, doc: &iroh_docs::api::
 /// `spawn_topics_watch_once` takes over and keeps the namespace
 /// permanently synced from here on, watching its `TOPICS_KEY_PREFIX` for
 /// child documents - the same promise `BOTTOM_UP_WATCH_TOPICS`'s hardcoded,
-/// manually-kept-in-sync-across-every-node namespace list used to make,
+/// manually-kept-in-sync-across-every-chassis namespace list used to make,
 /// now discovered automatically from the app's own content instead.
 ///
 /// Deliberately does not attempt to bound how many topics stay
@@ -73,7 +73,7 @@ pub(crate) async fn write_self_declared_name(docs: &Docs, doc: &iroh_docs::api::
 /// less. A hard "only one synced at a time" cap was considered and
 /// rejected: it would tear down a still-open topic the moment a second one
 /// is opened (in another tab, or by another user hitting this same
-/// node), and would thrash on every switch between two topics someone
+/// chassis), and would thrash on every switch between two topics someone
 /// is legitimately going back and forth between - a real regression with
 /// no resource saving beyond what the idle timeout already provides.
 pub(crate) async fn check_topics_watch_marker(
@@ -163,7 +163,7 @@ pub(crate) fn check_doc_create_rate_limit() -> bool {
 /// known - the same job `/import` used to do. Without `ticket`: mints a
 /// brand-new empty document and registers it under `name` - what
 /// `/document/<name>` used to do. Both paths converge immediately after:
-/// validate/reserve the name, record it in this node's own `ProviderInfo`,
+/// validate/reserve the name, record it in this chassis's own `ProviderInfo`,
 /// spawn its live-sync task, and respond with what was resolved or minted.
 /// Parameters are read from the query string, not the body - this is purely
 /// a control-plane action with no document content of its own to upload.
@@ -255,7 +255,7 @@ pub(crate) async fn handle_doc_request(
             (namespace, ticket, write_ticket, skip_shape_detection)
         } else if let Some(raw_secret) = query_value(query, "secret") {
             // Joins a document purely from its raw write secret - no
-            // ticket, no stored node-address list at all. This is the
+            // ticket, no stored address list at all. This is the
             // join-side counterpart to PrivateChatTopicPointer: a generated
             // app reads {namespace, secret} back out of its own document
             // and hands the raw secret here to get back an ordinary
@@ -275,7 +275,7 @@ pub(crate) async fn handle_doc_request(
             let namespace_id = secret.id();
             // Always (re-)import with the write capability, even if this
             // namespace is already locally known - confirmed live this
-            // matters, not just defensive: a node that already discovered
+            // matters, not just defensive: a chassis that already discovered
             // this namespace read-only via apps/ (ordinary fleet-wide
             // discovery, unrelated to this feature) stays stuck on
             // "Replica allows read access only" forever if opening it is
@@ -558,7 +558,7 @@ pub(crate) fn error_status(error: &anyhow::Error) -> &'static str {
 
 /// Deletes the current entry at `key`, but only if it was written by
 /// `author` (this process's own `docs.author_default()`) - "same signer
-/// must delete", enforced at node-process granularity since that's the
+/// must delete", enforced at chassis-process granularity since that's the
 /// only identity bottom_up has today (one persistent default author per
 /// DATA_DIR, not per HTTP caller). A key with no current entry is treated
 /// as already-gone (idempotent no-op: `Ok(false)`, no `doc.del` call) -

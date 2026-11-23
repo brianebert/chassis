@@ -51,7 +51,7 @@ pub(crate) struct NamespaceDirectoryEntry {
 
 /// The pointer shape stored under `PRIVATE_CHAT_TOPIC_KEY` - deliberately
 /// the namespace's raw write secret, not a `NamespaceDirectoryEntry`'s
-/// ticket (which also bundles a list of specific node addresses frozen at
+/// ticket (which also bundles a list of specific chassis addresses frozen at
 /// mint time). A direct-dial address goes stale quickly - this project has
 /// hit that exact staleness repeatedly (`administration`'s own
 /// self-referential ticket, `crosstest`/`general`'s frozen provider list -
@@ -128,9 +128,9 @@ pub(crate) async fn mint_private_chat_topic(
 
 /// An entry under the shared `administration` topic's own `requests/`
 /// prefix - see "Give the app-creator a way to request a topic" in the
-/// chat write-ticket reform plan. Written by any node that can reach
-/// `administration` (every node, by design - see the doc comment on
-/// `request_chat_topic_registration`); consumed only by whichever node
+/// chat write-ticket reform plan. Written by any chassis that can reach
+/// `administration` (every chassis, by design - see the doc comment on
+/// `request_chat_topic_registration`); consumed only by whichever chassis
 /// holds chat's real master ticket (`handle_administration_request`).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct AdministrationTopicRequest {
@@ -368,13 +368,13 @@ pub(crate) async fn handle_directory_entry(
         .map(|ticket| matches!(ticket.capability, Capability::Write(_)))
         .unwrap_or(false);
     // Seed the stored ticket with the directory's own known-reachable peers,
-    // in addition to whatever nodes the topic's own ticket embeds. A ticket
+    // in addition to whatever chassis the topic's own ticket embeds. A ticket
     // is only as fresh as whoever originally shared it - if that peer has
     // since gone offline, its addresses are dead weight, but any peer we
     // already know serves the directory itself is a reasonable bet to also
     // have this specific topic (exactly the case where one process watches
     // topics/ and mirrors everything it finds), so it's worth trying
-    // alongside the ticket's own nodes rather than only those. Stored here
+    // alongside the ticket's own chassis rather than only those. Stored here
     // (not just used for an immediate spawn) since navigate-triggered sync
     // means this ticket may not actually be dialed until a later local
     // request reactivates it - see `ensure_namespace_syncing`.
@@ -407,7 +407,7 @@ pub(crate) async fn handle_directory_entry(
     });
     // No eager spawn here - navigate-triggered sync only starts this namespace's
     // live-sync task once a local request scoped to it arrives, via
-    // `ensure_namespace_syncing`. A peer syncing *through* this node
+    // `ensure_namespace_syncing`. A peer syncing *through* this chassis
     // before that happens is handled by the vendor-patched `iroh-docs`
     // lazy-reactivate accept path instead (see vendor/README-patch.md).
 }
@@ -524,7 +524,7 @@ pub(crate) async fn run_apps_directory_watch_once(
     root_namespace: iroh_docs::NamespaceId,
     root_ticket: Option<String>,
 ) -> Result<()> {
-    // With a ticket: parse+import as always. Without one (this node
+    // With a ticket: parse+import as always. Without one (this chassis
     // rejoined the root document from a persisted namespace id instead -
     // see `join_root_document`), the document is already local from a
     // past import, so just reopen it by id - no ticket needed to recover
@@ -591,10 +591,10 @@ pub(crate) async fn run_apps_directory_watch_once(
         .context("subscribing to apps directory doc")?;
     // Belt-and-suspenders against `doc.subscribe()` silently missing a live
     // event - confirmed to actually happen (2026-09-19: apps/hi.boo synced
-    // into the root document's local replica on two other nodes, visible
+    // into the root document's local replica on two other chassis, visible
     // to a direct get_many, but neither one's live event stream ever
     // delivered the InsertRemote for it, so ProviderInfo/the landing page
-    // never saw it, on both nodes, indefinitely). Rather than one more
+    // never saw it, on both chassis, indefinitely). Rather than one more
     // instance of the sleep/wake/gossip-neighbor class of bug already
     // tracked elsewhere, just re-run the same query this task already does
     // at startup on a short timer - cheap (a local read of a doc that's
@@ -709,14 +709,14 @@ pub(crate) async fn handle_apps_directory_entry(
             return;
         };
         // Demoting to "Imported" on unpublish should only happen on the
-        // node that actually published this app (i.e. holds write
+        // chassis that actually published this app (i.e. holds write
         // access to it, checked the same way the landing page's own
-        // can_write gate does) - every other node only ever knew about
+        // can_write gate does) - every other chassis only ever knew about
         // this namespace because it discovered the apps/ entry, never
         // because anyone there deliberately imported it, so it should
-        // disappear from that node's landing page entirely instead of
+        // disappear from that chassis's landing page entirely instead of
         // silently reappearing under Imported. Confirmed requirement
-        // 2026-09-19: an app must not auto-propagate into other nodes'
+        // 2026-09-19: an app must not auto-propagate into other chassis'
         // Imported lists just by having been published at some point.
         let is_origin = provider_snapshot(provider)
             .doc_namespace
@@ -758,13 +758,13 @@ pub(crate) async fn handle_apps_directory_entry(
         }
     }
     // directory_provider_ids is a one-time snapshot of the root ticket's
-    // nodes, captured when this watcher started - it never includes a
-    // node that joined or started publishing later. Widen with every
+    // chassis, captured when this watcher started - it never includes a
+    // chassis that joined or started publishing later. Widen with every
     // presence-known peer at fetch time, same fix as is_published_app's
     // identical self-referential/stale-provider gap: confirmed live
     // 2026-10-03 that this was silently dropping newly published apps
-    // (apps/fun) from every other node's Apps list forever, since the
-    // publishing node's own id was never in the frozen snapshot.
+    // (apps/fun) from every other chassis's Apps list forever, since the
+    // publishing chassis's own id was never in the frozen snapshot.
     let presence_ids: Vec<_> = presence_peers
         .read()
         .expect("presence peers lock poisoned")
@@ -851,8 +851,8 @@ pub(crate) async fn handle_apps_directory_entry(
     seen.insert(key.clone(), (hash, discovered.namespace.clone()));
     println!("apps directory: discovered {} at {key:?}", discovered.namespace);
     let name = key_name;
-    // Never clobber a write ticket this node already holds for this
-    // namespace: a node that both publishes an app and watches apps/
+    // Never clobber a write ticket this chassis already holds for this
+    // namespace: a chassis that both publishes an app and watches apps/
     // would otherwise downgrade its own write access to read-only the
     // moment it observes its own published (necessarily write-ticket-free)
     // entry.
@@ -881,7 +881,7 @@ pub(crate) async fn handle_apps_directory_entry(
     // different from any other locally-known-but-idle document and gets
     // reclaimed by the normal idle sweep; if present, `spawn_topics_watch_once`
     // takes over and keeps this namespace permanently synced from here on -
-    // the same promise `BOTTOM_UP_WATCH_TOPICS`'s hardcoded per-node list
+    // the same promise `BOTTOM_UP_WATCH_TOPICS`'s hardcoded per-chassis list
     // used to make, now discovered automatically instead.
     tokio::spawn(check_topics_watch_marker(
         store.clone(),

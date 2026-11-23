@@ -58,9 +58,9 @@ pub(crate) async fn start_iroh_services_client(
     Ok(Some(client))
 }
 
-/// Binds this node's Iroh endpoint. When iroh_api_key.txt is present,
+/// Binds this chassis's Iroh endpoint. When iroh_api_key.txt is present,
 /// uses an iroh-services relay preset - the same persisted endpoint_secret
-/// carried over explicitly (so this node's EndpointId never changes),
+/// carried over explicitly (so this chassis's EndpointId never changes),
 /// plus an authenticated relay and a ready-made telemetry client sharing
 /// the preset's own api_secret. Falls back to the plain N0 preset with no
 /// telemetry when the key file is absent - exactly as optional as
@@ -165,7 +165,7 @@ pub(crate) async fn start_services_preset_client(
 /// protocol handler so the platform can actually dial back in to ask for
 /// one. Reuses the already-built telemetry client rather than starting a
 /// second one - a no-op (returns Ok(()) immediately) when telemetry isn't
-/// configured for this node, matching every other iroh-services piece's
+/// configured for this chassis, matching every other iroh-services piece's
 /// optionality.
 pub(crate) async fn setup_net_diagnostics(services: Option<&IrohServicesHandle>) -> Result<()> {
     let Some((client, preset)) = services else {

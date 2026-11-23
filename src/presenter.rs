@@ -133,12 +133,12 @@ pub(crate) async fn app_collection_entry(
     name: &str,
 ) -> Result<(&'static str, &'static str, Vec<u8>)> {
     ensure_local(store, endpoint, provider_ids, app_hash).await?;
-    // Not load_collection: that's a purely local read, and on a node
+    // Not load_collection: that's a purely local read, and on a chassis
     // that hasn't fetched this app's content before, the collection's
     // metadata blob (referenced by app_hash's hash sequence but not fetched
     // by the ensure_local call above, which only ensures app_hash itself)
     // may not be local yet - confirmed live 2026-09-19 as a real "loading
-    // app collection" 500 on a node's first visit to a just-discovered
+    // app collection" 500 on a chassis's first visit to a just-discovered
     // app. load_downloaded_collection explicitly fetches the metadata blob
     // first, matching hydrate_app_collection_hash's already-working pattern.
     let downloader = store.downloader(endpoint);

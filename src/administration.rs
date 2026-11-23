@@ -285,7 +285,7 @@ pub(crate) async fn is_published_app(
         return false; // tombstone
     }
     // apps/ entries aren't always already hydrated locally by the time this
-    // runs (confirmed live: a fresh entry from another node genuinely
+    // runs (confirmed live: a fresh entry from another chassis genuinely
     // wasn't local yet on first check) - widen the fetch candidates with
     // every presence-known peer, same fix as administration's own
     // self-referential ticket above, rather than failing closed on a
@@ -307,7 +307,7 @@ pub(crate) async fn is_published_app(
 /// Supervised, auto-restarting watcher for the `administration` topic's
 /// `requests/` prefix - the consuming half of "Give the app-creator a way
 /// to request a topic." Only useful - and only spawned, see
-/// `maybe_spawn_administration_watcher` - on whichever node actually
+/// `maybe_spawn_administration_watcher` - on whichever chassis actually
 /// holds chat's real write ticket; elsewhere every write here would simply
 /// fail.
 pub(crate) async fn supervise_administration_requests(
@@ -358,15 +358,15 @@ pub(crate) async fn run_administration_requests_watch_once(
     chat_namespace: iroh_docs::NamespaceId,
 ) -> Result<()> {
     let ticket = DocTicket::from_str(admin_ticket).context("parsing administration doc ticket")?;
-    // `administration`'s own ticket is self-authored by the admin node
-    // (it minted this document itself), so its node list is just its own
+    // `administration`'s own ticket is self-authored by the admin chassis
+    // (it minted this document itself), so its chassis list is just its own
     // address - of no help fetching a request's *content*, which was
-    // written by some *other* node. Widen the blob-fetch candidate list
+    // written by some *other* chassis. Widen the blob-fetch candidate list
     // with every presence-known peer (this is a small, closed fleet - any
-    // node might hold it) rather than relying on the ticket's own,
+    // chassis might hold it) rather than relying on the ticket's own,
     // self-referential list the way `ensure_local` normally would -
     // confirmed live this was necessary, not just defensive (the ticket-
-    // only list genuinely failed to fetch a real cross-node request).
+    // only list genuinely failed to fetch a real cross-chassis request).
     let provider_ids: Vec<_> = ticket
         .nodes
         .iter()
@@ -527,10 +527,10 @@ pub(crate) async fn handle_administration_request(
         seen.insert(key.clone(), hash);
         return; // tombstone
     }
-    // The node that wrote this entry may not yet be a presence candidate
+    // The chassis that wrote this entry may not yet be a presence candidate
     // at the exact moment its own event fires - confirmed live, a real,
     // not-hypothetical timing race (first attempt failed with "no remote
-    // providers known" against a request from a node this one was
+    // providers known" against a request from a chassis this one was
     // already gossip-connected to moments later). A bounded retry, not a
     // restart, is the right fix - this entry's own `seen` state is never
     // marked on failure (see above), so without this it would otherwise
@@ -731,9 +731,9 @@ pub(crate) async fn handle_administration_removal(
     }
 }
 
-/// Spawns `supervise_administration_requests` iff this node actually
+/// Spawns `supervise_administration_requests` iff this chassis actually
 /// holds chat's real write ticket locally - checked once, at startup. On
-/// every other node this is a harmless no-op: every write the watcher
+/// every other chassis this is a harmless no-op: every write the watcher
 /// would attempt requires that same write ticket, so there'd be nothing
 /// useful for it to do there anyway.
 pub(crate) async fn maybe_spawn_administration_watcher(
@@ -762,7 +762,7 @@ pub(crate) async fn maybe_spawn_administration_watcher(
     };
     let Ok(admin_entry) = latest_doc_entry(&chat_doc, "topics/administration").await else {
         eprintln!(
-            "this node holds chat's write ticket but 'administration' isn't registered yet - \
+            "this chassis holds chat's write ticket but 'administration' isn't registered yet - \
              administration-requests watcher not started"
         );
         return;

@@ -19,7 +19,7 @@
 </style>
 <h1>Set pricing</h1>
 <p class="subtext">Writes a <code>pricing/&lt;item id&gt;</code> entry directly on this app's own document - the same thing the curl commands in API.md do, without a terminal. Re-submitting the same item id overwrites its price/destination.</p>
-<div id="readonly" hidden>This node doesn't hold write access to this app - pricing can only be set from wherever the app was created or imported with its write ticket.</div>
+<div id="readonly" hidden>This chassis doesn't hold write access to this app - pricing can only be set from wherever the app was created or imported with its write ticket.</div>
 <div id="drafts" hidden></div>
 <div id="existing"></div>
 <form id="form" hidden>
@@ -40,7 +40,7 @@
 // /documents/<namespace>/... URL, the mount root is 'documents' PLUS the
 // namespace segment (two segments, not zero) - slicing to just docsIndex
 // drops the namespace entirely, silently routing every call to this
-// node's bare root instead of the right document. The /<name>/... form
+// chassis's bare root instead of the right document. The /<name>/... form
 // was already correct (one segment short of its own URL, hence -1).
 // Confirmed live: this page's own /ticket check 404'd 100% of the time
 // under /documents/, not intermittently - never a timing issue.
@@ -70,11 +70,11 @@ function fillForm(entry) {
   document.getElementById('stellar').value = (entry.destination || {}).stellar || '';
 }
 
-// A namespace this node only just created (e.g. a create-app session
+// A namespace this chassis only just created (e.g. a create-app session
 // that published moments ago) can transiently 404/error for a short
 // window before it's fully settled here - the same pattern documented
 // for Tenki's own preview URLs elsewhere in this codebase. Retry a
-// handful of times before concluding this node genuinely doesn't have
+// handful of times before concluding this chassis genuinely doesn't have
 // write access, rather than failing on the very first attempt.
 async function fetchJsonWithRetry(url, attempts, delayMs) {
   for (let i = 0; i < attempts; i++) {

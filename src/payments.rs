@@ -124,7 +124,7 @@ pub(crate) const REDEEMED_PAYMENTS_FILE: &str = "redeemed-payments.txt";
 const DURABLE_PAYMENT_PREFIX: &str = "stellar:";
 static REDEEMED_PAYMENTS_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-/// Called once at startup: loads every payment this node has ever redeemed
+/// Called once at startup: loads every payment this chassis has ever redeemed
 /// from DATA_DIR, and makes later claims append to the same file.
 pub(crate) fn load_redeemed_payments(data_dir: &Path) -> Result<usize> {
     let path = data_dir.join(REDEEMED_PAYMENTS_FILE);
@@ -165,7 +165,7 @@ fn append_redeemed_payment(path: &Path, context: &str) -> Result<()> {
 /// payer's page submits its signed envelope for verification at once, and
 /// chassis submits it to Horizon itself, so a genuine payment is seconds
 /// old. Horizon answers a resubmitted envelope with the original success,
-/// so without this an old payment could be redeemed again on any node that
+/// so without this an old payment could be redeemed again on any chassis that
 /// hasn't seen it; this narrows that to a few minutes.
 pub(crate) const PAYMENT_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
@@ -599,7 +599,7 @@ pub(crate) struct PaymentReceiptResponse {
     pub(crate) receipt: String,
     /// `payment-receipt|stellar:<tx hash>|<unix nanos>`.
     pub(crate) receipt_message: String,
-    /// The signing node's endpoint id: its ed25519 public key, hex.
+    /// The signing chassis's endpoint id: its ed25519 public key, hex.
     pub(crate) receipt_signer: String,
 }
 

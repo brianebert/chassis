@@ -700,14 +700,14 @@ pub(crate) async fn run_create_app_session_inner(
         .context("getting default author")?;
     set_collection_hash(store, &app_doc, author, "app.collection", app_hash).await?;
     // Set unconditionally, same posture as ProviderInfo persistence: it's
-    // free for an app that never creates a topic (other nodes just find
+    // free for an app that never creates a topic (other chassis just find
     // an empty topics/ prefix once, per TOPICS_WATCH_KEY's own discovery
     // design), and it means CHASSIS_REFERENCE's multi-room pattern - which
     // this generated app may or may not actually use - works fleet-wide the
     // moment the user publishes, with no separate step. This only takes
     // effect once the app is published via the landing page's own Publish
     // button (apps/ directory discovery is what reads this key on other
-    // nodes); create-app itself only ever lands the result in Imported.
+    // chassis); create-app itself only ever lands the result in Imported.
     let topics_watch_hash =
         add_raw_blob(store, Bytes::from_static(b"true"), TOPICS_WATCH_KEY).await?;
     set_collection_hash(store, &app_doc, author, TOPICS_WATCH_KEY, topics_watch_hash).await?;
@@ -724,7 +724,7 @@ pub(crate) async fn run_create_app_session_inner(
 
     // NOTE: requesting a chat topic does NOT happen here - confirmed live
     // that it can't, by design: at this point the app has only ever landed
-    // in this node's own Imported state (its own document exists, but
+    // in this chassis's own Imported state (its own document exists, but
     // nothing has told the fleet's `apps/` registry about it yet - that's a
     // separate, later, user-initiated action from the landing page's own
     // Publish button). A request fired here would fail validation every

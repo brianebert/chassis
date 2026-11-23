@@ -16,7 +16,7 @@ been filed yet.
 | iroh-docs 0.101.0 | [6. Re-accept after leave](#6-iroh-docs-accept-sync-for-a-namespace-that-left) | Peers refused for a known but idle namespace |
 | iroh-docs 0.101.0 | [7. Join gossip after sync](#7-iroh-docs-tell-gossip-about-a-peer-after-a-successful-sync) | A missing path from "sync worked" to gossip |
 
-Incident dates refer to chassis's own nodes, identified by HTTP port
+Incident dates refer to the project's own running chassis, identified by HTTP port
 (4939, 4949, 4950) or by host name.
 
 ## 1. netdev: bounded Wi-Fi transmit-rate query
@@ -53,7 +53,7 @@ Confirmed via a reproduction (real `iroh::Endpoint` as the entry point,
 this one function patched with a controllable flag to simulate the hang
 instead of relying on real Wi-Fi flakiness) that an unpatched hang here can
 silently stall every timer in the entire process, not just interface
-monitoring - this is what caused the 4949 node to go completely
+monitoring - this is what caused the 4949 chassis to go completely
 unresponsive for 9+ hours on 2026-08-21/22 while still answering plain HTTP
 requests normally. Also confirmed as a side effect of this fix: because the
 isolated thread is a plain, detached `std::thread` rather than a tokio
@@ -102,7 +102,7 @@ host machine slept overnight, 4939 lost its gossip neighbors with
 each other within hours, but neither ever recovered one with 4939, despite
 dozens of app-level rejoin attempts over 7+ hours (the existing
 wall-clock-gap sleep-detection fix, `src/sleep_aware.rs`, kept firing and kept being
-silently ineffective). Restarting each affected node reset the actor's
+silently ineffective). Restarting each affected chassis reset the actor's
 peer map and always cleared it - the strongest available evidence, since
 nothing short of a fresh `Gossip` actor ever did.
 
@@ -164,7 +164,7 @@ that closes itself, permanently, after a peer's *second* disconnect on a
 given topic if nothing else has recently received a message from them -
 which is the normal case for exactly the peers most likely to need a
 successful rejoin. Confirmed directly in production logs across all three
-local nodes and nobody.news on 2026-08-30/31: each peer's first
+local chassis and nobody.news on 2026-08-30/31: each peer's first
 post-incident disconnect correctly forwarded (an earlier `RecvMessage` had
 incidentally already registered it in `conns`); every disconnect after
 that, for the rest of the process's life (~900 rejoin attempts over 9.75
@@ -212,10 +212,10 @@ periodic resync in `src/presence.rs`) already wrap every connect in an
 explicit 10-second timeout for exactly this reason; `iroh-gossip`'s own
 dialer had no equivalent.
 
-Confirmed in a real incident (2026-08-31): one node had five
+Confirmed in a real incident (2026-08-31): one chassis had five
 simultaneous dials - to every peer it knew about - never resolve for over
 an hour (no success, no failure logged), leaving it with zero gossip
-neighbors indefinitely, while sibling nodes, whose dials to the same
+neighbors indefinitely, while sibling chassis, whose dials to the same
 peers failed and retried normally within the same window, kept working
 fine. This is a different failure from #2 and #3: those are
 about a dial that *fails* having its cleanup silently dropped; this one is
@@ -252,10 +252,10 @@ based `Metrics` struct already in this file - this project doesn't enable
 `iroh-gossip`'s `"metrics"` feature (see `Cargo.toml`), so every existing
 `self.metrics.actor_tick_*.inc()` call already here is presently a no-op.
 
-Reason: a 2026-09-03 incident (node 4949 isolated from the rest of the
+Reason: a 2026-09-03 incident (chassis 4949 isolated from the rest of the
 network for hours) was a case none of #2-#4 explains. A caller's `endpoint.connect(target, GOSSIP_ALPN)`
-against the stuck node reported success - proving `iroh`'s own
-`Router`/`Endpoint::accept` path was healthy - yet the stuck node's own
+against the stuck chassis reported success - proving `iroh`'s own
+`Router`/`Endpoint::accept` path was healthy - yet the stuck chassis's own
 log never showed the `"connection established"` line `connection_loop`
 logs immediately once `event_loop`'s `local_rx` arm dequeues a
 `LocalActorMessage::HandleConnection`. That arm is the *only* place a
@@ -301,7 +301,7 @@ patched to lazily call `start_sync(namespace, vec![])` before delegating to
 
 Reason: once `Doc::leave()` has been called for a namespace, this crate
 permanently rejects any peer trying to sync that namespace through this
-node with `AbortReason::NotFound` - the accept check
+chassis with `AbortReason::NotFound` - the accept check
 (`engine/state.rs::accept_request`) is keyed purely on whether the
 namespace is present in an internal map that only `start_sync` inserts into
 and only `leave()` removes from. There is no public, cheaper way to stay
@@ -327,9 +327,9 @@ real incidents here (2026-08-14, 2026-08-21).
 
 `start_sync` is already idempotent when the namespace is syncing, and fails
 cleanly (propagated as a rejection, same as today) if the namespace was
-never persisted to this node's local store at all - so this only changes
+never persisted to this chassis's local store at all - so this only changes
 behavior for the "known locally, currently idle" case, not for namespaces
-this node has genuinely never heard of.
+this chassis has genuinely never heard of.
 
 Confirmed with a real two-node integration test added directly in
 `tests/sync.rs` (`chassis_patch_leave_then_reaccept`): node0 creates a doc,

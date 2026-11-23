@@ -201,7 +201,7 @@ pub(crate) fn ensure_namespace_syncing(
 /// worth investigating on its own, not a case worth building more machinery
 /// around here).
 ///
-/// Confirmed live (disposable node, temporarily shortened timers) that
+/// Confirmed live (disposable chassis, temporarily shortened timers) that
 /// this forced-abort fallback path does fire if a namespace goes idle while
 /// its live-sync task is still in `run_provider_live_sync_once`'s initial
 /// setup (import/start_sync/subscribe) rather than already parked in its

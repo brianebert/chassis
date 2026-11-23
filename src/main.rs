@@ -340,12 +340,12 @@ async fn serve_document_host(
 
     let endpoint_secret = load_or_create_endpoint_secret(&bottom_up_dir).await?;
     // Cloned before the secret is moved into the endpoint builder below - used
-    // after `docs` is set up to bind this node's docs author to the same
+    // after `docs` is set up to bind this chassis's docs author to the same
     // key as its EndpointId (see the author_import/author_set_default call
     // further down).
     let endpoint_secret_bytes = endpoint_secret.to_bytes();
     // Distinguished by listen address, not a fixed literal: iroh-services
-    // doesn't enforce name uniqueness server-side, so every node that had
+    // doesn't enforce name uniqueness server-side, so every chassis that had
     // telemetry enabled under the old "bottom-up-host" constant would
     // register as the same logical endpoint, collapsing to one entry on the
     // metrics dashboard regardless of how many processes were actually
@@ -378,17 +378,17 @@ async fn serve_document_host(
         .await
         .context("spawning Iroh docs protocol")?;
     let _ = docs_cell.set(docs.clone());
-    // Chassis is meant to hold one individual's data per node, and
-    // EndpointId is already this project's notion of "which node" for
+    // Chassis is meant to hold one individual's data per chassis, and
+    // EndpointId is already this project's notion of "which chassis" for
     // everything else (peer dialing, provider lists, self-skip checks) - so
-    // every write this node makes is authored under an iroh-docs Author
+    // every write this chassis makes is authored under an iroh-docs Author
     // derived from the *same* secret key as its own EndpointId, rather than
     // an unrelated randomly-generated one. `iroh_docs::Author` is just a
     // wrapper around an `iroh::SecretKey` (same type `EndpointId` is a
     // `PublicKey` of), and both types' `Display` impls hex-encode the same
     // 32 raw bytes with no extra domain separation - so `entry.author` and
     // `endpoint.id()` are byte-for-byte and string-for-string identical for
-    // anything this node writes from here on. Idempotent: safe to import
+    // anything this chassis writes from here on. Idempotent: safe to import
     // and set as default on every startup, not just the first.
     let identity_author = iroh_docs::Author::from_bytes(&endpoint_secret_bytes);
     docs.author_import(identity_author.clone())
@@ -396,15 +396,15 @@ async fn serve_document_host(
         .context("importing endpoint-derived docs author")?;
     docs.author_set_default(identity_author.id())
         .await
-        .context("setting endpoint-derived author as this node's default")?;
+        .context("setting endpoint-derived author as this chassis's default")?;
     let iroh_router = IrohRouter::builder(endpoint.clone())
         .accept(BLOBS_ALPN, BlobsProtocol::new(&store, None))
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(DOCS_ALPN, docs.clone())
         // Registered unconditionally, same as the other three handlers -
-        // harmless when telemetry isn't configured for this node, since
+        // harmless when telemetry isn't configured for this chassis, since
         // ClientHost's own auth (verify_rcan) rejects any dial-in that
-        // doesn't carry a capability this node actually granted (see
+        // doesn't carry a capability this chassis actually granted (see
         // setup_net_diagnostics, only reachable when it is configured).
         .accept(
             iroh_services::CLIENT_HOST_ALPN,
@@ -425,7 +425,7 @@ async fn serve_document_host(
     let info = provider_snapshot(&provider);
     // Empty until (and unless) BOTTOM_UP_ROOT_TICKET is set and
     // spawn_presence below starts populating it - purely additive, doesn't
-    // change behavior for a node not opted into the root document.
+    // change behavior for a chassis not opted into the root document.
     let presence_peers: SharedPresencePeers = Arc::new(std::sync::RwLock::new(PresenceState::default()));
     // Navigate-triggered sync (see `ensure_namespace_syncing`):
     // apps/topics are no longer put into permanent live sync here at
@@ -503,12 +503,12 @@ async fn serve_document_host(
             provider.clone(),
             namespace,
         ));
-        // Opt-in bootstrap-peer registry: publishes this node's own
+        // Opt-in bootstrap-peer registry: publishes this chassis's own
         // liveness into the root document and keeps presence_peers refreshed
         // with every other id seen there. See merged_peer_addrs and
         // vendor/README-patch.md's iroh-gossip incident writeup for why a
         // namespace's own ticket alone isn't always enough for that
-        // namespace's origin node to bootstrap a reconnect from.
+        // namespace's origin chassis to bootstrap a reconnect from.
         spawn_presence(
             store.clone(),
             endpoint.clone(),

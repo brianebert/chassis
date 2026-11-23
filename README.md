@@ -1,9 +1,9 @@
 # chassis
 
 chassis is a peer-to-peer application runtime written in Rust on
-[iroh](https://iroh.computer). Each person runs their own chassis node.
-Apps are documents that sync directly between nodes, and a browser talks
-to its own node over plain HTTP on localhost. There is no central server
+[iroh](https://iroh.computer). Each person runs their own chassis.
+Apps are documents that sync directly between chassis, and a browser talks
+to its own chassis over plain HTTP on localhost. There is no central server
 and no accounts.
 
 More at [chassis.engineering](https://chassis.engineering).
@@ -12,20 +12,20 @@ More at [chassis.engineering](https://chassis.engineering).
 
 - **Two primitives.** A *blob* is immutable, content-addressed bytes. A
   *document* is a key/value store whose values point at blobs, and which
-  syncs between every node that holds it. Everything else, including apps,
+  syncs between every chassis that holds it. Everything else, including apps,
   chat topics and the app registry, is a convention built on those two.
 - **An app is a document.** Its `app.collection` key points at a list of
   files (a collection). Changing the site means writing new blobs and
-  pointing `app.collection` at a new collection. Every node that holds the
+  pointing `app.collection` at a new collection. Every chassis that holds the
   document picks up the change.
 - **Capabilities, not accounts.** Holding a document's write ticket is
-  what lets you write it. A node can use every capability it holds, for
+  what lets you write it. A chassis can use every capability it holds, for
   whoever reaches its HTTP port, so it listens only on loopback: its
   security boundary is this machine plus the browser-origin controls in
   [HARDENING.md](HARDENING.md#trust-model).
-- **A shared root document** lists running nodes (`presence/`) and
+- **A shared root document** lists running chassis (`presence/`) and
   published apps (`apps/<name>`, each signed by the app's own write key),
-  so a new node finds the network and its apps on its own.
+  so a new chassis finds the network and its apps on its own.
 - **Networking is iroh**: QUIC connections with hole punching and relay
   fallback, iroh-gossip for live updates, iroh-docs for document sync and
   iroh-blobs for content.
@@ -41,7 +41,7 @@ tar -xzf /tmp/chassis-macos.tar.gz -C /tmp
 /tmp/chassis-macos/install-chassis.sh
 ```
 
-> **What the installer grants.** It joins your node to the public
+> **What the installer grants.** It joins your chassis to the public
 > network with a root ticket that has *write* access to the shared root
 > document, the same ticket every installer ships, and it writes a
 > shared, public relay key. Anyone with the installer can write the root
@@ -60,36 +60,36 @@ whether a newer release exists.
 
 ## Quickstart: your first app
 
-With a node running (installed above, so on port 4919), this creates a
-one-page app on your node from a terminal. It stays local until you
+With a chassis running (installed above, so on port 4919), this creates a
+one-page app on your chassis from a terminal. It stays local until you
 publish it (below). Every step is an ordinary call to the API in
 [API.md](API.md).
 
 ```sh
-NODE=http://127.0.0.1:4919
+CHASSIS=http://127.0.0.1:4919
 cd "$(mktemp -d)"    # a scratch directory, so nothing of yours is overwritten
 
-# 1. The node is up: prints a JSON stats snapshot.
-curl -s $NODE/stats.json | head -c 200; echo
+# 1. The chassis is up: prints a JSON stats snapshot.
+curl -s $CHASSIS/stats.json | head -c 200; echo
 
 # 2. Create a document named "hello". The reply includes its write
-#    ticket; this node keeps a copy, so you don't need to save it.
-curl -s -X POST "$NODE/doc?name=hello"; echo
+#    ticket; this chassis keeps a copy, so you don't need to save it.
+curl -s -X POST "$CHASSIS/doc?name=hello"; echo
 
 # 3. Upload a page as a blob.
 echo '<!doctype html><title>Hello</title><h1>Hello from chassis</h1>' > index.html
-HASH=$(curl -s --data-binary @index.html $NODE/hello/blob | python3 -c 'import json,sys; print(json.load(sys.stdin)["hash"])')
+HASH=$(curl -s --data-binary @index.html $CHASSIS/hello/blob | python3 -c 'import json,sys; print(json.load(sys.stdin)["hash"])')
 
 # 4. Make a collection (a name-to-blob list) holding that one file.
 COLLECTION=$(curl -s -H 'Content-Type: application/json' \
-  -d "{\"upsert\":[{\"name\":\"index.html\",\"hash\":\"$HASH\"}]}" $NODE/hello/collection)
+  -d "{\"upsert\":[{\"name\":\"index.html\",\"hash\":\"$HASH\"}]}" $CHASSIS/hello/collection)
 
 # 5. Point the document's app.collection key at it. That makes it an app.
-curl -s -H 'Content-Type: application/json' -d "$COLLECTION" $NODE/hello/doc/app.collection; echo
+curl -s -H 'Content-Type: application/json' -d "$COLLECTION" $CHASSIS/hello/doc/app.collection; echo
 ```
 
 6. Open [http://hello.localhost:4919/](http://hello.localhost:4919/)
-   (or `http://127.0.0.1:4919/hello/` on a node without per-app origins).
+   (or `http://127.0.0.1:4919/hello/` on a chassis without per-app origins).
 
 To change the page, build the new collection on top of the current one
 by passing its hash as `base`. Without `base`, the new collection holds
@@ -97,21 +97,21 @@ only the files you upsert, and every other file is dropped:
 
 ```sh
 # The current collection's hash, from the document's app.collection entry.
-BASE=$(curl -s "$NODE/hello/doc?prefix=app.collection" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["hash"])')
+BASE=$(curl -s "$CHASSIS/hello/doc?prefix=app.collection" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["hash"])')
 
 # Upload the edited page, then upsert it into a copy of the current collection.
 echo '<!doctype html><title>Hello</title><h1>Hello again</h1>' > index.html
-HASH=$(curl -s --data-binary @index.html $NODE/hello/blob | python3 -c 'import json,sys; print(json.load(sys.stdin)["hash"])')
+HASH=$(curl -s --data-binary @index.html $CHASSIS/hello/blob | python3 -c 'import json,sys; print(json.load(sys.stdin)["hash"])')
 COLLECTION=$(curl -s -H 'Content-Type: application/json' \
-  -d "{\"base\":\"$BASE\",\"upsert\":[{\"name\":\"index.html\",\"hash\":\"$HASH\"}]}" $NODE/hello/collection)
+  -d "{\"base\":\"$BASE\",\"upsert\":[{\"name\":\"index.html\",\"hash\":\"$HASH\"}]}" $CHASSIS/hello/collection)
 
 # Point app.collection at the new collection.
-curl -s -H 'Content-Type: application/json' -d "$COLLECTION" $NODE/hello/doc/app.collection; echo
+curl -s -H 'Content-Type: application/json' -d "$COLLECTION" $CHASSIS/hello/doc/app.collection; echo
 ```
 
-Every node holding the document picks up the change. So far that's only
-yours: to list the app in the shared registry so other nodes find it,
-publish it from your node's landing page (`POST /apps` in
+Every chassis holding the document picks up the change. So far that's only
+yours: to list the app in the shared registry so other chassis find it,
+publish it from your chassis's landing page (`POST /apps` in
 [API.md](API.md#the-api)). A page's own JavaScript calls the same routes
 relative to itself; [API.md](API.md#urls) has the helpers.
 
@@ -130,14 +130,14 @@ Useful settings, all environment variables:
 
 | Variable | Meaning |
 |---|---|
-| `DATA_DIR` | Where the node keeps its key, documents and blobs. Defaults to `bottom_up/` in the checkout; set it explicitly, one per node. |
+| `DATA_DIR` | Where the chassis keeps its key, documents and blobs. Defaults to `bottom_up/` in the checkout; set it explicitly, one per chassis. |
 | `BOTTOM_UP_LISTEN` | HTTP listen address. Default `127.0.0.1:4939`. A name is resolved once and every address it resolves to is bound. chassis refuses a non-loopback address (see [HARDENING.md](HARDENING.md#done)). |
-| `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` | Allow a non-loopback `BOTTOM_UP_LISTEN`. Only behind a reverse proxy or firewall: the node has no caller authentication. |
-| `BOTTOM_UP_ROOT_TICKET` | Ticket for the root document to join. Needed only the first time a `DATA_DIR` starts; `install-chassis.sh` has the public network's. Without it, the node runs on its own. |
+| `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` | Allow a non-loopback `BOTTOM_UP_LISTEN`. Only behind a reverse proxy or firewall: the chassis has no caller authentication. |
+| `BOTTOM_UP_ROOT_TICKET` | Ticket for the root document to join. Needed only the first time a `DATA_DIR` starts; `install-chassis.sh` has the public network's. Without it, the chassis runs on its own. |
 | `BOTTOM_UP_APP_ORIGINS=1` | Serve each app from its own `<name>.localhost` origin. Recommended for local installs. |
 
-To join the public network from a source build, a node needs the root
-ticket and the network's relay key, since the network's nodes connect
+To join the public network from a source build, a chassis needs the root
+ticket and the network's relay key, since the network's chassis connect
 through an authenticated relay. Both are plain assignments in
 `install-chassis.sh` (`ROOT_TICKET="..."` and `IROH_API_KEY="..."`), and
 carry the grants described under [Install](#install-macos-apple-silicon).
@@ -159,14 +159,14 @@ The root ticket is only read the first time a `DATA_DIR` starts.
 [API.md](API.md) is the reference: the terms, the model, how to build
 URLs, ready-made patterns (a shared feed, separate rooms) and the full
 route table. [PAYMENTS.md](PAYMENTS.md) covers charging for something and
-the node's own wallet. An app is ordinary HTML, CSS and JavaScript that
-calls its own node's HTTP API.
+the chassis's own wallet. An app is ordinary HTML, CSS and JavaScript that
+calls its own chassis's HTTP API.
 
 ## Repository layout
 
 | Path | What |
 |---|---|
-| `src/` | The node. `main.rs` wires it together; `host.rs` is the HTTP server. |
+| `src/` | chassis itself. `main.rs` wires it together; `host.rs` is the HTTP server. |
 | `vendor/` | Patched copies of iroh-docs, iroh-gossip and netdev. [`vendor/README-patch.md`](vendor/README-patch.md) explains each patch. |
 | `install-chassis.sh`, `release/` | The macOS installer and release build. |
 | [`API.md`](API.md) | App developer reference. |

@@ -1,18 +1,18 @@
 use super::*;
 
-/// EndpointIds of other nodes seen in the root document's `presence/`
+/// EndpointIds of other chassis seen in the root document's `presence/`
 /// prefix (see `supervise_presence`). Used as a fallback bootstrap source for
 /// every namespace's own live-sync task, alongside whatever a namespace's own
-/// DocTicket embeds - critical for a namespace's own origin node, whose
+/// DocTicket embeds - critical for a namespace's own origin chassis, whose
 /// stored ticket can end up listing no one but itself (self-fetched via
 /// `/doc`, see vendor/README-patch.md's iroh-gossip incident writeup),
 /// leaving it with no other way to learn a real peer address to dial after a
 /// restart. Empty and never populated when `BOTTOM_UP_ROOT_TICKET` isn't set
-/// - purely additive, doesn't change behavior for a node not opted into
+/// - purely additive, doesn't change behavior for a chassis not opted into
 /// the root document.
 ///
 /// Deliberately no time-based staleness cutoff: an EndpointId doesn't expire
-/// just because its heartbeat is old, and a node's own liveness is exactly as
+/// just because its heartbeat is old, and a chassis's own liveness is exactly as
 /// verifiable as an actual dial attempt makes it, not as guessable as "how
 /// long ago was the last write replicated to me" - the latter conflates "this
 /// peer is gone" with "the channel this data travels over is itself stalled"
@@ -209,7 +209,7 @@ pub(crate) async fn refreshed_sync_peers(
 /// addresses by id, already proven for `refreshed_sync_peers`'s own
 /// fallback case. A ticket's *embedded* direct-socket hint is deliberately
 /// discarded here, not just supplemented: it's frozen at ticket-mint time
-/// (often self-referential on these nodes, see `root_doc_presence_ids`),
+/// (often self-referential on these chassis, see `root_doc_presence_ids`),
 /// never refreshed the way `refreshed_sync_peers` refreshes it via
 /// `remote_info`, and used to silently shadow a fresher presence-derived
 /// entry for the same id (dedup kept whichever source listed the id first).
@@ -252,7 +252,7 @@ pub(crate) fn merged_peer_addrs(
 ///
 /// Built to fix a real, confirmed gap: 4939/4949/4950's actual configured
 /// root tickets are all self-referential (list only themselves), so
-/// `docs_alpn_self_skip` throws away the ticket's only node on every
+/// `docs_alpn_self_skip` throws away the ticket's only chassis on every
 /// restart, and reconnection has been surviving purely on incidental luck
 /// (whichever `apps/*` entry was last republished happening to embed a
 /// live peer address, or presence's own five-minute tick eventually
@@ -309,7 +309,7 @@ pub(crate) struct RootJoin {
 /// `ROOT_NAMESPACE_FILE` so a *later* restart can rejoin without it), or,
 /// absent that, a namespace this same `DATA_DIR` persisted from some past
 /// run's ticket-based join. The env var always wins when both are present -
-/// pointing a node at a different root document is just setting it once
+/// pointing a chassis at a different root document is just setting it once
 /// more, same as today.
 ///
 /// A completely new instance has no way around supplying the ticket at
@@ -324,7 +324,7 @@ pub(crate) struct RootJoin {
 /// A persisted-but-no-longer-locally-known namespace (`DATA_DIR` wiped, or
 /// never actually finished importing) degrades to "no root document
 /// configured" - logged, not a hard error - the same graceful fallback as
-/// a node that never had either source set.
+/// a chassis that never had either source set.
 pub(crate) async fn join_root_document(bottom_up_dir: &Path, docs: &Docs) -> Result<Option<RootJoin>> {
     let namespace_file = bottom_up_dir.join(ROOT_NAMESPACE_FILE);
     if let Ok(raw_root_ticket_text) = std::env::var(ROOT_TICKET_ENV) {
@@ -497,15 +497,15 @@ pub(crate) async fn supervise_presence(
     }
 }
 
-/// Publishes this node's own liveness into the root document's
+/// Publishes this chassis's own liveness into the root document's
 /// `presence/<endpoint-id>` on a timer, and merges every other id seen there
 /// into `presence_peers` (see `PresenceState` for why this is a merge, never
 /// a wholesale replace, and carries no time-based staleness cutoff). The root
 /// document is deliberately the source for this instead of any individual
-/// namespace's own ticket: every node rejoins it reliably on restart
+/// namespace's own ticket: every chassis rejoins it reliably on restart
 /// (its ticket comes from `BOTTOM_UP_ROOT_TICKET`, minted once and never
 /// self-reimported), unlike a namespace's own ticket, which for that
-/// namespace's origin node can end up self-referential and useless for
+/// namespace's origin chassis can end up self-referential and useless for
 /// bootstrapping (see `merged_peer_addrs`, `vendor/README-patch.md`).
 ///
 /// Also the *only* reactivation path the root document's own gossip topic
@@ -515,10 +515,10 @@ pub(crate) async fn supervise_presence(
 /// `/documents/<root-namespace>/...` directly, so that path never fires
 /// here. Confirmed live (2026-09-01): the root topic dropped to zero gossip
 /// neighbors fleet-wide and sat there for ~16h with nothing to notice or
-/// react, while `chat`/`crosstest` on the same nodes recovered fine
+/// react, while `chat`/`crosstest` on the same chassis recovered fine
 /// because *something* kept hitting their routes. This tick is that
 /// something for presence: every tick nudges sync with a merged peer list
-/// (ticket nodes plus whatever `presence_peers` has independently learned);
+/// (ticket chassis plus whatever `presence_peers` has independently learned);
 /// after two consecutive ticks with zero gossip neighbors (same threshold
 /// and rationale as `run_provider_live_sync_once`'s own watchdog - don't
 /// react to a single mesh-reshuffle sample), force a full leave-and-reimport
@@ -589,7 +589,7 @@ pub(crate) async fn run_presence_once(
             .await
             .context("writing presence heartbeat")?;
         // Merge in the root document's *current* live gossip neighbors
-        // alongside the ticket's frozen node list before fetching anyone's
+        // alongside the ticket's frozen chassis list before fetching anyone's
         // heartbeat content below. Presence's own bootstrap can't lean on
         // provider_ids_for_namespace's presence-augmentation the way every
         // other on-demand fetch does (that would be circular - presence

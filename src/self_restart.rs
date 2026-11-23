@@ -11,8 +11,8 @@ use super::*;
 // already been tried, the host shuts down and exits non-zero. Never while
 // asleep (presence is paused then, and pausing clears the isolation clock),
 // never without a supervisor that will actually respawn it, and never
-// without a connected home relay - an offline node gains nothing from
-// restarting. The backoff keeps a node that's genuinely alone from churning.
+// without a connected home relay - an offline chassis gains nothing from
+// restarting. The backoff keeps a chassis that's genuinely alone from churning.
 pub(crate) const SELF_RESTART_ENV: &str = "BOTTOM_UP_SELF_RESTART";
 pub(crate) const SELF_RESTART_STATE_FILE: &str = "self_restart_count";
 pub(crate) const SELF_RESTART_BASE_ISOLATION: Duration = Duration::from_secs(10 * 60);
