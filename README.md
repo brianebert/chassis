@@ -62,30 +62,37 @@ whether a newer release exists.
 
 With a chassis running (installed above, so on port 4919), this creates a
 one-page app on your chassis from a terminal. It stays local until you
-publish it (below). Every step is an ordinary call to the API in
-[API.md](API.md).
+publish it as described after the update example. Every step is an ordinary
+call to the API in [API.md](API.md).
 
 ```sh
 CHASSIS=http://127.0.0.1:4919
 cd "$(mktemp -d)"    # a scratch directory, so nothing of yours is overwritten
 
 # 1. The chassis is up: prints a JSON stats snapshot.
-curl -s $CHASSIS/stats.json | head -c 200; echo
+curl -fsS $CHASSIS/stats.json | head -c 200; echo
 
 # 2. Create a document named "hello". The reply includes its write
 #    ticket; this chassis keeps a copy, so you don't need to save it.
-curl -s -X POST "$CHASSIS/doc?name=hello"; echo
+curl -fsS -X POST "$CHASSIS/doc?name=hello"; echo
 
 # 3. Upload a page as a blob.
 echo '<!doctype html><title>Hello</title><h1>Hello from chassis</h1>' > index.html
-HASH=$(curl -s --data-binary @index.html $CHASSIS/hello/blob | python3 -c 'import json,sys; print(json.load(sys.stdin)["hash"])')
+curl -fsS --data-binary @index.html $CHASSIS/hello/blob; echo
+```
+
+The upload prints `{"hash":"...","size":...}`. Copy the value of
+`hash`, put it between the quotes below, then run the remaining steps:
+
+```sh
+HASH='paste the hash here'
 
 # 4. Make a collection (a name-to-blob list) holding that one file.
-COLLECTION=$(curl -s -H 'Content-Type: application/json' \
+COLLECTION=$(curl -fsS -H 'Content-Type: application/json' \
   -d "{\"upsert\":[{\"name\":\"index.html\",\"hash\":\"$HASH\"}]}" $CHASSIS/hello/collection)
 
 # 5. Point the document's app.collection key at it. That makes it an app.
-curl -s -H 'Content-Type: application/json' -d "$COLLECTION" $CHASSIS/hello/doc/app.collection; echo
+curl -fsS -H 'Content-Type: application/json' -d "$COLLECTION" $CHASSIS/hello/doc/app.collection; echo
 ```
 
 6. Open [http://hello.localhost:4919/](http://hello.localhost:4919/)
@@ -97,16 +104,29 @@ only the files you upsert, and every other file is dropped:
 
 ```sh
 # The current collection's hash, from the document's app.collection entry.
-BASE=$(curl -s "$CHASSIS/hello/doc?prefix=app.collection" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["hash"])')
+curl -fsS "$CHASSIS/hello/doc?prefix=app.collection"; echo
+```
 
-# Upload the edited page, then upsert it into a copy of the current collection.
+Copy that entry's `hash` value into `BASE`:
+
+```sh
+BASE='paste the current collection hash here'
+
+# Upload the edited page.
 echo '<!doctype html><title>Hello</title><h1>Hello again</h1>' > index.html
-HASH=$(curl -s --data-binary @index.html $CHASSIS/hello/blob | python3 -c 'import json,sys; print(json.load(sys.stdin)["hash"])')
-COLLECTION=$(curl -s -H 'Content-Type: application/json' \
+curl -fsS --data-binary @index.html $CHASSIS/hello/blob; echo
+```
+
+Copy the new blob's `hash` value into `HASH`, then upsert it into a copy
+of the current collection and point `app.collection` at that copy:
+
+```sh
+HASH='paste the new blob hash here'
+COLLECTION=$(curl -fsS -H 'Content-Type: application/json' \
   -d "{\"base\":\"$BASE\",\"upsert\":[{\"name\":\"index.html\",\"hash\":\"$HASH\"}]}" $CHASSIS/hello/collection)
 
 # Point app.collection at the new collection.
-curl -s -H 'Content-Type: application/json' -d "$COLLECTION" $CHASSIS/hello/doc/app.collection; echo
+curl -fsS -H 'Content-Type: application/json' -d "$COLLECTION" $CHASSIS/hello/doc/app.collection; echo
 ```
 
 Every chassis holding the document picks up the change. So far that's only
@@ -135,7 +155,10 @@ Useful settings, all environment variables:
 | `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` | Allow a non-loopback `BOTTOM_UP_LISTEN`. Only behind a reverse proxy or firewall: the chassis has no caller authentication. |
 | `BOTTOM_UP_ROOT_TICKET` | Ticket for the root document to join. Needed only the first time a `DATA_DIR` starts; `install-chassis.sh` has the public network's. Without it, the chassis runs on its own. |
 | `BOTTOM_UP_APP_ORIGINS=1` | Serve each app from its own `<name>.localhost` origin. Recommended for local installs. |
-| `BOTTOM_UP_BITCOIN_*`, `BOTTOM_UP_SWAP_WINDOW_SECS` | The wallet's bitcoin network and backend, and the swap window. See [SWAPS.md](SWAPS.md#the-bitcoin-wallet). |
+| `BOTTOM_UP_BITCOIN_NETWORK` | Bitcoin test network: `signet` (default), `testnet4` or `regtest`. |
+| `BOTTOM_UP_BITCOIN_ESPLORA_URL` | Custom Esplora server for the bitcoin wallet. |
+| `BOTTOM_UP_BITCOIN_RPC_URL`, `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A bitcoind JSON-RPC endpoint and its `user:password` file. Required for regtest and swaps. |
+| `BOTTOM_UP_SWAP_WINDOW_SECS` | Swap window, in seconds. See [SWAPS.md](SWAPS.md#the-bitcoin-wallet) for these settings and their security implications. |
 
 To join the public network from a source build, a chassis needs the root
 ticket and the network's relay key, since the network's chassis connect

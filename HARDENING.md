@@ -4,10 +4,12 @@ What chassis trusts, what has been hardened, and what is still open.
 The trust model and Open are the current state; Done records fixes and
 says where each one lives.
 
-Last audited against the code at commit `4860cda` (2026-11-16). The
-signed-release item under Done was added with `0cfcdca` (2026-11-18).
-Function names are given instead of line numbers so this stays findable
-as files move.
+The core trust model and HTTP hardening were audited against commit
+`4860cda` (2026-11-16). Later Done entries track the code that introduced
+them: signed releases at `0cfcdca` (2026-11-18), payment redemption at
+`1704108` (2026-11-22), and swaps at `a246105` (2026-11-22), documented at
+`69f5aa1`. Function names
+are given instead of line numbers so this stays findable as files move.
 
 ## Trust model
 

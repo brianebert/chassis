@@ -217,9 +217,12 @@ a fresh [Tenki](https://tenki.cloud) cloud sandbox from a prebuilt
 template (the template and its agent harness are built separately, not
 in this repository). The agent works in the sandbox, shows a live
 preview, and on request imports the finished site into this chassis as a
-new document. A session costs $1 in testnet USDC, paid before it starts,
-and stops at its token budget (`BOTTOM_UP_TENKI_BUDGET_USD`, default
-$1), after an hour, or when its tab goes away.
+new document. A session costs $1 in testnet USDC. With an external Stellar
+wallet, the sandbox starts while chassis verifies the signed payment in the
+background and is stopped if verification fails. With the chassis wallet,
+payment is verified before the sandbox starts. A session stops at its token
+budget (`BOTTOM_UP_TENKI_BUDGET_USD`, default $1), after an hour, or when
+its tab goes away.
 
 It is off unless the chassis is configured for Tenki, in one of two ways:
 
@@ -240,11 +243,14 @@ own landing page, a published app, a chat topic, or anything built
 through `create-app`. There is no app-specific API surface anywhere.
 Payment and wallet routes are listed in [PAYMENTS.md](PAYMENTS.md#routes).
 
-JSON goes in and out as `Content-Type: application/json`. A failed
-request gets a status and a plain-text explanation as its body: 400 for a
-malformed request (a body that doesn't parse, a hash or namespace that
-isn't one), 403 for a refused delete, 404 for something that isn't there,
-500 for a fault in the chassis itself.
+JSON goes in and out as `Content-Type: application/json`. Most failures on
+these generic routes have a plain-text explanation: common statuses are 400
+for a malformed request (a body that doesn't parse, a hash or namespace
+that isn't one), 403 for a refused operation, 404 for something that isn't
+there, 405 for the wrong method, 413 for a body over 8 MiB, 429 for the
+`POST /doc` rate limit, and 500 for a fault in chassis. This is not an
+exhaustive HTTP contract; payment and wallet routes document their own
+responses in [PAYMENTS.md](PAYMENTS.md#routes).
 
 **Fixed routes** on the chassis's bare origin (`http://127.0.0.1:<port>/`,
 or `localhost`). The ones named in [Per-app origins](#per-app-origins)

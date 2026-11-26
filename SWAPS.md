@@ -6,9 +6,15 @@ between. Both run on test networks only. For the wallet itself (its
 words, where its key is stored, paying apps) see
 [PAYMENTS.md](PAYMENTS.md#the-chassis-wallet).
 
+> **Experimental and test-network only.** A swap taker can lose its bitcoin
+> if its chassis stays offline through the claim window. Keep it awake for
+> the swap and read [Staying online](#staying-online) before accepting one.
+
 Everything here is on the wallet page, `http://wallet.localhost:<port>/`,
-and its API. Apps can't use it: the API answers only POSTs that carry the
-wallet page's own `Origin` (see [Routes](#routes)).
+and its API. Browser apps on other origins can't use it: the API accepts
+only POSTs carrying the wallet page's own `Origin` (see [Routes](#routes)).
+That is browser isolation, not authentication against local programs,
+which can construct their own HTTP headers.
 
 ## The bitcoin wallet
 
@@ -125,10 +131,12 @@ USDC, and both only lose time.
 
 ## Routes
 
-On `http://wallet.localhost:<port>/` only. Every call is
-`POST /api/<route>` with a JSON body and `Origin:
-http://wallet.localhost:<port>`; anything else is refused. Errors come
-back as `{error}` with a 400.
+In the browser these routes are for `http://wallet.localhost:<port>/` only.
+Every call is `POST /api/<route>` with a JSON body and `Origin:
+http://wallet.localhost:<port>`; another browser origin is refused. As
+noted above, a local program can construct that header. Failures come back
+as `{error}`: validation and route errors normally use 400, a refused origin
+uses 403, a missing wallet or route uses 404, and the wrong method uses 405.
 
 | Route | Request | Response |
 |---|---|---|
@@ -139,6 +147,6 @@ back as `{error}` with a 400.
 | `swap/accept` | `{id}` | The swap after locking the bitcoin, or `{pending: true}` as above |
 | `swap/decline` | `{id}` | The declined swap |
 
-`state` is one of `offered`, `btc_redeemed`, `reclaiming` (maker),
-`incoming`, `declined`, `locked`, `refunded` (taker), `done` (either
-side) or `expired`.
+Maker states are `offered`, `btc_redeemed`, `reclaiming`, `done` and
+`expired`. Taker states are `incoming`, `declined`, `locked`, `refunded`,
+`done` and `expired`.
