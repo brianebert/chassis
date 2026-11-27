@@ -390,8 +390,14 @@ message to an offline peer held up every swap for 30 seconds a pass. All
 four are described above.
 
 - **The wallet's own scan also starts from block 1** with a bitcoind
-  backend, so a new wallet on signet or testnet4 reads the whole chain. In
-  practice the bitcoind backend, and so swaps, is regtest-only for now.
+  backend, after every restart, so a new wallet on signet or testnet4 reads
+  the whole chain. In practice the bitcoind backend, and so swaps, is
+  regtest-only for now. The scan applies blocks 100 at a time
+  (`RPC_SYNC_CHUNK`), so when it outlasts a page request (30 seconds) the
+  next request carries on from where it stopped; before that, a regtest
+  chain of about 2,000 blocks read through a serving chassis never finished.
+  The first look at the wallet after a restart can still time out once or
+  twice.
 - **The offline-taker risk depends on the maker.** An unmodified maker
   delivers the taker's claim in the same step as its redeem, and never
   reclaims after redeeming, so with it an offline taker loses nothing. But
