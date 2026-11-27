@@ -51,8 +51,17 @@ const SWAP_CONFIRMATIONS: u32 = 1;
 const SWAP_TICK: Duration = Duration::from_secs(10);
 const SWAP_MESSAGE_MAX: usize = 64 * 1024;
 const SWAP_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// After a send to a peer fails, wait this long before the next try, then
+/// twice as long after each further failure, up to SWAP_BACKOFF_MAX. Any
+/// message from that peer ends the wait.
+const SWAP_BACKOFF_MIN: Duration = Duration::from_secs(30);
+const SWAP_BACKOFF_MAX: Duration = Duration::from_secs(600);
 const SWAP_MAX_INCOMING: usize = 20;
 const SWAPS_DIR: &str = "swaps";
+/// Stellar checks a transaction's earliest time against the last ledger's
+/// close time, which runs a few seconds behind the wall clock; submitting
+/// the reclaim or close the moment `reclaim_after` passes got tx_too_early.
+const STELLAR_CLOCK_MARGIN: u64 = 30;
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
@@ -167,7 +176,7 @@ pub(crate) struct SwapRecord {
     pub(crate) note: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum SwapMessage {
     Hello,
@@ -295,24 +304,93 @@ async fn send_message(endpoint: &Endpoint, peer: &str, message: &SwapMessage) ->
     tokio::time::timeout(SWAP_DIAL_TIMEOUT, exchange).await.context("the other chassis didn't answer in time")?
 }
 
-/// Sends the swap's pending message, if any; clears it once acknowledged.
-async fn flush_outbox(endpoint: &Endpoint, swap: &mut SwapRecord) {
-    let Some(message) = swap.outbox.clone() else {
-        return;
+// Delivering the outbox. A send to a chassis that's down waits out
+// SWAP_DIAL_TIMEOUT, so sends never happen under swaps_lock (which would
+// hold up every other swap, the owner's clicks and incoming messages), run
+// one task per message, and back off from peers that don't answer.
+
+/// Per peer: when the next send may be tried, and the current wait.
+fn peer_backoff() -> &'static std::sync::Mutex<HashMap<String, (Instant, Duration)>> {
+    static BACKOFF: OnceLock<std::sync::Mutex<HashMap<String, (Instant, Duration)>>> = OnceLock::new();
+    BACKOFF.get_or_init(Default::default)
+}
+
+fn backoff_waiting(peer: &str) -> bool {
+    let backoff = peer_backoff().lock().unwrap_or_else(|e| e.into_inner());
+    backoff.get(peer).is_some_and(|(next, _)| Instant::now() < *next)
+}
+
+/// Records a failed send; returns how long until the next try.
+fn backoff_failed(peer: &str) -> Duration {
+    let mut backoff = peer_backoff().lock().unwrap_or_else(|e| e.into_inner());
+    let wait = backoff.get(peer).map_or(SWAP_BACKOFF_MIN, |(_, wait)| (*wait * 2).min(SWAP_BACKOFF_MAX));
+    backoff.insert(peer.to_string(), (Instant::now() + wait, wait));
+    wait
+}
+
+/// The peer answered or got in touch: it's up, so stop waiting.
+fn backoff_reset(peer: &str) {
+    peer_backoff().lock().unwrap_or_else(|e| e.into_inner()).remove(peer);
+}
+
+/// Swaps whose message is being sent right now, so one isn't sent twice at
+/// once by the driver and an owner action.
+fn deliveries_in_flight() -> &'static std::sync::Mutex<HashSet<String>> {
+    static IN_FLIGHT: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(Default::default)
+}
+
+/// Sends swap `id`'s pending message, if any, and clears it once the peer
+/// acknowledges it. Holds swaps_lock only to read and to record the result,
+/// never during the send.
+async fn deliver_outbox(endpoint: &Endpoint, config: &'static WalletConfig, id: &str) {
+    if !deliveries_in_flight().lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string()) {
+        return; // already on its way
+    }
+    let pending = {
+        let _guard = swaps_lock().lock().await;
+        load_swap(config, id).ok().and_then(|swap| swap.outbox.clone().map(|message| (swap.peer, message)))
     };
-    match send_message(endpoint, &swap.peer, &message).await {
-        Ok(reply) if reply.ok => {
-            swap.outbox = None;
-            if matches!(message, SwapMessage::Offer { .. }) {
-                swap.note = "offered; waiting for the other chassis to accept and lock its bitcoin".into();
+    if let Some((peer, message)) = pending {
+        if !backoff_waiting(&peer) {
+            let result = send_message(endpoint, &peer, &message).await;
+            let _guard = swaps_lock().lock().await;
+            if let Ok(mut swap) = load_swap(config, id) {
+                // Only the message that was sent; a newer one waits its turn.
+                if swap.outbox.as_ref() == Some(&message) {
+                    match result {
+                        Ok(reply) if reply.ok => {
+                            backoff_reset(&peer);
+                            swap.outbox = None;
+                            if matches!(message, SwapMessage::Offer { .. }) {
+                                swap.note = "offered; waiting for the other chassis to accept and lock its bitcoin".into();
+                            }
+                        }
+                        Ok(reply) => {
+                            backoff_reset(&peer);
+                            swap.note = format!("the other chassis refused a message: {}", reply.error.unwrap_or_default());
+                            swap.outbox = None;
+                        }
+                        Err(error) => {
+                            let wait = backoff_failed(&peer);
+                            eprintln!("chassis swap {id}: couldn't reach {peer} (next try in {}s): {error:#}", wait.as_secs());
+                            // Until the offer arrives, reaching the peer is
+                            // what the swap waits on. Later messages only
+                            // keep the peer informed; the swap moves on what
+                            // the chains show, so its note stays.
+                            if matches!(message, SwapMessage::Offer { .. }) {
+                                swap.note = format!("couldn't reach the other chassis yet; trying again in {}s", wait.as_secs());
+                            }
+                        }
+                    }
+                    if let Err(error) = save_swap(config, &mut swap) {
+                        eprintln!("chassis swap {id}: saving: {error:#}");
+                    }
+                }
             }
         }
-        Ok(reply) => {
-            swap.note = format!("the other chassis refused a message: {}", reply.error.unwrap_or_default());
-            swap.outbox = None;
-        }
-        Err(error) => swap.note = format!("couldn't reach the other chassis yet (will retry): {error:#}"),
     }
+    deliveries_in_flight().lock().unwrap_or_else(|e| e.into_inner()).remove(id);
 }
 
 #[derive(Debug, Clone)]
@@ -321,6 +399,8 @@ pub(crate) struct SwapProtocol;
 impl iroh::protocol::ProtocolHandler for SwapProtocol {
     async fn accept(&self, connection: iroh::endpoint::Connection) -> Result<(), iroh::protocol::AcceptError> {
         let peer = connection.remote_id().to_string();
+        // It's up: anything waiting for it goes out on the driver's next pass.
+        backoff_reset(&peer);
         while let Ok((mut send, mut recv)) = connection.accept_bi().await {
             let reply = match recv.read_to_end(SWAP_MESSAGE_MAX).await {
                 Ok(bytes) => match serde_json::from_slice::<SwapMessage>(&bytes) {
@@ -577,11 +657,12 @@ pub(crate) async fn swap_offer(endpoint: &Endpoint, config: &'static WalletConfi
         window,
         confirmations: swap.confirmations,
     });
-    let _guard = swaps_lock().lock().await;
-    save_swap(config, &mut swap)?;
-    flush_outbox(endpoint, &mut swap).await;
-    save_swap(config, &mut swap)?;
-    Ok(public_view(&swap))
+    {
+        let _guard = swaps_lock().lock().await;
+        save_swap(config, &mut swap)?;
+    }
+    deliver_outbox(endpoint, config, &id).await;
+    Ok(public_view(&load_swap(config, &id)?))
 }
 
 /// Taker: locks the bitcoin for an incoming offer the owner accepted.
@@ -632,9 +713,9 @@ pub(crate) async fn swap_accept(endpoint: &Endpoint, config: &'static WalletConf
         claim_signature: swap.taker_claim_signature.clone(),
     });
     save_swap(config, &mut swap)?;
-    flush_outbox(endpoint, &mut swap).await;
-    save_swap(config, &mut swap)?;
-    Ok(public_view(&swap))
+    drop(_guard);
+    deliver_outbox(endpoint, config, id).await;
+    Ok(public_view(&load_swap(config, id)?))
 }
 
 pub(crate) async fn swap_decline(endpoint: &Endpoint, config: &'static WalletConfig, id: &str) -> Result<serde_json::Value> {
@@ -646,9 +727,10 @@ pub(crate) async fn swap_decline(endpoint: &Endpoint, config: &'static WalletCon
     swap.state = SwapState::Declined;
     swap.note = "declined".into();
     swap.outbox = Some(SwapMessage::Declined { swap_id: swap.id.clone() });
-    flush_outbox(endpoint, &mut swap).await;
     save_swap(config, &mut swap)?;
-    Ok(public_view(&swap))
+    drop(_guard);
+    deliver_outbox(endpoint, config, id).await;
+    Ok(public_view(&load_swap(config, id)?))
 }
 
 pub(crate) fn swap_list(endpoint: &Endpoint, config: &'static WalletConfig) -> serde_json::Value {
@@ -673,39 +755,50 @@ pub(crate) fn spawn_swap_driver(endpoint: Endpoint) {
                 continue;
             }
             let active: Vec<String> = load_swaps(config).into_iter().filter(|s| !s.state.finished()).map(|s| s.id).collect();
-            if active.is_empty() {
-                continue;
+            if !active.is_empty() {
+                step_swaps(config, &active).await;
             }
-            let seed = match load_wallet_seed(config).await {
-                Ok(seed) => seed,
-                Err(error) => {
-                    eprintln!("chassis swap driver: {error:#}");
-                    continue;
-                }
-            };
-            for id in active {
-                let _guard = swaps_lock().lock().await;
-                let Ok(mut swap) = load_swap(config, &id) else { continue };
-                let before = serde_json::to_string(&swap).unwrap_or_default();
-                if let Err(error) = step(&endpoint, &seed, &mut swap).await {
-                    let message = format!("{error:#}");
-                    if swap.note != message {
-                        eprintln!("chassis swap {id}: {message}");
-                    }
-                    swap.note = message;
-                }
-                if serde_json::to_string(&swap).unwrap_or_default() != before {
-                    if let Err(error) = save_swap(config, &mut swap) {
-                        eprintln!("chassis swap {id}: saving: {error:#}");
-                    }
-                }
+            // Then every pending message, finished swaps' included (a
+            // Declined still has to reach the maker), each in its own task so
+            // a peer that's down holds up only its own message.
+            for swap in load_swaps(config).into_iter().filter(|s| s.outbox.is_some()) {
+                let endpoint = endpoint.clone();
+                tokio::spawn(async move { deliver_outbox(&endpoint, config, &swap.id).await });
             }
         }
     });
 }
 
-async fn step(endpoint: &Endpoint, seed: &wallet::Seed, swap: &mut SwapRecord) -> Result<()> {
-    flush_outbox(endpoint, swap).await;
+/// Moves each swap one step on, under swaps_lock. Sends nothing: messages
+/// a step queues go out from the driver right after.
+async fn step_swaps(config: &'static WalletConfig, active: &[String]) {
+    let seed = match load_wallet_seed(config).await {
+        Ok(seed) => seed,
+        Err(error) => {
+            eprintln!("chassis swap driver: {error:#}");
+            return;
+        }
+    };
+    for id in active {
+        let _guard = swaps_lock().lock().await;
+        let Ok(mut swap) = load_swap(config, id) else { continue };
+        let before = serde_json::to_string(&swap).unwrap_or_default();
+        if let Err(error) = step(&seed, &mut swap).await {
+            let message = format!("{error:#}");
+            if swap.note != message {
+                eprintln!("chassis swap {id}: {message}");
+            }
+            swap.note = message;
+        }
+        if serde_json::to_string(&swap).unwrap_or_default() != before {
+            if let Err(error) = save_swap(config, &mut swap) {
+                eprintln!("chassis swap {id}: saving: {error:#}");
+            }
+        }
+    }
+}
+
+async fn step(seed: &wallet::Seed, swap: &mut SwapRecord) -> Result<()> {
     let now = now_secs();
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
     match (swap.role, swap.state) {
@@ -716,12 +809,12 @@ async fn step(endpoint: &Endpoint, seed: &wallet::Seed, swap: &mut SwapRecord) -
             }
         }
         (SwapRole::Taker, SwapState::Locked) => taker_watch(seed, swap, &http).await?,
-        (SwapRole::Maker, SwapState::Offered) => maker_watch(endpoint, seed, swap, &http).await?,
+        (SwapRole::Maker, SwapState::Offered) => maker_watch(seed, swap, &http).await?,
         (SwapRole::Maker, SwapState::BtcRedeemed) => {
             if !swap.taker_paid {
                 deliver_claim(swap, &http).await;
             }
-            if now >= swap.reclaim_after {
+            if now >= swap.reclaim_after + STELLAR_CLOCK_MARGIN {
                 let escrow = escrow_state(&http, &swap.escrow).await?;
                 match escrow {
                     None => {
@@ -771,10 +864,10 @@ fn lock_outpoint(lock: &SwapLock) -> Result<OutPoint> {
     Ok(OutPoint { txid: lock.txid.parse().context("bad lock txid")?, vout: lock.vout })
 }
 
-async fn maker_watch(endpoint: &Endpoint, seed: &wallet::Seed, swap: &mut SwapRecord, _http: &reqwest::Client) -> Result<()> {
+async fn maker_watch(seed: &wallet::Seed, swap: &mut SwapRecord, _http: &reqwest::Client) -> Result<()> {
     let now = now_secs();
     let Some(lock) = swap.lock.clone() else {
-        if now >= swap.reclaim_after {
+        if now >= swap.reclaim_after + STELLAR_CLOCK_MARGIN {
             swap.state = SwapState::Reclaiming;
             swap.note = "no bitcoin came in time; taking the USDC back".into();
         }
@@ -827,7 +920,7 @@ async fn maker_watch(endpoint: &Endpoint, seed: &wallet::Seed, swap: &mut SwapRe
     }
     if now + swap.window / 6 >= refund_after {
         swap.note = "the bitcoin arrived too close to its refund time to redeem safely; waiting to take the USDC back".into();
-        if now >= swap.reclaim_after {
+        if now >= swap.reclaim_after + STELLAR_CLOCK_MARGIN {
             swap.state = SwapState::Reclaiming;
         }
         return Ok(());
@@ -847,7 +940,6 @@ async fn maker_watch(endpoint: &Endpoint, seed: &wallet::Seed, swap: &mut SwapRe
     // Deliver the USDC now, in the same step, so the taker needn't be online.
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
     deliver_claim(swap, &http).await;
-    flush_outbox(endpoint, swap).await;
     Ok(())
 }
 
@@ -956,4 +1048,23 @@ async fn taker_watch(seed: &wallet::Seed, swap: &mut SwapRecord, http: &reqwest:
     swap.state = SwapState::Refunded;
     swap.note = "the maker never redeemed; bitcoin refunded".into();
     Ok(())
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_to_its_cap_and_resets_on_contact() {
+        let peer = "backoff-test-peer";
+        backoff_reset(peer);
+        assert!(!backoff_waiting(peer));
+        let waits: Vec<u64> = (0..7).map(|_| backoff_failed(peer).as_secs()).collect();
+        assert_eq!(waits, vec![30, 60, 120, 240, 480, 600, 600]);
+        assert!(backoff_waiting(peer));
+        backoff_reset(peer);
+        assert!(!backoff_waiting(peer));
+        assert_eq!(backoff_failed(peer).as_secs(), 30);
+        backoff_reset(peer);
+    }
 }
