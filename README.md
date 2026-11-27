@@ -158,6 +158,7 @@ Useful settings, all environment variables:
 | `BOTTOM_UP_BITCOIN_NETWORK` | Bitcoin test network: `signet` (default), `testnet4` or `regtest`. |
 | `BOTTOM_UP_BITCOIN_ESPLORA_URL` | Custom Esplora server for the bitcoin wallet. |
 | `BOTTOM_UP_BITCOIN_RPC_URL`, `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A bitcoind JSON-RPC endpoint and its `user:password` file. Required for regtest and swaps. |
+| `BOTTOM_UP_BITCOIN_RPC_PEER`, `BOTTOM_UP_BITCOIN_RPC_SERVE` | Use another chassis's bitcoind over iroh, or serve this one's to other chassis. See [SWAPS.md](SWAPS.md#bitcoind-over-iroh). |
 | `BOTTOM_UP_SWAP_WINDOW_SECS` | Swap window, in seconds. See [SWAPS.md](SWAPS.md#the-bitcoin-wallet) for these settings and their security implications. |
 
 To join the public network from a source build, a chassis needs the root

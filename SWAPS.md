@@ -27,8 +27,10 @@ which can construct their own HTTP headers.
 - **Networks:** signet (the default), testnet4 or regtest, chosen with
   `BOTTOM_UP_BITCOIN_NETWORK`. No mainnet.
 - **How it sees the chain:** through an Esplora server (Blockstream's for
-  signet, mempool.space's for testnet4), or through your own bitcoind when
-  `BOTTOM_UP_BITCOIN_RPC_URL` is set. Regtest needs bitcoind. An Esplora
+  signet, mempool.space's for testnet4), through your own bitcoind when
+  `BOTTOM_UP_BITCOIN_RPC_URL` is set, or through another chassis's bitcoind
+  over iroh when `BOTTOM_UP_BITCOIN_RPC_PEER` is set (see
+  [bitcoind over iroh](#bitcoind-over-iroh)). Regtest needs bitcoind. An Esplora
   server learns the wallet's addresses; `BOTTOM_UP_BITCOIN_ESPLORA_URL`
   points it at your own. Nothing runs in the background: every look at the
   wallet is a fresh query, so a sleeping Mac misses nothing.
@@ -39,13 +41,43 @@ which can construct their own HTTP headers.
 | `BOTTOM_UP_BITCOIN_ESPLORA_URL` | Your own Esplora server instead of the public one |
 | `BOTTOM_UP_BITCOIN_RPC_URL` | A bitcoind's JSON-RPC URL, e.g. `http://127.0.0.1:18443` (regtest's default port). Used instead of Esplora when set; required for regtest and for swaps |
 | `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A file holding `user:password` for that bitcoind. bitcoind's own `.cookie` file works as is. The credential never goes in a plist or a command line |
+| `BOTTOM_UP_BITCOIN_RPC_PEER` | The endpoint id of a chassis that serves its bitcoind. Used instead of a URL; set one or the other |
+| `BOTTOM_UP_BITCOIN_RPC_SERVE` | Serve this chassis's bitcoind to other chassis over iroh: `any`, or a comma-separated list of endpoint ids. Unset serves nobody |
 | `BOTTOM_UP_SWAP_WINDOW_SECS` | The swap window W (below). Default 21600 (6 hours), minimum 300 |
+
+### bitcoind over iroh
+
+A chassis with a bitcoind can lend it to chassis that can't reach it
+directly (no VPN, no open port). The serving chassis sets
+`BOTTOM_UP_BITCOIN_RPC_URL`, `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` and
+`BOTTOM_UP_BITCOIN_RPC_SERVE`; each client sets
+`BOTTOM_UP_BITCOIN_NETWORK` to the same network and
+`BOTTOM_UP_BITCOIN_RPC_PEER` to the server's endpoint id. Calls travel on
+the iroh protocol `chassis/bitcoin-rpc/1`, one connection per request.
+
+- **The credentials stay on the serving chassis.** It forwards only
+  `getblockchaininfo`, `getblockhash`, `getblock`, `getrawtransaction`,
+  `getrawmempool`, `estimatesmartfee` and `sendrawtransaction`, rebuilt
+  from each call's method and params. Anything else (wallet calls, `stop`,
+  `generatetoaddress`) refuses the whole request.
+- **Limits:** 1,200 requests a minute per client, 4 at a time in all, 100
+  calls per batch, 4 MiB per request and 64 MiB per reply.
+- **`any` means anyone who can reach the serving chassis.** On the public
+  network that is anyone running chassis. The calls only read the chain
+  or broadcast a transaction, so the risk is load, not theft; list
+  endpoint ids to limit it.
+- **Regtest only, in practice.** The wallet scans from block 1, so on
+  signet or testnet4 a new client would pull the whole chain through the
+  serving chassis.
+- **One network per serving chassis:** the one its own bitcoind is on.
+  The client checks the chain matches its `BOTTOM_UP_BITCOIN_NETWORK`.
 
 ## Swaps
 
 The **maker** has USDC and wants bitcoin; the **taker** has bitcoin and
-wants USDC. Each is a chassis, and each side needs bitcoind
-(`BOTTOM_UP_BITCOIN_RPC_URL`), because finding the transaction that spends
+wants USDC. Each is a chassis, and each side needs bitcoind, its own
+(`BOTTOM_UP_BITCOIN_RPC_URL`) or another chassis's
+(`BOTTOM_UP_BITCOIN_RPC_PEER`), because finding the transaction that spends
 the bitcoin lock is a bitcoind query. Only this direction exists so far.
 
 Settlement is two hash time locks on one secret:
