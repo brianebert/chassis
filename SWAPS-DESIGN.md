@@ -166,10 +166,34 @@ Rules for incoming messages (`handle_message`):
   redeem it finds on bitcoin.
 
 **The outbox.** A message that has to get through is saved in the swap's
-record (`outbox`) before it's sent. `flush_outbox` sends it on every pass
-of the driver until the other side acknowledges it, so a peer that's
-asleep or restarting gets it later. If the peer answers with a refusal,
-the message is dropped and the refusal goes in the note.
+record (`outbox`) before it's sent, and `deliver_outbox` sends it until the
+other side acknowledges it, so a peer that's asleep or restarting gets it
+later. If the peer answers with a refusal, the message is dropped and the
+refusal goes in the note.
+
+A send to a chassis that's down waits out the full 30 seconds, so delivery
+is kept out of everyone else's way:
+
+- **Never under the swaps lock.** `deliver_outbox` reads the message under
+  the lock, lets go of it for the send, then takes it again to record the
+  result, clearing the outbox only if it still holds the message that was
+  acknowledged (a newer one waits its turn). Other swaps, the owner's
+  Offer, Accept and Decline, and incoming messages carry on meanwhile.
+- **One task per message.** The driver steps every swap first, then starts a
+  task for each pending message, finished swaps included (a `Declined` still
+  has to reach the maker). A swap already being sent isn't sent twice at
+  once (`deliveries_in_flight`). Offer, Accept and Decline send their
+  message straight away the same way.
+- **Backing off.** After a failed send, that peer isn't tried again for 30
+  seconds, then 60, doubling up to 10 minutes (`peer_backoff`). The wait
+  ends as soon as the peer answers or gets in touch on the swap protocol, so
+  its messages go out on the next pass. A peer that comes back without
+  getting in touch can wait up to 10 minutes for a message; nothing a
+  message carries moves money, since both sides act on what the chains show.
+- **Notes.** A failed send changes the swap's note only for an `Offer`,
+  which is what the swap waits on then. Later messages only keep the peer
+  informed, so the note keeps describing the swap's own progress, and the
+  failure goes to the log.
 
 ## What the taker checks (`validate_escrow`)
 
@@ -274,10 +298,11 @@ first wins, and the other fails harmlessly, because both are the same
 transaction. A `Locked` from a chassis built before this has no signature,
 and then only the taker claims.
 
-### The driver (`spawn_swap_driver`, `step`)
+### The driver (`spawn_swap_driver`, `step_swaps`, `step`)
 
-Every 10 seconds, for every unfinished swap, the driver flushes the outbox
-and then takes the next step for the swap's role and state:
+Every 10 seconds the driver takes the next step for every unfinished swap,
+one at a time under the swaps lock, by role and state, then sends any
+pending messages (see The outbox, above):
 
 **Maker, `offered`** (`maker_watch`):
 - No lock reported, and `reclaim_after` has passed → `reclaiming`.
@@ -309,7 +334,10 @@ and then takes the next step for the swap's role and state:
   broadcast the refund → `refunded`.
 
 **Maker, `btc_redeemed`**: deliver the taker's claim if it hasn't landed
-yet. Then, after `reclaim_after`:
+yet. Then, 30 seconds after `reclaim_after` (Stellar checks the earliest
+time against the last ledger's close time, which lags the wall clock, so
+submitting right on time got `tx_too_early`; the same margin applies before
+reclaiming):
 - E already gone → `done`.
 - E's USDC is 0 (the taker claimed) → submit close → `done`.
 - E still holds the USDC → leave it. The maker already has the bitcoin, so
@@ -357,8 +385,9 @@ refund).
 
 Fixed so far: the maker used to search for the lock's spender from block 0
 on every pass; a taker whose claim could no longer land (the reclaim got
-there first) retried forever; and a taker had to be online to claim. All
-three are described above.
+there first) retried forever; a taker had to be online to claim; and a
+message to an offline peer held up every swap for 30 seconds a pass. All
+four are described above.
 
 - **The wallet's own scan also starts from block 1** with a bitcoind
   backend, so a new wallet on signet or testnet4 reads the whole chain. In
@@ -372,10 +401,10 @@ three are described above.
   then can still lose the USDC to such a maker. The remaining fix is a
   watchtower: the taker gives the same signature to an always-on chassis it
   trusts, which submits the claim when it sees the secret on bitcoin.
-- **A message to an offline peer holds up the driver.** The driver sends
-  each swap's outbox before stepping it, one swap at a time, and a send to a
-  chassis that's down waits up to 30 seconds. So a pending message to an
-  offline peer delays every swap's next step by that much.
+- **Slow services hold the swaps lock.** A step's Horizon and bitcoind calls
+  run under the lock, and can each wait up to 20 seconds when a service is
+  slow, holding up other swaps and the owner's actions meanwhile. Fetching
+  outside the lock and applying the result under it would fix this.
 - **A crash between the lock's broadcast and its save** leaves the taker's
   record with the refund terms but without the lock's txid, so the refund
   has to be found by hand.
