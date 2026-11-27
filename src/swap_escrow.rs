@@ -293,10 +293,100 @@ pub(crate) async fn redeem_escrow(http: &reqwest::Client, seed: &wallet::Seed, o
     submit_stellar_transaction(http, &xdr).await
 }
 
+/// Taker side, at Accept: this wallet's signature over the buyer
+/// transaction, hex. It is half of what the claim needs; the other half is
+/// the secret. Handing it to the maker lets the maker deliver the USDC in
+/// the same step as its bitcoin redeem, so the taker doesn't have to be
+/// online for the claim. The transaction is fixed (it pays only the taker),
+/// so the signature can't be used for anything else.
+pub(crate) fn taker_claim_signature(seed: &wallet::Seed, offer: &EscrowOffer) -> Result<String> {
+    let buyer = StellarMultiTx::decode_envelope_base64(&offer.buyer_tx)?;
+    let secret = wallet::stellar_secret(seed, 0);
+    Ok(hex::encode(buyer.ed25519_signature(wallet::STELLAR_TESTNET_PASSPHRASE, &secret)?))
+}
+
+/// Maker side: whether `signature_hex` is the taker's signature over the
+/// buyer transaction.
+pub(crate) fn claim_signature_valid(offer: &EscrowOffer, taker_account: &str, signature_hex: &str) -> bool {
+    let (Ok(buyer), Ok(public), Some(signature)) = (
+        StellarMultiTx::decode_envelope_base64(&offer.buyer_tx),
+        wallet::decode_stellar_account_id(taker_account),
+        hex::decode(signature_hex).ok().and_then(|s| <[u8; 64]>::try_from(s).ok()),
+    ) else {
+        return false;
+    };
+    buyer.ed25519_signature_valid(wallet::STELLAR_TESTNET_PASSPHRASE, &public, &signature)
+}
+
+/// Maker side: submits the buyer transaction for the taker, with the
+/// taker's signature from `Locked` and the secret. The USDC goes to the
+/// taker; the maker only pays nothing and gains nothing but a finished swap.
+pub(crate) async fn claim_for_taker(
+    http: &reqwest::Client,
+    offer: &EscrowOffer,
+    taker_account: &str,
+    signature_hex: &str,
+    preimage: &[u8; 32],
+) -> Result<String> {
+    let buyer = StellarMultiTx::decode_envelope_base64(&offer.buyer_tx)?;
+    let public = wallet::decode_stellar_account_id(taker_account)?;
+    let signature: [u8; 64] = hex::decode(signature_hex)?.try_into().map_err(|_| anyhow::anyhow!("the taker's claim signature isn't 64 bytes"))?;
+    let xdr = buyer.envelope_base64(
+        wallet::STELLAR_TESTNET_PASSPHRASE,
+        &[StellarSignature::Ed25519Made { public: &public, signature: &signature }, StellarSignature::HashXPreimage(preimage)],
+    )?;
+    submit_stellar_transaction(http, &xdr).await
+}
+
 /// Submits one of the escrow's pre-authorized transactions (reclaim or
 /// close); they need no signature.
 pub(crate) async fn submit_preauthorized(http: &reqwest::Client, envelope: &str) -> Result<String> {
     submit_stellar_transaction(http, envelope).await
+}
+
+/// Which of the escrow's two USDC transactions Stellar applied, if either.
+/// They share a sequence number, so at most one ever can.
+#[derive(Debug, PartialEq)]
+pub(crate) enum EscrowOutcome {
+    /// The buyer transaction: the taker has the USDC.
+    Claimed(String),
+    /// The reclaim transaction: the USDC went back to the maker.
+    Reclaimed(String),
+    Neither,
+}
+
+/// Looks both transactions up on Horizon by hash. Their hashes are fixed
+/// (signatures aren't part of a Stellar transaction hash), so this answers
+/// even after the escrow account is gone.
+pub(crate) async fn escrow_outcome(http: &reqwest::Client, offer: &EscrowOffer) -> Result<EscrowOutcome> {
+    let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
+    let buyer = hex::encode(StellarMultiTx::decode_envelope_base64(&offer.buyer_tx)?.hash(passphrase)?);
+    let reclaim = hex::encode(StellarMultiTx::decode_envelope_base64(&offer.reclaim_tx)?.hash(passphrase)?);
+    if stellar_transaction_succeeded(http, &buyer).await? {
+        return Ok(EscrowOutcome::Claimed(buyer));
+    }
+    if stellar_transaction_succeeded(http, &reclaim).await? {
+        return Ok(EscrowOutcome::Reclaimed(reclaim));
+    }
+    Ok(EscrowOutcome::Neither)
+}
+
+async fn stellar_transaction_succeeded(http: &reqwest::Client, hash: &str) -> Result<bool> {
+    let response = http
+        .get(format!("{}/transactions/{hash}", STELLAR_TESTNET.horizon_base))
+        .send()
+        .await
+        .context("looking up an escrow transaction on Horizon")?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    let transaction: serde_json::Value = response
+        .error_for_status()
+        .context("Horizon transaction lookup failed")?
+        .json()
+        .await
+        .context("parsing a Horizon transaction")?;
+    Ok(transaction["successful"].as_bool() == Some(true))
 }
 
 /// The escrow account as Horizon sees it now, if it still exists.
@@ -314,6 +404,41 @@ mod tests {
         assert_eq!(stroops_from_decimal("0.0000001").unwrap(), 1);
         assert_eq!(stroops_from_decimal("5").unwrap(), 50_000_000);
         assert!(stroops_from_decimal("1.00000001").is_err());
+    }
+
+    #[test]
+    fn a_handed_over_claim_signature_makes_the_same_envelope() {
+        let taker_secret = [9u8; 32];
+        let taker = wallet::stellar_account_id(&wallet::stellar_public(&taker_secret));
+        let maker = wallet::stellar_account_id(&[1u8; 32]);
+        let (buyer, reclaim, close) = escrow_transactions([3u8; 32], 1000, &maker, &taker, 25_000_000, 1_900_000_000);
+        let offer = EscrowOffer {
+            account: wallet::stellar_account_id(&[3u8; 32]),
+            buyer_tx: buyer.envelope_base64(wallet::STELLAR_TESTNET_PASSPHRASE, &[]).unwrap(),
+            reclaim_tx: reclaim.envelope_base64(wallet::STELLAR_TESTNET_PASSPHRASE, &[]).unwrap(),
+            close_tx: close.envelope_base64(wallet::STELLAR_TESTNET_PASSPHRASE, &[]).unwrap(),
+        };
+        let signature = hex::encode(buyer.ed25519_signature(wallet::STELLAR_TESTNET_PASSPHRASE, &taker_secret).unwrap());
+        assert!(claim_signature_valid(&offer, &taker, &signature));
+        // Not the taker's, or not over the buyer transaction: refused.
+        assert!(!claim_signature_valid(&offer, &maker, &signature));
+        let over_reclaim = hex::encode(reclaim.ed25519_signature(wallet::STELLAR_TESTNET_PASSPHRASE, &taker_secret).unwrap());
+        assert!(!claim_signature_valid(&offer, &taker, &over_reclaim));
+        assert!(!claim_signature_valid(&offer, &taker, "00"));
+        // The maker's assembled envelope is byte for byte the taker's own.
+        let preimage = [7u8; 32];
+        let signature: [u8; 64] = hex::decode(&signature).unwrap().try_into().unwrap();
+        let public = wallet::stellar_public(&taker_secret);
+        let by_maker = buyer
+            .envelope_base64(
+                wallet::STELLAR_TESTNET_PASSPHRASE,
+                &[StellarSignature::Ed25519Made { public: &public, signature: &signature }, StellarSignature::HashXPreimage(&preimage)],
+            )
+            .unwrap();
+        let by_taker = buyer
+            .envelope_base64(wallet::STELLAR_TESTNET_PASSPHRASE, &[StellarSignature::Ed25519(&taker_secret), StellarSignature::HashXPreimage(&preimage)])
+            .unwrap();
+        assert_eq!(by_maker, by_taker);
     }
 
     #[test]

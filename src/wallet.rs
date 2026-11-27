@@ -408,6 +408,9 @@ pub enum StellarSignature<'a> {
     Ed25519(&'a [u8; 32]),
     /// The preimage of a hash(x) signer.
     HashXPreimage(&'a [u8]),
+    /// An ed25519 signature made earlier, by the key `public`, over this
+    /// transaction's hash (see `StellarMultiTx::ed25519_signature`).
+    Ed25519Made { public: &'a [u8; 32], signature: &'a [u8; 64] },
 }
 
 impl StellarMultiTx {
@@ -514,6 +517,20 @@ impl StellarMultiTx {
         Ok(Sha256::digest(&payload).into())
     }
 
+    /// This key's ed25519 signature over the transaction, to hand to whoever
+    /// will submit it (as `StellarSignature::Ed25519Made`).
+    pub fn ed25519_signature(&self, network_passphrase: &str, secret: &[u8; 32]) -> Result<[u8; 64]> {
+        Ok(iroh::SecretKey::from_bytes(secret).sign(&self.hash(network_passphrase)?).to_bytes())
+    }
+
+    /// Whether `signature` is `public`'s signature over this transaction.
+    pub fn ed25519_signature_valid(&self, network_passphrase: &str, public: &[u8; 32], signature: &[u8; 64]) -> bool {
+        let (Ok(hash), Ok(key)) = (self.hash(network_passphrase), iroh::PublicKey::from_bytes(public)) else {
+            return false;
+        };
+        key.verify(&hash, &iroh::Signature::from_bytes(signature)).is_ok()
+    }
+
     /// The base64 TransactionEnvelope with these signatures (none for a
     /// transaction a pre-authorized signer covers).
     pub fn envelope_base64(&self, network_passphrase: &str, signatures: &[StellarSignature]) -> Result<String> {
@@ -529,6 +546,10 @@ impl StellarMultiTx {
                     let key = iroh::SecretKey::from_bytes(secret);
                     envelope.fixed(&key.public().as_bytes()[28..32]);
                     envelope.var(&key.sign(&hash).to_bytes());
+                }
+                StellarSignature::Ed25519Made { public, signature } => {
+                    envelope.fixed(&public[28..32]);
+                    envelope.var(*signature);
                 }
                 StellarSignature::HashXPreimage(preimage) => {
                     if preimage.len() > 64 {
