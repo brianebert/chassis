@@ -200,17 +200,23 @@ Most important first.
    bind each payment to one chassis, e.g. a memo naming the chassis's endpoint
    id, which `payment-widget.js` would have to set.
 
-7. **A swap taker that goes offline can lose its bitcoin.** Once the
-   maker redeems the bitcoin (publishing the secret), the taker has until
-   `reclaim_after`, at least W/2 and 3 hours by default, to claim the
-   USDC. If its chassis is asleep or off for all of that, the maker's
-   chassis submits the pre-authorized reclaim and takes the USDC back
-   (`maker_watch`/`taker_watch`, `src/swap.rs`). That is inherent to hash
-   time locks, so the fix is operational: a longer
-   `BOTTOM_UP_SWAP_WINDOW_SECS`, keeping the taker awake for the swap, or
-   a watchtower that claims on the taker's behalf. Also: a taker that
-   crashes between broadcasting its lock and saving the lock's txid needs
-   its refund found by hand. See [SWAPS.md](SWAPS.md#staying-online).
+7. **A swap taker that goes offline can lose its bitcoin to a modified
+   maker.** At Accept the taker signs the escrow's buyer transaction and
+   sends the signature in `Locked`; an unmodified maker submits that claim,
+   with the secret, in the same step as its bitcoin redeem
+   (`deliver_claim`, `src/swap.rs`), and never reclaims after redeeming. So
+   with an unmodified maker an offline taker loses nothing. But the reclaim
+   is pre-authorized and anyone can submit it after `reclaim_after`, so a
+   maker running changed code could redeem, skip the delivery and reclaim.
+   Against that, the taker has to claim for itself before `reclaim_after`,
+   at least W/2 and 3 hours by default after the redeem; if it can't, the
+   swap ends `lost`. That part is inherent to hash time locks. The
+   remaining fix is a watchtower: the same signature given to an always-on
+   chassis the taker trusts, which submits the claim when the secret
+   appears on bitcoin. Until then: a longer `BOTTOM_UP_SWAP_WINDOW_SECS`,
+   or keeping the taker awake for the swap. Also: a taker that crashes
+   between broadcasting its lock and saving the lock's txid needs its
+   refund found by hand. See [SWAPS.md](SWAPS.md#staying-online).
 
 ## Data integrity
 

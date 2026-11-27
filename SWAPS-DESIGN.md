@@ -1,0 +1,385 @@
+# How swaps are built
+
+This is the implementation behind [SWAPS.md](SWAPS.md): what each piece of
+code does, the order things happen in, and why. SWAPS.md says how to use
+swaps; this says how they work. Keep it in step with the code: when
+`src/swap.rs`, `src/swap_escrow.rs`, `src/swap_htlc.rs` or
+`src/bitcoin_rpc.rs` change, change this too.
+
+Function names are given instead of line numbers, so this stays findable
+as the files move.
+
+## The idea
+
+Two chassis trade USDC on Stellar for bitcoin with no one in between. The
+**maker** has USDC and wants bitcoin; the **taker** has bitcoin and wants
+USDC. Only that direction exists.
+
+The trade is an atomic swap: two locks, one on each chain, opened by the
+same secret. The maker picks a random 32-byte secret and locks the USDC
+to its sha256 hash. The taker locks the bitcoin to the same hash. To take
+the bitcoin, the maker has to publish the secret on the bitcoin chain, and
+once it's public the taker uses it to take the USDC. Each lock also has a
+time after which its owner can take the money back, so if either side
+stops, both get their own money back.
+
+| Piece | File | What it does |
+|---|---|---|
+| Swap protocol and driver | `src/swap.rs` | Messages between the two chassis, the saved record of each swap, and the loop that moves every swap forward |
+| Stellar lock | `src/swap_escrow.rs` | A one-off escrow account holding the USDC, built from classic Stellar signers (no smart contract) |
+| Bitcoin lock | `src/swap_htlc.rs` | A P2WSH hash time lock script, its per-swap keys, and the transactions that spend it |
+| Chain access | `src/bitcoin_rpc.rs` | bitcoind JSON-RPC, directly or through another chassis over iroh |
+| Wallet page | `src/pages/wallet.html` | The Swaps card: offer, accept, decline, and each swap's state |
+
+## The two locks
+
+### Stellar: the escrow account (`swap_escrow.rs`)
+
+`create_escrow` runs on the maker when it makes an offer. It does two
+Stellar transactions:
+
+1. **Create and fund.** A fresh account E is created from a random key with
+   5 XLM (enough reserve for one trustline and four signers, plus fees),
+   gets a USDC trustline, and receives the swap's USDC. One transaction,
+   signed by the maker and by E's key.
+2. **Seal.** E sets every threshold to 2, its own key's weight to 0, and
+   adds four signers:
+
+   | Signer | Weight |
+   |---|---|
+   | The taker's Stellar key | 1 |
+   | `HashX(sha256(secret))`: anyone who shows the secret | 1 |
+   | Pre-authorized **reclaim** transaction | 2 |
+   | Pre-authorized **close** transaction | 2 |
+
+   After this E's own key can't sign anything, and it's thrown away.
+
+Three transactions are fixed at the moment of sealing, by
+`escrow_transactions`:
+
+| Transaction | Sequence | Valid from | Does |
+|---|---|---|---|
+| **buyer** | s+2 | any time | Pays the USDC to the taker. Needs the taker's signature *and* the secret (1 + 1 = 2) |
+| **reclaim** | s+2 | `reclaim_after` | Pays the USDC back to the maker. Pre-authorized, so it needs no signature |
+| **close** | s+3 | `reclaim_after` | Removes the trustline and merges E into the maker, returning its XLM |
+
+`s` is E's sequence number when it was created. Buyer and reclaim share
+s+2, so whichever lands first makes the other invalid forever: the USDC can
+go to the taker or back to the maker, never both. Close works after either.
+Needing both the taker's key and the secret for the buyer transaction means
+someone who reads the secret off bitcoin still can't take the USDC.
+
+If the seal fails after the funding went through, E's key still works, so
+`create_escrow` sends everything back to the maker straight away.
+
+The maker sends the three transactions (as base64 envelopes) in the offer.
+`redeem_escrow` is the taker signing and submitting the buyer transaction;
+`submit_preauthorized` submits reclaim or close.
+
+### Bitcoin: the hash time lock (`swap_htlc.rs`)
+
+The taker pays the bitcoin to a P2WSH output with this script
+(`htlc_script`):
+
+```
+OP_IF
+    OP_SHA256 <hash> OP_EQUALVERIFY <maker key>     redeem: the secret + the maker's signature
+OP_ELSE
+    <refund_after> OP_CHECKLOCKTIMEVERIFY OP_DROP <taker key>     refund: after the time, the taker
+OP_ENDIF
+OP_CHECKSIG
+```
+
+- **Keys.** Each swap uses its own ECDSA key on each side, `swap_key`,
+  derived from the wallet's seed at `m/7700'/1'/<index>'`. The index is the
+  first 31 bits of `sha256("chassis-swap:<swap id>")`. So the recovery words
+  plus the swap id are always enough to re-derive it.
+- **Time.** `refund_after` is an absolute Unix time, checked against the
+  chain's median time past, so it compares directly with the Stellar
+  escrow's wall-clock times.
+- **Spending.** `spend_htlc` builds the redeem or the refund: one input, one
+  output to this wallet, a fee of `fee_rate` × 180 vbytes. The redeem's
+  witness is `<signature> <secret> 0x01 <script>`, and the refund's is
+  `<signature> <empty> <script>` with the transaction's lock time set to
+  `refund_after`. The `0x01` has to be exactly that byte: segwit's
+  MINIMALIF rule rejects any other "true", and an earlier version that
+  pushed `0x51` was refused by bitcoind.
+- **Reading the secret.** `preimage_from_spend` looks at the transaction
+  that spent the lock. A redeem has four witness items and the second is the
+  secret, which is accepted only if it hashes to the swap's hash. A refund
+  has three, so it yields nothing.
+
+## Timing
+
+`W` is the swap window (`BOTTOM_UP_SWAP_WINDOW_SECS`, default 6 hours,
+minimum 300 seconds), counted from the offer:
+
+| Time | Set by | Meaning |
+|---|---|---|
+| `reclaim_after` = offer + W | the maker, in the escrow | Reclaim and close become valid |
+| `refund_after` = `reclaim_after` − W/3 | the taker, in the bitcoin script | The taker's refund becomes valid |
+| `refund_after` − W/6 | the maker's own rule | After this the maker won't redeem |
+
+Why this order:
+
+- The maker redeems at least W/6 before any refund is possible, so its
+  redeem is confirmed (or at least in the mempool) before the taker could
+  race it with a refund.
+- After the maker's last chance to redeem, the taker still has at least
+  W/6 + W/3 = W/2 before `reclaim_after` to claim the USDC.
+- The taker won't accept an offer unless at least W/3 is left before
+  `refund_after` (`swap_accept`), and an offer still waiting for an answer
+  expires on the same rule (`step`, Incoming).
+
+With the default 6 hours: refund after 4 h, the maker's last redeem at 3 h,
+and the taker has at least 3 h to claim.
+
+## Messages (`chassis/swap/1`)
+
+The two chassis talk on their own iroh protocol, `SWAP_ALPN`. Every
+message is one connection with one request and one reply (`send_message`,
+`SwapProtocol`), JSON, at most 64 KiB, with a 30-second limit.
+
+| Message | From → to | Carries |
+|---|---|---|
+| `Hello` | maker → taker | Nothing. The reply gives the taker's Stellar account and bitcoin network |
+| `Offer` | maker → taker | Swap id, amounts, hash, both Stellar accounts, the maker's bitcoin key, the escrow account and its three transactions, `reclaim_after`, `W`, confirmations needed |
+| `Locked` | taker → maker | The lock's txid and output, `refund_after`, the taker's bitcoin key, and the taker's signature over the escrow's buyer transaction (see below) |
+| `Redeemed` | maker → taker | The redeem's txid |
+| `Declined` | taker → maker | The swap id |
+
+Rules for incoming messages (`handle_message`):
+
+- A message about an existing swap is accepted only from that swap's own
+  counterparty, and only in the role that would send it.
+- Resends are expected and answered `ok` without doing anything twice (an
+  `Offer` already on file from the same peer, a `Locked` already recorded).
+- An offer is refused if its id is malformed or already used, it's for
+  another bitcoin network, it names a different Stellar account for this
+  wallet, this chassis already has 20 offers waiting, a key or the hash
+  doesn't parse, or the terms don't make sense (zero amounts, more than 6
+  confirmations, a window under 300 s).
+- **Nothing a peer says is trusted.** An offer is checked on Horizon before
+  it's shown, and again at Accept. A `Locked` is recorded, but the maker only
+  acts once it sees the lock on bitcoin paying the agreed amount to the
+  agreed script. `Redeemed` only changes the note; the taker acts on the
+  redeem it finds on bitcoin.
+
+**The outbox.** A message that has to get through is saved in the swap's
+record (`outbox`) before it's sent. `flush_outbox` sends it on every pass
+of the driver until the other side acknowledges it, so a peer that's
+asleep or restarting gets it later. If the peer answers with a refusal,
+the message is dropped and the refusal goes in the note.
+
+## What the taker checks (`validate_escrow`)
+
+Before the owner sees Accept, and again when they click it, the taker
+proves from Horizon that only it can take the USDC before `reclaim_after`:
+
+1. It rebuilds the buyer, reclaim and close transactions itself from E's
+   current sequence number, the two accounts, the amount and
+   `reclaim_after`, and requires the offered ones to be identical, byte for
+   byte.
+2. E's thresholds are exactly 2/2/2.
+3. E's signers are exactly the five expected: E's own key at weight 0, the
+   taker's key at 1, the hash at 1, and the hashes of the reclaim and close
+   transactions at 2. Nothing more and nothing less.
+4. E holds exactly the agreed USDC, and has no sponsorships.
+5. The taker's own account exists and has a USDC trustline, so the buyer
+   transaction can land.
+
+The verdict is saved as `validation` ("ok" or the reason), and the page
+offers Accept only when it's "ok".
+
+## The saved record
+
+Each swap is one JSON file, `swaps/<id>.json` in the wallet directory
+(inside `DATA_DIR`), mode 0600. `save_swap` writes a new file and renames
+it over the old one, so a crash never leaves half a record. The record
+(`SwapRecord`) holds the terms, both sides' keys, the escrow offer, the
+times, the lock and every transaction id, the outbox, the taker's
+validation verdict and a human `note`. On the maker it also holds the
+secret, which `public_view` strips before anything reaches the page.
+
+The swap id is 16 random bytes in hex, chosen by the maker. A lock
+(`swaps_lock`) makes sure only one thing changes swap records at a time.
+
+## States
+
+| State | Role | Meaning | Finished |
+|---|---|---|---|
+| `offered` | maker | Escrow sealed and offered; waiting for the taker's bitcoin | |
+| `incoming` | taker | An offer waiting for the owner | |
+| `declined` | taker | The owner said no | yes |
+| `expired` | taker | Too late to accept safely | yes |
+| `locked` | taker | Bitcoin locked; waiting for the maker's redeem | |
+| `btc_redeemed` | maker | The maker has the bitcoin; the escrow closes after `reclaim_after` | |
+| `reclaiming` | maker | No usable bitcoin came; taking the USDC back | |
+| `refunded` | taker | The maker never redeemed; bitcoin refunded | yes |
+| `done` | either | Taker: USDC claimed. Maker: escrow closed | yes |
+| `lost` | taker | The maker redeemed the bitcoin, but the reclaim landed before this chassis claimed the USDC | yes |
+
+The trade itself is over when the taker reaches `done`. The maker's
+`btc_redeemed` only waits to close the escrow and get its XLM back, which
+the escrow allows only after `reclaim_after`.
+
+## How a swap runs
+
+### Making the offer (`swap_offer`, maker)
+
+1. Check that this chassis has a bitcoind backend, the peer id is valid and
+   isn't this chassis.
+2. `Hello` to the taker: get its Stellar account and check it's on the same
+   bitcoin network.
+3. Make the swap id and the secret, set `reclaim_after` = now + W, derive
+   the maker's swap key.
+4. `create_escrow`: fund and seal E on Stellar.
+5. Save the record as `offered` with the `Offer` in the outbox, and try to
+   send it.
+
+### Receiving it (`handle_message`, taker)
+
+Check the offer (above), save it as `incoming`, run `validate_escrow`, and
+save the verdict. The page shows it under Needs you.
+
+### Accepting (`swap_accept`, taker)
+
+1. Check the escrow again on Horizon.
+2. Set `refund_after` = `reclaim_after` − W/3, and refuse (state `expired`)
+   if less than W/3 is left before it.
+3. Build the script, and **save the refund terms first**, so a crash after
+   the bitcoin moves still knows how to get it back.
+4. Sign the escrow's buyer transaction with this wallet's Stellar key
+   (`taker_claim_signature`). That signature is half of what the claim
+   needs; the other half is the secret.
+5. Pay `btc_sats` to the script's P2WSH address from the wallet
+   (`bitcoin_pay_to_script`), record the lock as `locked`, and send
+   `Locked` with the signature.
+
+### The maker delivers the claim
+
+The taker shouldn't have to be online to claim its USDC, so it hands the
+maker its signature over the buyer transaction in `Locked`. The maker keeps
+it only if it verifies against the taker's Stellar key and the buyer
+transaction (`claim_signature_valid`). Right after broadcasting its bitcoin
+redeem, the maker adds the secret and submits the buyer transaction itself
+(`deliver_claim`, `claim_for_taker`). The transaction pays only the taker
+and can't be changed, so the signature is no use for anything else.
+
+Before submitting, the maker asks Horizon which escrow transaction has
+landed, so it doesn't race a claim the taker already made. Until the claim
+has landed (`taker_paid`), every pass in `btc_redeemed` tries again. The
+taker can still claim for itself as before; whichever submission lands
+first wins, and the other fails harmlessly, because both are the same
+transaction. A `Locked` from a chassis built before this has no signature,
+and then only the taker claims.
+
+### The driver (`spawn_swap_driver`, `step`)
+
+Every 10 seconds, for every unfinished swap, the driver flushes the outbox
+and then takes the next step for the swap's role and state:
+
+**Maker, `offered`** (`maker_watch`):
+- No lock reported, and `reclaim_after` has passed → `reclaiming`.
+- The lock transaction isn't on bitcoin yet → wait.
+- Work out where the lock confirmed: the tip minus its confirmations. The
+  search for a spender starts one block before that (in case the tip moved
+  between the two calls), and covers only the mempool while the lock is
+  unconfirmed. That height is saved as the lock's `from_height`. It comes
+  from the chain, not from the taker's `Locked` message.
+- The lock is already spent: by a redeem → `btc_redeemed` (for example after
+  a restart); by a refund → forget the lock and wait to reclaim.
+- The lock doesn't pay exactly `btc_sats` to the agreed script → ignore it.
+- Fewer confirmations than agreed (1) → wait.
+- Too close to `refund_after` (within W/6) → don't redeem; reclaim after
+  `reclaim_after`.
+- Otherwise: redeem with the secret, broadcast, → `btc_redeemed`, send
+  `Redeemed`.
+
+**Taker, `locked`** (`taker_watch`):
+- Look for the transaction spending the lock. A redeem → take the secret
+  from it. A refund → `refunded`.
+- With the secret, first ask Horizon which of the escrow's two USDC
+  transactions has landed (`escrow_outcome`, looking each up by its hash,
+  which signatures don't change): the buyer → `done` (the claim landed
+  before a crash could record it); the reclaim → `lost`, since the claim can
+  never succeed now; neither → sign and submit the buyer transaction →
+  `done`.
+- Otherwise, once the chain's median time past is past `refund_after`:
+  broadcast the refund → `refunded`.
+
+**Maker, `btc_redeemed`**: deliver the taker's claim if it hasn't landed
+yet. Then, after `reclaim_after`:
+- E already gone → `done`.
+- E's USDC is 0 (the taker claimed) → submit close → `done`.
+- E still holds the USDC → leave it. The maker already has the bitcoin, so
+  this code never reclaims; the USDC waits for the taker.
+
+**Maker, `reclaiming`**: submit reclaim if E still holds USDC, then close →
+`done`.
+
+**Taker, `incoming`**: expire the offer once it's too late to accept
+safely.
+
+### Declining (`swap_decline`, taker)
+
+Mark the swap `declined` and send `Declined`. The maker's USDC stays in
+the escrow until `reclaim_after`; nothing can release it sooner.
+
+## Chain access (`bitcoin_rpc.rs`)
+
+Swaps need bitcoind, because finding the transaction that spends the lock
+(`BitcoinRpc::spender`) means looking through the mempool and then whole
+blocks, which an Esplora server doesn't offer in this form. `bitcoind()`
+in `swap.rs` refuses to start a swap with the Esplora backend.
+
+`BitcoinRpc` has two transports:
+
+- **HTTP:** `BOTTOM_UP_BITCOIN_RPC_URL` with `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE`
+  (`user:password`, or bitcoind's `.cookie`). Batches of 50 calls.
+- **Iroh:** `BOTTOM_UP_BITCOIN_RPC_PEER` names a chassis that serves its
+  bitcoind (`BOTTOM_UP_BITCOIN_RPC_SERVE`). The same JSON-RPC bodies go over
+  `chassis/bitcoin-rpc/1`, one connection per request, in batches of 10 so a
+  reply of whole blocks stays small. The serving chassis checks its access
+  rule and a per-client rate limit, rebuilds each call from its method and
+  params, refuses anything outside seven read and broadcast methods, and
+  forwards the rest with its own credentials (`serve_rpc_request`). An
+  earlier version reused one connection, and a client stalled for minutes
+  after the serving chassis restarted, so each request now dials afresh.
+
+The calls swaps make: `getblockchaininfo` (tip height and median time
+past), `getblockhash` and `getblock` (scanning for the lock's spender),
+`getrawmempool` and `getrawtransaction` (the mempool, and the lock's
+confirmations), `estimatesmartfee`, and `sendrawtransaction` (redeem and
+refund).
+
+## Known gaps
+
+Fixed so far: the maker used to search for the lock's spender from block 0
+on every pass; a taker whose claim could no longer land (the reclaim got
+there first) retried forever; and a taker had to be online to claim. All
+three are described above.
+
+- **The wallet's own scan also starts from block 1** with a bitcoind
+  backend, so a new wallet on signet or testnet4 reads the whole chain. In
+  practice the bitcoind backend, and so swaps, is regtest-only for now.
+- **The offline-taker risk depends on the maker.** An unmodified maker
+  delivers the taker's claim in the same step as its redeem, and never
+  reclaims after redeeming, so with it an offline taker loses nothing. But
+  the reclaim is pre-authorized, so after `reclaim_after` anyone holding it
+  can submit it, and a modified maker could redeem the bitcoin, skip the
+  delivery and reclaim. A taker that stays offline from the redeem until
+  then can still lose the USDC to such a maker. The remaining fix is a
+  watchtower: the taker gives the same signature to an always-on chassis it
+  trusts, which submits the claim when it sees the secret on bitcoin.
+- **A message to an offline peer holds up the driver.** The driver sends
+  each swap's outbox before stepping it, one swap at a time, and a send to a
+  chassis that's down waits up to 30 seconds. So a pending message to an
+  offline peer delays every swap's next step by that much.
+- **A crash between the lock's broadcast and its save** leaves the taker's
+  record with the refund terms but without the lock's txid, so the refund
+  has to be found by hand.
+- **The swap driver reads the wallet key every 10 seconds** while any swap
+  is unfinished. With the key in the login Keychain and a binary the
+  Keychain doesn't trust yet, that can mean repeated prompts.
+- **The `Declined` note shows `reclaim_after` as a raw Unix time.**

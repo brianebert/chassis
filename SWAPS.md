@@ -16,6 +16,9 @@ only POSTs carrying the wallet page's own `Origin` (see [Routes](#routes)).
 That is browser isolation, not authentication against local programs,
 which can construct their own HTTP headers.
 
+How swaps are implemented, for anyone changing the code, is in
+[SWAPS-DESIGN.md](SWAPS-DESIGN.md).
+
 ## The bitcoin wallet
 
 - **Keys:** the same recovery words and passphrase as the Stellar account
@@ -137,12 +140,20 @@ claim the USDC before the maker could reclaim it.
 
 ### Staying online
 
-**The taker's chassis must be running during that W/2.** If the maker
-redeems the bitcoin and the taker's chassis is asleep or off until after
-`reclaim_after`, the maker's chassis reclaims the USDC: the taker has
-given up its bitcoin and gets nothing. A laptop asleep overnight is
-enough, with the default window. Keep the taker's chassis awake for the
-length of the swap, or set a longer window.
+**With an unmodified maker, the taker can be offline.** When it accepts,
+the taker signs the transaction that pays it the USDC and gives that
+signature to the maker. The maker adds the secret and submits it in the
+same step as taking the bitcoin, so the USDC reaches the taker whether its
+chassis is running or not.
+
+**Against a modified maker, the taker's chassis must be running during
+that W/2.** The maker's reclaim is pre-signed, so once `reclaim_after`
+passes anyone holding it can submit it. A maker running changed code could
+take the bitcoin, not deliver the claim, and reclaim the USDC: if the
+taker's chassis is asleep or off until then, the taker has given up its
+bitcoin and gets nothing (the swap shows `lost`). A laptop asleep overnight
+is enough, with the default window. Trade with makers you trust, keep the
+taker's chassis awake for the length of the swap, or set a longer window.
 
 The maker missing its chance is safe for both sides: if it doesn't
 redeem in time, the taker refunds its bitcoin and the maker reclaims its
@@ -179,6 +190,8 @@ uses 403, a missing wallet or route uses 404, and the wrong method uses 405.
 | `swap/accept` | `{id}` | The swap after locking the bitcoin, or `{pending: true}` as above |
 | `swap/decline` | `{id}` | The declined swap |
 
-Maker states are `offered`, `btc_redeemed`, `reclaiming`, `done` and
-`expired`. Taker states are `incoming`, `declined`, `locked`, `refunded`,
-`done` and `expired`.
+Maker states are `offered`, `btc_redeemed`, `reclaiming` and `done`.
+Taker states are `incoming`, `declined`, `locked`, `refunded`, `lost`,
+`done` and `expired`. `lost` means the maker took the bitcoin and the USDC
+went back to the maker before the taker claimed it: see
+[Staying online](#staying-online).
