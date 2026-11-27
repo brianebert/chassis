@@ -103,6 +103,9 @@ fn esplora_url(net: &BitcoinNetwork) -> String {
         .unwrap_or_else(|| net.esplora.to_string())
 }
 
+/// Blocks fetched and applied at a time when scanning with bitcoind.
+const RPC_SYNC_CHUNK: u32 = 100;
+
 /// How this chassis sees the bitcoin chain.
 pub(crate) enum BitcoinBackend {
     Esplora(esplora_client::AsyncClient),
@@ -238,12 +241,20 @@ async fn synced<'a>(
                     *current = BitcoinState { key, wallet: watch_only_wallet(seed, net)?, scanned: false, rpc_tip: None };
                 }
             }
-            let from = current.rpc_tip.map_or(1, |(height, _)| height + 1);
-            if from <= tip {
-                for (height, block) in rpc.blocks(from, tip).await? {
+            // In chunks, each applied as soon as it arrives: the scan can
+            // outlast the page's request (which the host cancels after
+            // HOST_REQUEST_TIMEOUT), and progress kept in the shared state
+            // lets the next request carry on instead of starting over -
+            // which, once the chain took longer than one request to read
+            // through a serving chassis, meant it never finished.
+            let mut from = current.rpc_tip.map_or(1, |(height, _)| height + 1);
+            while from <= tip {
+                let to = (from + RPC_SYNC_CHUNK - 1).min(tip);
+                for (height, block) in rpc.blocks(from, to).await? {
                     current.wallet.apply_block(&block, height).context("applying a block")?;
                     current.rpc_tip = Some((height, block.block_hash()));
                 }
+                from = to + 1;
             }
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
             let mempool = rpc.mempool().await?;
