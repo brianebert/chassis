@@ -29,7 +29,7 @@ stops, both get their own money back.
 | Stellar lock | `src/swap_escrow.rs` | A one-off escrow account holding the USDC, built from classic Stellar signers (no smart contract) |
 | Bitcoin lock | `src/swap_htlc.rs` | A P2WSH hash time lock script, its per-swap keys, and the transactions that spend it |
 | Chain access | `src/bitcoin_rpc.rs` | bitcoind JSON-RPC, directly or through another chassis over iroh |
-| Wallet page | `src/pages/wallet.html` | The Swaps card: offer, accept, decline, and each swap's state |
+| Wallet page | `src/pages/wallet.html` | The Swaps card: offer, accept, decline, and each swap's state, rate and next deadline |
 
 ## The two locks
 
@@ -133,6 +133,9 @@ Why this order:
 
 With the default 6 hours: refund after 4 h, the maker's last redeem at 3 h,
 and the taker has at least 3 h to claim.
+
+The wallet page repeats these formulas (`swapNext` in `wallet.html`) to
+show each swap's next deadline. Change both together.
 
 ## Messages (`chassis/swap/1`)
 
@@ -354,6 +357,28 @@ safely.
 Mark the swap `declined` and send `Declined`. The maker's USDC stays in
 the escrow until `reclaim_after`; nothing can release it sooner.
 
+## The wallet page (`wallet.html`)
+
+The Swaps card polls `swap/list` every 5 seconds and redraws from it.
+- **Surviving the redraw:** the offer form, the take block, the status
+  line and whether the Finished fold is open live outside the redraw.
+  A refresh is skipped while an input has focus.
+- **Sections:**
+  - *Needs you* holds only `incoming`. The taker's `locked` used to sit
+    there too, but since the maker delivers the claim there is nothing for
+    the owner to do. It now gets a quiet note: the maker hands the USDC
+    over, and keeping the chassis on until `reclaim_after` is a backup.
+  - Other unfinished swaps come next.
+  - Finished ones fold into a `<details>`.
+- **Labels:**
+  - The page derives a few labels beyond the bare state: `offered` with a
+    `lock` reads "their bitcoin is locked - redeeming it".
+  - `btc_redeemed` reads "handing over the USDC" or "USDC handed over",
+    from `taker_paid`.
+- **Times** come from the record (`window`, `reclaim_after`,
+  `refund_after`) and are formatted in the browser. Notes written by Rust
+  carry no raw timestamps.
+
 ## Chain access (`bitcoin_rpc.rs`)
 
 Swaps need bitcoind, because finding the transaction that spends the lock
@@ -381,13 +406,56 @@ past), `getblockhash` and `getblock` (scanning for the lock's spender),
 confirmations), `estimatesmartfee`, and `sendrawtransaction` (redeem and
 refund).
 
+## Two-way swaps (options, not built)
+
+Today only the USDC holder can start a swap. Making swaps two-way means a
+bitcoin holder can start one too. The constraint: the side that makes the
+secret must hold the lock that expires last, because revealing the secret
+(by taking the other side's coins) has to leave the other side time to use
+it. Here the USDC side makes the secret, its escrow lasts W, and the bitcoin
+lock expires at 2W/3. `validate_escrow`, the W/6 redeem cutoff, the `lost`
+handling and claim delivery all assume that arrangement.
+
+**Option A, preferred: a request step in front of today's swap.** Who
+*proposes* a swap is separated from who *holds the secret*; the USDC side
+always holds it.
+
+1. The bitcoin holder's chassis sends a new `Request` message (amounts,
+   network, a request id) and saves the request.
+2. The USDC holder's card shows it under Needs you; the owner accepts.
+3. The USDC holder's chassis runs `swap_offer` as now, with the request id
+   in the `Offer`.
+4. The bitcoin holder's chassis accepts on its own, since its owner agreed
+   to these terms in the request, but only if the id matches a pending
+   request, the amounts and network are identical, `validate_escrow` passes
+   and there is time left by the usual Accept rule. Otherwise the offer
+   waits for a manual decision.
+5. From there the swap runs exactly as today.
+
+Cost: one message, a request record, the auto-accept check, a request row
+on the card, a direction choice on the offer form, docs. The locks, timing,
+checks and recovery paths are untouched. Trade-off: the USDC side still
+commits first. Today that gives the bitcoin side a free option (sit on a
+funded escrow, lock only if the price still suits it); auto-accept removes
+most of it for requests.
+
+**Option B: the bitcoin side holds the secret.** It locks bitcoin first with
+the longest timeout; the USDC holder escrows with a shorter one; the bitcoin
+holder claims the USDC, revealing the secret on Stellar; the USDC holder
+reads it from Horizon and redeems. This mirrors the whole protocol: a
+different escrow, reading the secret out of a Stellar transaction's
+signatures, reversed timing, new bitcoin-side checks and every recovery path
+rebuilt. About as much work as the original swaps plus a full new round of
+live tests, and its only gain is that the starting side locks first.
+
 ## Known gaps
 
 Fixed so far: the maker used to search for the lock's spender from block 0
 on every pass; a taker whose claim could no longer land (the reclaim got
 there first) retried forever; a taker had to be online to claim; and a
 message to an offline peer held up every swap for 30 seconds a pass. All
-four are described above.
+four are described above. The `Declined` note no longer shows a raw Unix
+time; the wallet page shows each unfinished swap's next deadline instead.
 
 - **The wallet's own scan also starts from block 1** with a bitcoind
   backend, after every restart, so a new wallet on signet or testnet4 reads
@@ -417,4 +485,3 @@ four are described above.
 - **The swap driver reads the wallet key every 10 seconds** while any swap
   is unfinished. With the key in the login Keychain and a binary the
   Keychain doesn't trust yet, that can mean repeated prompts.
-- **The `Declined` note shows `reclaim_after` as a raw Unix time.**

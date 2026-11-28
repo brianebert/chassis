@@ -7,8 +7,9 @@ words, where its key is stored, paying apps) see
 [PAYMENTS.md](PAYMENTS.md#the-chassis-wallet).
 
 > **Experimental and test-network only.** A swap taker can lose its bitcoin
-> if its chassis stays offline through the claim window. Keep it awake for
-> the swap and read [Staying online](#staying-online) before accepting one.
+> to a maker running modified code if the taker's chassis is offline from
+> the maker's redeem until the escrow's reclaim time. Read
+> [Staying online](#staying-online) before accepting a swap.
 
 Everything here is on the wallet page, `http://wallet.localhost:<port>/`,
 and its API. Browser apps on other origins can't use it: the API accepts
@@ -81,7 +82,9 @@ The **maker** has USDC and wants bitcoin; the **taker** has bitcoin and
 wants USDC. Each is a chassis, and each side needs bitcoind, its own
 (`BOTTOM_UP_BITCOIN_RPC_URL`) or another chassis's
 (`BOTTOM_UP_BITCOIN_RPC_PEER`), because finding the transaction that spends
-the bitcoin lock is a bitcoind query. Only this direction exists so far.
+the bitcoin lock is a bitcoind query. Only this direction exists so far:
+a bitcoin holder can't start a swap. The options for adding that are in
+[SWAPS-DESIGN.md](SWAPS-DESIGN.md#two-way-swaps-options-not-built).
 
 Settlement is two hash time locks on one secret:
 
@@ -110,10 +113,14 @@ How a swap runs:
    checks them byte for byte against what the offer says, then checks
    the escrow's signers, thresholds and exact USDC balance on Horizon. The
    wallet page shows the offer with that verdict.
-3. The taker's owner clicks Accept. The taker locks the bitcoin.
+3. The taker's owner clicks Accept. The taker locks the bitcoin and sends
+   the maker its signature over the transaction that pays it the USDC.
 4. After one confirmation the maker redeems the bitcoin, which publishes
    the secret on the bitcoin chain.
-5. The taker reads the secret from that transaction and claims the USDC.
+5. In the same step the maker adds the secret to the taker's signed claim
+   and submits it, so the USDC reaches the taker. A taker that's running
+   also reads the secret off bitcoin and submits the same claim itself;
+   whichever lands first counts.
 6. After `reclaim_after`, the maker closes the escrow and gets its
    reserve XLM back.
 
@@ -123,6 +130,29 @@ swap's saved record (`swaps/<id>.json` in the wallet's directory, in
 `chassis/swap/1`, are accepted only from the swap's own counterparty, and
 are resent until acknowledged. Nothing a peer sends is trusted until it
 has been checked on bitcoin or on Horizon.
+
+### On the wallet page
+
+The Swaps card on the wallet page lists:
+
+- **Needs you:** offers waiting for Accept or Decline. Accept appears only
+  when the escrow check passed, and asks for a second click to confirm.
+- **In progress:** every other unfinished swap.
+- **Finished:** completed swaps, folded away.
+
+Each swap shows its state, your role, the other chassis's id (first 8
+characters), the amounts, the rate in USDC per bitcoin, and the latest
+note. An unfinished swap also shows its next deadline from the
+[timing](#timing) below, as a time and how far off it is. For example:
+
+- an offer must be accepted by `reclaim_after` - 2W/3, or it lapses;
+- a locked bitcoin refunds after `refund_after`;
+- the maker's escrow closes after `reclaim_after`.
+
+**Make an offer** takes the taker chassis's swap id, the USDC and the sats.
+It shows the resulting rate as you type, and asks for a second click
+before escrowing. **Take an offer** shows this chassis's swap id, to give
+to a maker.
 
 ### Timing
 
@@ -185,12 +215,14 @@ uses 403, a missing wallet or route uses 404, and the wrong method uses 405.
 |---|---|---|
 | `bitcoin` | `{}` | `{network, address, address_index, confirmed_sats, pending_sats, spendable_sats, recent: [{txid, net_sats, confirmed_at}], explorer_tx, faucet}` |
 | `bitcoin/send` | `{address, sats, fee_rate?}` (`fee_rate` in sat/vB; estimated when omitted) | `{txid, fee_sats, explorer_tx}` |
-| `swap/list` | `{}` | `{endpoint_id, window_secs, swaps: [...]}`. Each swap is its saved record without its secret: `id`, `role` (`maker` or `taker`), `peer`, `state`, amounts (`btc_sats`, `usdc_stroops`), the times, transaction ids, the taker's `validation` verdict, a human `note`, and `finished` |
+| `swap/list` | `{}` | `{endpoint_id, window_secs, swaps: [...]}`. Each swap is its saved record without its secret: `id`, `role` (`maker` or `taker`), `peer`, `state`, amounts (`btc_sats`, `usdc_stroops`), the times (`created_at`, `updated_at`, `window`, `reclaim_after`, `refund_after`), the bitcoin `lock`, transaction ids, the maker's `taker_paid`, the taker's `validation` verdict, a human `note`, and `finished` |
 | `swap/offer` | `{peer, btc_sats, usdc}`: the taker chassis's endpoint id, the bitcoin wanted in sats, and the USDC offered | The new swap, or `{pending: true}` if it takes over 20 seconds (it keeps running; `swap/list` shows the result) |
 | `swap/accept` | `{id}` | The swap after locking the bitcoin, or `{pending: true}` as above |
 | `swap/decline` | `{id}` | The declined swap |
 
-Maker states are `offered`, `btc_redeemed`, `reclaiming` and `done`.
+Maker states are `offered` (which lasts until the maker redeems, so it
+covers the taker's lock confirming), `btc_redeemed`, `reclaiming` and
+`done`.
 Taker states are `incoming`, `declined`, `locked`, `refunded`, `lost`,
 `done` and `expired`. `lost` means the maker took the bitcoin and the USDC
 went back to the maker before the taker claimed it: see
