@@ -296,8 +296,12 @@ pub(crate) async fn wallet_api(
             let btc_sats = request.get("btc_sats").and_then(|v| v.as_u64()).context("enter the bitcoin amount in sats")?;
             let usdc = request.get("usdc").and_then(|v| v.as_f64()).context("enter the USDC amount")?;
             let usdc_stroops = wallet::to_stroops(usdc)?;
+            let window = match request.get("window_secs") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(v.as_u64().context("window_secs must be a whole number of seconds")?),
+            };
             let endpoint = endpoint.clone();
-            swap_task(tokio::spawn(async move { swap_offer(&endpoint, config, &peer, btc_sats, usdc_stroops).await })).await
+            swap_task(tokio::spawn(async move { swap_offer(&endpoint, config, &peer, btc_sats, usdc_stroops, window).await })).await
         }
         "swap/accept" => {
             let id = request.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();

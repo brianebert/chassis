@@ -166,6 +166,7 @@ const swapStates = {
 function swapLabel(sw) {
   if (sw.state === 'btc_redeemed') return sw.taker_paid ? 'bitcoin received - USDC handed over' : 'bitcoin received - handing over the USDC';
   if (sw.state === 'offered' && sw.lock) return 'their bitcoin is locked - redeeming it';
+  if (sw.state === 'offered' && sw.taker_declined) return 'declined by the taker - USDC comes back later';
   return swapStates[sw.state] || sw.state;
 }
 let swapTimer = null;
@@ -207,6 +208,7 @@ function swapNextText(sw) {
     case 'incoming': return 'Accept by ' + swapWhen(acceptBy) + ', or the offer lapses.';
     case 'offered':
       if (sw.lock && sw.refund_after) return 'Redeeming at ' + sw.confirmations + ' confirmation' + (sw.confirmations === 1 ? '' : 's') + '; it must happen by ' + swapWhen(sw.refund_after - sixth) + '.';
+      if (sw.taker_declined) return 'The USDC comes back after ' + swapWhen(sw.reclaim_after) + '.';
       return 'If no bitcoin is locked by ' + swapWhen(acceptBy) + ', the offer lapses and the USDC comes back after ' + swapWhen(sw.reclaim_after) + '.';
     case 'locked': return sw.refund_after ? 'If the maker never redeems, your bitcoin comes back after ' + swapWhen(sw.refund_after) + '.' : '';
     case 'btc_redeemed': return 'The escrow closes and its XLM comes back after ' + swapWhen(sw.reclaim_after) + '.';
@@ -221,17 +223,21 @@ function offerForm(card) {
   const peer = input("The taker chassis's swap id");
   const usdc = input('USDC you give', 'number');
   const btc = input('Bitcoin you get, in sats', 'number');
+  // Filled from swap/list's window_choices; empty means the chassis default.
+  const windowPick = el('select', { style: 'font:inherit;padding:4px;margin-left:0.4rem' });
+  form.windowPick = windowPick;
+  const windowSecs = () => Number(windowPick.value) || 0;
   let armed = false;
   const offer = el('button', { onclick: async () => {
     const status = form.status;
     if (!peer.value.trim() || !(Number(usdc.value) > 0) || !Number.isInteger(Number(btc.value)) || Number(btc.value) <= 0) {
       status.textContent = 'Enter their swap id, the USDC and the sats.'; return;
     }
-    if (!armed) { armed = true; offer.textContent = 'Confirm: escrow ' + usdc.value + ' USDC for ' + sats(btc.value); return; }
+    if (!armed) { armed = true; offer.textContent = 'Confirm: escrow ' + usdc.value + ' USDC for ' + sats(btc.value) + (windowSecs() ? ', ' + swapSpan(windowSecs()) + ' window' : ''); return; }
     offer.disabled = true;
     status.textContent = 'Escrowing the USDC on Stellar and sending the offer...';
     try {
-      const o = await api('swap/offer', { peer: peer.value.trim(), usdc: Number(usdc.value), btc_sats: Number(btc.value) });
+      const o = await api('swap/offer', { peer: peer.value.trim(), usdc: Number(usdc.value), btc_sats: Number(btc.value), window_secs: windowSecs() || null });
       status.textContent = o.pending ? o.note : 'Offer sent.';
       peer.value = usdc.value = btc.value = '';
       form.node.open = false;
@@ -246,10 +252,18 @@ function offerForm(card) {
   };
   [peer, usdc, btc].forEach((i) => i.addEventListener('input', () => { armed = false; offer.textContent = 'Offer'; showPrice(); }));
   form.windowNote = el('span');
+  windowPick.addEventListener('change', () => {
+    armed = false; offer.textContent = 'Offer';
+    form.windowNote.textContent = windowSecs() ? ' (' + swapSpan(windowSecs()) + ')' : '';
+  });
+  const advanced = el('details', {}, el('summary', { class: 'muted' }, 'Advanced'),
+    el('label', {}, 'Swap window', windowPick),
+    el('p', { class: 'muted' }, 'Longer protects a taker that goes offline, but ties up your USDC longer if the taker declines or never answers. ' +
+      'The taker\'s bitcoin can come back after two-thirds of the window if you never redeem.'));
   form.node = el('details', { class: 'swap-block' },
     el('summary', {}, el('strong', {}, 'Make an offer'), ' ', el('span', { class: 'muted' }, 'give USDC, get bitcoin')),
     el('p', { class: 'muted' }, "Your USDC goes into an escrow on Stellar first. If the taker declines or never answers, it comes back after the swap window", form.windowNote, '.'),
-    peer, usdc, btc, price, offer, form.status);
+    peer, usdc, btc, price, advanced, offer, form.status);
   return form;
 }
 
@@ -271,7 +285,8 @@ function swapRow(sw, card, parts) {
   const item = el('li', { style: 'margin-bottom:0.6rem' },
     el('strong', {}, swapLabel(sw)), ' ',
     el('span', { class: 'muted' }, (making ? "you're making" : "you're taking") + ' · with ' + sw.peer.slice(0, 8) + ' · ' + sw.id.slice(0, 8)), el('br'),
-    terms, ' ', el('span', { class: 'muted' }, '(' + swapPrice(sw.usdc_stroops / 1e7, sw.btc_sats) + ')'));
+    terms, ' ', el('span', { class: 'muted' }, '(' + swapPrice(sw.usdc_stroops / 1e7, sw.btc_sats) + ')'), el('br'),
+    el('span', { class: 'muted' }, swapSpan(sw.window) + ' window · redeemed after ' + sw.confirmations + ' confirmation' + (sw.confirmations === 1 ? '' : 's')));
   if (sw.note) item.append(el('br'), el('span', { class: 'muted' }, sw.note));
   const next = sw.finished ? '' : swapNext(sw);
   if (next) item.append(el('br'), el('span', {}, next));
@@ -303,7 +318,15 @@ async function loadSwaps(card, parts, quiet) {
   // Don't redraw over a form being filled in.
   if (quiet && card.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
   if (parts.endpointId !== r.endpoint_id) { parts.endpointId = r.endpoint_id; parts.take = takeBlock(r.endpoint_id, parts.status); }
-  if (r.window_secs) parts.offer.windowNote.textContent = ' (' + swapSpan(r.window_secs) + ')';
+  const pick = parts.offer.windowPick, choices = (r.window_choices || []).join(',');
+  if (pick.dataset.choices !== choices) {
+    // Rebuilt only when the choices change, so a pick survives the redraw.
+    pick.dataset.choices = choices;
+    pick.replaceChildren(...(r.window_choices || []).map((w) => el('option', { value: String(w) },
+      swapSpan(w) + (w === r.window_secs ? ' (default)' : ''))));
+    pick.value = String(r.window_secs);
+    parts.offer.windowNote.textContent = r.window_secs ? ' (' + swapSpan(r.window_secs) + ')' : '';
+  }
   // Unfinished first, then newest first.
   const swaps = r.swaps.slice().sort((a, b) => (a.finished - b.finished) || (b.created_at - a.created_at));
   const urgent = swaps.filter(needsYou);

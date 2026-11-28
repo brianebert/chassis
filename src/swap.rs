@@ -47,6 +47,22 @@ pub(crate) const SWAP_ALPN: &[u8] = b"chassis/swap/1";
 pub(crate) const SWAP_WINDOW_ENV: &str = "BOTTOM_UP_SWAP_WINDOW_SECS";
 const SWAP_WINDOW_DEFAULT: u64 = 6 * 3600;
 const SWAP_WINDOW_MIN: u64 = 300;
+/// The shortest window either side accepts on signet and testnet4. Bitcoin
+/// judges the refund's time lock by median time past, which runs about an
+/// hour behind the clock with 10-minute blocks, so the taker's refund
+/// becomes valid about an hour after `refund_after`. A maker running
+/// changed code could redeem during that hour; W/3 (the time from
+/// `refund_after` to `reclaim_after`) has to leave the taker room to claim
+/// after it. Regtest keeps SWAP_WINDOW_MIN for quick tests.
+const SWAP_WINDOW_FLOOR_PUBLIC: u64 = 6 * 3600;
+/// The longest window either side accepts: a maker that never redeems ties
+/// up the taker's bitcoin for 2W/3.
+const SWAP_WINDOW_MAX: u64 = 48 * 3600;
+/// Windows the wallet page offers besides this chassis's default.
+const SWAP_WINDOW_PRESETS: [u64; 3] = [6 * 3600, 12 * 3600, 24 * 3600];
+/// How far an offer's `reclaim_after` may sit past now + its window, for
+/// the two chassis's clocks and the time the offer spent in transit.
+const SWAP_OFFER_CLOCK_SLACK: u64 = 600;
 const SWAP_CONFIRMATIONS: u32 = 1;
 const SWAP_TICK: Duration = Duration::from_secs(10);
 const SWAP_MESSAGE_MAX: usize = 64 * 1024;
@@ -67,12 +83,51 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
+/// This chassis's default window: BOTTOM_UP_SWAP_WINDOW_SECS, kept within
+/// the network's limits.
 pub(crate) fn swap_window() -> u64 {
+    let (floor, max) = swap_window_limits(&current_network_name());
     std::env::var(SWAP_WINDOW_ENV)
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(SWAP_WINDOW_DEFAULT)
-        .max(SWAP_WINDOW_MIN)
+        .clamp(floor, max)
+}
+
+fn current_network_name() -> String {
+    bitcoin_network().map(|n| n.name.to_string()).unwrap_or_default()
+}
+
+/// The shortest and longest window accepted on a bitcoin network.
+fn swap_window_limits(network: &str) -> (u64, u64) {
+    let floor = if network == "regtest" { SWAP_WINDOW_MIN } else { SWAP_WINDOW_FLOOR_PUBLIC };
+    (floor, SWAP_WINDOW_MAX)
+}
+
+/// The windows the offer form lists: the default and the presets that fit
+/// the network's limits.
+fn swap_window_choices() -> Vec<u64> {
+    let (floor, max) = swap_window_limits(&current_network_name());
+    let mut choices: Vec<u64> = SWAP_WINDOW_PRESETS.iter().copied().filter(|w| (floor..=max).contains(w)).collect();
+    choices.push(swap_window());
+    choices.sort_unstable();
+    choices.dedup();
+    choices
+}
+
+/// Why an offer's window or reclaim time isn't acceptable, if it isn't.
+fn offer_timing_problem(network: &str, window: u64, reclaim_after: u64, now: u64) -> Option<String> {
+    let (floor, max) = swap_window_limits(network);
+    if window < floor {
+        return Some(format!("the offer's window is {window} s; on {network} this chassis needs at least {floor} s"));
+    }
+    if window > max {
+        return Some(format!("the offer's window is {window} s; this chassis accepts at most {max} s"));
+    }
+    if reclaim_after > now + window + SWAP_OFFER_CLOCK_SLACK {
+        return Some("the offer's escrow runs longer than its window says".into());
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -171,6 +226,9 @@ pub(crate) struct SwapRecord {
     /// Maker: the USDC has reached the taker (whoever submitted the claim).
     #[serde(default)]
     pub(crate) taker_paid: bool,
+    /// Maker: the taker said no, so the escrow only waits for its reclaim.
+    #[serde(default)]
+    pub(crate) taker_declined: bool,
     /// The latest thing worth telling the owner.
     #[serde(default)]
     pub(crate) note: String,
@@ -468,10 +526,13 @@ async fn handle_message(peer: &str, message: SwapMessage) -> Result<SwapReply> {
             }
             let hash_bytes: [u8; 32] = hex::decode(&hash).ok().and_then(|h| h.try_into().ok()).context("bad hash")?;
             swap_htlc::parse_public(&maker_btc_key)?;
-            if btc_sats == 0 || usdc_stroops <= 0 || confirmations == 0 || confirmations > 6 || window < SWAP_WINDOW_MIN {
+            if btc_sats == 0 || usdc_stroops <= 0 || confirmations == 0 || confirmations > 6 {
                 anyhow::bail!("the offer's terms don't make sense");
             }
             let now = now_secs();
+            if let Some(problem) = offer_timing_problem(net.name, window, reclaim_after, now) {
+                anyhow::bail!(problem);
+            }
             let mut swap = SwapRecord {
                 id: swap_id,
                 role: SwapRole::Taker,
@@ -501,6 +562,7 @@ async fn handle_message(peer: &str, message: SwapMessage) -> Result<SwapReply> {
                 validation: None,
                 taker_claim_signature: None,
                 taker_paid: false,
+                taker_declined: false,
                 note: "offer received; checking the escrow on Stellar".into(),
             };
             let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
@@ -561,6 +623,7 @@ async fn handle_message(peer: &str, message: SwapMessage) -> Result<SwapReply> {
             if swap.peer != peer || swap.role != SwapRole::Maker {
                 anyhow::bail!("no such swap with this chassis");
             }
+            swap.taker_declined = true;
             swap.note = "the taker declined; the USDC comes back when the swap window ends (the escrow can't release it sooner)".into();
             save_swap(config, &mut swap)?;
             Ok(ok)
@@ -579,9 +642,21 @@ async fn bitcoind() -> Result<(BitcoinNetwork, BitcoinRpc)> {
 }
 
 /// Maker: escrows `usdc_stroops` and offers it to `peer` for `btc_sats`.
-pub(crate) async fn swap_offer(endpoint: &Endpoint, config: &'static WalletConfig, peer: &str, btc_sats: u64, usdc_stroops: i64) -> Result<serde_json::Value> {
+pub(crate) async fn swap_offer(
+    endpoint: &Endpoint,
+    config: &'static WalletConfig,
+    peer: &str,
+    btc_sats: u64,
+    usdc_stroops: i64,
+    window: Option<u64>,
+) -> Result<serde_json::Value> {
     if btc_sats == 0 || usdc_stroops <= 0 {
         anyhow::bail!("enter both amounts");
+    }
+    let window = window.unwrap_or_else(swap_window);
+    let (floor, max) = swap_window_limits(&current_network_name());
+    if !(floor..=max).contains(&window) {
+        anyhow::bail!("the swap window must be between {floor} and {max} seconds on this network");
     }
     let peer = peer.trim();
     if peer.parse::<EndpointId>().is_err() {
@@ -603,7 +678,6 @@ pub(crate) async fn swap_offer(endpoint: &Endpoint, config: &'static WalletConfi
     getrandom::getrandom(&mut preimage).map_err(|e| anyhow::anyhow!("random: {e}"))?;
     let id = hex::encode(id_bytes);
     let hash = sha256::Hash::hash(&preimage).to_byte_array();
-    let window = swap_window();
     let reclaim_after = now_secs() + window;
     let maker_key = swap_htlc::swap_key(&seed, net.network, &id)?;
     let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
@@ -638,6 +712,7 @@ pub(crate) async fn swap_offer(endpoint: &Endpoint, config: &'static WalletConfi
         validation: None,
         taker_claim_signature: None,
         taker_paid: false,
+        taker_declined: false,
         note: "escrow sealed; offering it".into(),
     };
     swap.outbox = Some(SwapMessage::Offer {
@@ -734,6 +809,7 @@ pub(crate) fn swap_list(endpoint: &Endpoint, config: &'static WalletConfig) -> s
     serde_json::json!({
         "endpoint_id": endpoint.id().to_string(),
         "window_secs": swap_window(),
+        "window_choices": swap_window_choices(),
         "swaps": load_swaps(config).iter().map(public_view).collect::<Vec<_>>(),
     })
 }
@@ -837,7 +913,7 @@ async fn step(seed: &wallet::Seed, swap: &mut SwapRecord) -> Result<()> {
             match account {
                 None => {
                     swap.state = SwapState::Done;
-                    swap.note = "no bitcoin came in time; USDC and XLM returned".into();
+                    swap.note = if swap.taker_declined { "the taker declined; USDC and XLM returned" } else { "no bitcoin came in time; USDC and XLM returned" }.into();
                 }
                 Some(account) => {
                     let still_held = usdc_balance(&account).is_some_and(|b| stroops_from_decimal(&b).unwrap_or(0) > 0);
@@ -848,7 +924,7 @@ async fn step(seed: &wallet::Seed, swap: &mut SwapRecord) -> Result<()> {
                     let hash = submit_preauthorized(&http, &swap.escrow.close_tx).await.context("closing the escrow")?;
                     swap.stellar_txs.push(hash);
                     swap.state = SwapState::Done;
-                    swap.note = "no bitcoin came in time; USDC and XLM returned".into();
+                    swap.note = if swap.taker_declined { "the taker declined; USDC and XLM returned" } else { "no bitcoin came in time; USDC and XLM returned" }.into();
                 }
             }
         }
@@ -866,7 +942,7 @@ async fn maker_watch(seed: &wallet::Seed, swap: &mut SwapRecord, _http: &reqwest
     let Some(lock) = swap.lock.clone() else {
         if now >= swap.reclaim_after + STELLAR_CLOCK_MARGIN {
             swap.state = SwapState::Reclaiming;
-            swap.note = "no bitcoin came in time; taking the USDC back".into();
+            swap.note = if swap.taker_declined { "the taker declined; taking the USDC back" } else { "no bitcoin came in time; taking the USDC back" }.into();
         }
         return Ok(());
     };
@@ -1063,5 +1139,31 @@ mod delivery_tests {
         assert!(!backoff_waiting(peer));
         assert_eq!(backoff_failed(peer).as_secs(), 30);
         backoff_reset(peer);
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn regtest_allows_short_windows_and_public_networks_do_not() {
+        assert_eq!(swap_window_limits("regtest"), (SWAP_WINDOW_MIN, SWAP_WINDOW_MAX));
+        assert_eq!(swap_window_limits("signet"), (SWAP_WINDOW_FLOOR_PUBLIC, SWAP_WINDOW_MAX));
+        assert_eq!(swap_window_limits("testnet4"), (SWAP_WINDOW_FLOOR_PUBLIC, SWAP_WINDOW_MAX));
+    }
+
+    #[test]
+    fn the_taker_checks_an_offers_window_and_reclaim_time() {
+        let now = 1_800_000_000;
+        assert_eq!(offer_timing_problem("regtest", 300, now + 300, now), None);
+        assert_eq!(offer_timing_problem("signet", 6 * 3600, now + 6 * 3600, now), None);
+        // A short window that regtest allows is refused on signet.
+        assert!(offer_timing_problem("signet", 300, now + 300, now).unwrap().contains("at least"));
+        assert!(offer_timing_problem("regtest", SWAP_WINDOW_MAX + 1, now + SWAP_WINDOW_MAX + 1, now).unwrap().contains("at most"));
+        // An escrow that runs past its stated window would lock the taker's
+        // bitcoin longer than it agreed to.
+        assert!(offer_timing_problem("regtest", 3600, now + 3600 + SWAP_OFFER_CLOCK_SLACK + 1, now).is_some());
+        assert_eq!(offer_timing_problem("regtest", 3600, now + 3600 + SWAP_OFFER_CLOCK_SLACK, now), None);
     }
 }
