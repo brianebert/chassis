@@ -47,7 +47,7 @@ How swaps are implemented, for anyone changing the code, is in
 | `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A file holding `user:password` for that bitcoind. bitcoind's own `.cookie` file works as is. The credential never goes in a plist or a command line |
 | `BOTTOM_UP_BITCOIN_RPC_PEER` | The endpoint id of a chassis that serves its bitcoind. Used instead of a URL; set one or the other |
 | `BOTTOM_UP_BITCOIN_RPC_SERVE` | Serve this chassis's bitcoind to other chassis over iroh: `any`, or a comma-separated list of endpoint ids. Unset serves nobody |
-| `BOTTOM_UP_SWAP_WINDOW_SECS` | The swap window W (below). Default 21600 (6 hours), minimum 300 |
+| `BOTTOM_UP_SWAP_WINDOW_SECS` | This chassis's default swap window W (below). Default 21600 (6 hours), kept between 6 hours (300 seconds on regtest) and 48 hours. A maker can pick another window for each offer |
 
 ### bitcoind over iroh
 
@@ -109,10 +109,12 @@ How a swap runs:
 
 1. The maker asks the taker's chassis for its Stellar account, creates
    and funds the escrow, and sends the offer.
-2. The taker's chassis rebuilds the escrow's three transactions and
-   checks them byte for byte against what the offer says, then checks
-   the escrow's signers, thresholds and exact USDC balance on Horizon. The
-   wallet page shows the offer with that verdict.
+2. The taker's chassis refuses an offer whose window is outside its
+   limits (see [Timing](#timing)) or whose escrow runs past its window. It
+   rebuilds the escrow's three transactions and checks them byte for byte
+   against what the offer says, then checks the escrow's signers,
+   thresholds and exact USDC balance on Horizon. The wallet page shows the
+   offer with that verdict.
 3. The taker's owner clicks Accept. The taker locks the bitcoin and sends
    the maker its signature over the transaction that pays it the USDC.
 4. After one confirmation the maker redeems the bitcoin, which publishes
@@ -141,8 +143,9 @@ The Swaps card on the wallet page lists:
 - **Finished:** completed swaps, folded away.
 
 Each swap shows its state, your role, the other chassis's id (first 8
-characters), the amounts, the rate in USDC per bitcoin, and the latest
-note. An unfinished swap also shows its next deadline from the
+characters), the amounts, the rate in USDC per bitcoin, its window and
+confirmations, and the latest note. A maker's offer that the taker declined
+reads "declined by the taker" until its USDC comes back. An unfinished swap also shows its next deadline from the
 [timing](#timing) below, as a time and how far off it is. For example:
 
 - an offer must be accepted by `reclaim_after` - 2W/3, or it lapses;
@@ -151,7 +154,8 @@ note. An unfinished swap also shows its next deadline from the
 
 **Make an offer** takes the taker chassis's swap id, the USDC and the sats.
 It shows the resulting rate as you type, and asks for a second click
-before escrowing. **Take an offer** shows this chassis's swap id, to give
+before escrowing. Under **Advanced** the maker can pick the swap window:
+this chassis's default, 6, 12 or 24 hours, within the network's limits. **Take an offer** shows this chassis's swap id, to give
 to a maker.
 
 ### Timing
@@ -167,6 +171,21 @@ With W the swap window, counted from the offer:
 So the maker sends its redeem at least W/6 before any refund becomes
 possible, and the taker then has at least W/2 (3 hours by default) to
 claim the USDC before the maker could reclaim it.
+
+**The maker chooses W for each offer**, from 6 to 48 hours (300 seconds to
+48 hours on regtest). The taker refuses a window outside those limits. A
+longer window protects a taker that goes offline, but holds the maker's
+USDC longer after a decline, and holds the taker's bitcoin for up to 2W/3
+if the maker never redeems.
+
+**Bitcoin's lock is by time, not block count.** `refund_after` is a Unix
+time, and bitcoin compares it with *median time past*, the median
+timestamp of the last 11 blocks. With 10-minute blocks that runs about an
+hour behind the clock, so the refund becomes valid about an hour after
+`refund_after`, and only as new blocks arrive. That hour is why public
+networks need at least 6 hours: W/3 has to cover it and still leave the
+taker time to claim. Time, rather than block height, keeps the bitcoin
+deadline on the same clock as the Stellar escrow's.
 
 ### Staying online
 
@@ -215,8 +234,8 @@ uses 403, a missing wallet or route uses 404, and the wrong method uses 405.
 |---|---|---|
 | `bitcoin` | `{}` | `{network, address, address_index, confirmed_sats, pending_sats, spendable_sats, recent: [{txid, net_sats, confirmed_at}], explorer_tx, faucet}` |
 | `bitcoin/send` | `{address, sats, fee_rate?}` (`fee_rate` in sat/vB; estimated when omitted) | `{txid, fee_sats, explorer_tx}` |
-| `swap/list` | `{}` | `{endpoint_id, window_secs, swaps: [...]}`. Each swap is its saved record without its secret: `id`, `role` (`maker` or `taker`), `peer`, `state`, amounts (`btc_sats`, `usdc_stroops`), the times (`created_at`, `updated_at`, `window`, `reclaim_after`, `refund_after`), the bitcoin `lock`, transaction ids, the maker's `taker_paid`, the taker's `validation` verdict, a human `note`, and `finished` |
-| `swap/offer` | `{peer, btc_sats, usdc}`: the taker chassis's endpoint id, the bitcoin wanted in sats, and the USDC offered | The new swap, or `{pending: true}` if it takes over 20 seconds (it keeps running; `swap/list` shows the result) |
+| `swap/list` | `{}` | `{endpoint_id, window_secs, window_choices, swaps: [...]}`: `window_secs` is this chassis's default window and `window_choices` the windows the offer form lists. Each swap is its saved record without its secret: `id`, `role` (`maker` or `taker`), `peer`, `state`, amounts (`btc_sats`, `usdc_stroops`), the times (`created_at`, `updated_at`, `window`, `reclaim_after`, `refund_after`), the bitcoin `lock`, `confirmations`, transaction ids, the maker's `taker_paid` and `taker_declined`, the taker's `validation` verdict, a human `note`, and `finished` |
+| `swap/offer` | `{peer, btc_sats, usdc, window_secs?}`: the taker chassis's endpoint id, the bitcoin wanted in sats, the USDC offered, and the swap window in seconds (this chassis's default when omitted; refused outside the network's limits) | The new swap, or `{pending: true}` if it takes over 20 seconds (it keeps running; `swap/list` shows the result) |
 | `swap/accept` | `{id}` | The swap after locking the bitcoin, or `{pending: true}` as above |
 | `swap/decline` | `{id}` | The declined swap |
 

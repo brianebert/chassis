@@ -111,8 +111,13 @@ OP_CHECKSIG
 
 ## Timing
 
-`W` is the swap window (`BOTTOM_UP_SWAP_WINDOW_SECS`, default 6 hours,
-minimum 300 seconds), counted from the offer:
+`W` is the swap window, counted from the offer. The maker picks it for
+each offer (`window_secs` on `swap/offer`); without one it uses
+`BOTTOM_UP_SWAP_WINDOW_SECS`, default 6 hours. `swap_window_limits` keeps
+it between 6 hours (`SWAP_WINDOW_FLOOR_PUBLIC`; 300 seconds,
+`SWAP_WINDOW_MIN`, on regtest) and 48 hours (`SWAP_WINDOW_MAX`), on both
+sides. The offer form lists the default plus 6, 12 and 24 hours, within
+those limits (`swap_window_choices`).
 
 | Time | Set by | Meaning |
 |---|---|---|
@@ -133,6 +138,20 @@ Why this order:
 
 With the default 6 hours: refund after 4 h, the maker's last redeem at 3 h,
 and the taker has at least 3 h to claim.
+
+**Median time past.** The refund branch is an absolute, time-based
+`CHECKLOCKTIMEVERIFY` on `refund_after`, and the refund transaction's
+`nLockTime` is the same. Bitcoin judges it against median time past, the
+median of the last 11 block timestamps, which with 10-minute blocks runs
+about an hour behind the clock. `taker_watch` waits for bitcoind's
+`mediantime` to pass `refund_after`. So the refund becomes valid roughly an
+hour late, and only as blocks arrive: on regtest, only if something mines.
+The maker's own cutoff uses the clock, so the lag never lets an unmodified
+maker redeem later. But a modified maker could redeem during that hour, so
+W/3 has to exceed it with room for the taker to claim. That is the 6-hour
+floor on public networks. Time was chosen over block height because the
+Stellar escrow can only work by time, and the two deadlines must stay
+ordered on one clock.
 
 The wallet page repeats these formulas (`swapNext` in `wallet.html`) to
 show each swap's next deadline. Change both together.
@@ -200,6 +219,16 @@ is kept out of everyone else's way:
 
 ## What the taker checks (`validate_escrow`)
 
+When the offer arrives, `offer_timing_problem` refuses it (the maker sees
+the refusal in its note) if:
+- its window is outside `swap_window_limits` for the taker's network; or
+- its `reclaim_after` lies more than `SWAP_OFFER_CLOCK_SLACK` (10 minutes)
+  past now plus the window.
+
+Before that check, a maker could set the escrow (and so the taker's
+`refund_after`) far beyond the window it stated, locking the taker's
+bitcoin for as long as it liked.
+
 Before the owner sees Accept, and again when they click it, the taker
 proves from Horizon that only it can take the USDC before `reclaim_after`:
 
@@ -225,7 +254,8 @@ Each swap is one JSON file, `swaps/<id>.json` in the wallet directory
 it over the old one, so a crash never leaves half a record. The record
 (`SwapRecord`) holds the terms, both sides' keys, the escrow offer, the
 times, the lock and every transaction id, the outbox, the taker's
-validation verdict and a human `note`. On the maker it also holds the
+validation verdict and a human `note`. On the maker it also holds
+`taker_paid`, `taker_declined` (set by `Declined`, for the page) and the
 secret, which `public_view` strips before anything reaches the page.
 
 The swap id is 16 random bytes in hex, chosen by the maker. A lock
@@ -372,9 +402,15 @@ The Swaps card polls `swap/list` every 5 seconds and redraws from it.
   - Finished ones fold into a `<details>`.
 - **Labels:**
   - The page derives a few labels beyond the bare state: `offered` with a
-    `lock` reads "their bitcoin is locked - redeeming it".
+    `lock` reads "their bitcoin is locked - redeeming it", and with
+    `taker_declined` "declined by the taker", with only the USDC's return
+    time as its deadline.
   - `btc_redeemed` reads "handing over the USDC" or "USDC handed over",
     from `taker_paid`.
+- **Window:** the offer form's Advanced fold holds a window picker filled
+  from `window_choices`. It is rebuilt only when the choices change, so a
+  pick survives the redraw. Every swap row shows its window and
+  confirmations.
 - **Times** come from the record (`window`, `reclaim_after`,
   `refund_after`) and are formatted in the browser. Notes written by Rust
   carry no raw timestamps.
@@ -456,6 +492,8 @@ there first) retried forever; a taker had to be online to claim; and a
 message to an offline peer held up every swap for 30 seconds a pass. All
 four are described above. The `Declined` note no longer shows a raw Unix
 time; the wallet page shows each unfinished swap's next deadline instead.
+The taker now refuses an offer whose escrow runs past its stated window,
+and windows too short for median-time-past lag on public networks.
 
 - **The wallet's own scan also starts from block 1** with a bitcoind
   backend, after every restart, so a new wallet on signet or testnet4 reads

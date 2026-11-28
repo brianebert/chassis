@@ -213,8 +213,10 @@ Most important first.
    swap ends `lost`. That part is inherent to hash time locks. The
    remaining fix is a watchtower: the same signature given to an always-on
    chassis the taker trusts, which submits the claim when the secret
-   appears on bitcoin. Until then: a longer `BOTTOM_UP_SWAP_WINDOW_SECS`,
-   or keeping the taker awake for the swap. Also: a taker that crashes
+   appears on bitcoin. Until then: a longer window (the maker picks it
+   per offer, default `BOTTOM_UP_SWAP_WINDOW_SECS`; a taker refuses one
+   outside 6–48 hours, or 300 seconds–48 hours on regtest), or keeping the
+   taker awake for the swap. Also: a taker that crashes
    between broadcasting its lock and saving the lock's txid needs its
    refund found by hand. See [SWAPS.md](SWAPS.md#staying-online).
 
