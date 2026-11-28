@@ -159,10 +159,15 @@ async function walletHome() {
 // an incoming one waits for Accept, and everything after runs inside chassis.
 const swapStates = {
   offered: 'offered - waiting for their bitcoin', incoming: 'offer for you', declined: 'declined',
-  locked: 'your bitcoin is locked - waiting for them to redeem', btc_redeemed: 'bitcoin received',
+  locked: 'your bitcoin is locked - waiting for the maker', btc_redeemed: 'bitcoin received',
   reclaiming: 'taking the USDC back', refunded: 'bitcoin refunded', done: 'done', expired: 'expired',
   lost: 'lost - the maker took the bitcoin and the USDC back',
 };
+function swapLabel(sw) {
+  if (sw.state === 'btc_redeemed') return sw.taker_paid ? 'bitcoin received - USDC handed over' : 'bitcoin received - handing over the USDC';
+  if (sw.state === 'offered' && sw.lock) return 'their bitcoin is locked - redeeming it';
+  return swapStates[sw.state] || sw.state;
+}
 let swapTimer = null;
 function swapsCard() {
   const card = el('div', { class: 'card' }, el('p', {}, el('strong', {}, 'Swaps')), el('p', { class: 'muted' }, 'Loading...'));
@@ -178,6 +183,37 @@ function input(placeholder, type) {
   return el('input', { type: type || 'text', autocomplete: 'off', placeholder, style: 'width:100%;box-sizing:border-box;padding:6px;font:inherit;margin-top:0.4rem' });
 }
 function swapTime(secs) { return new Date(secs * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }); }
+function swapSpan(secs) {
+  const m = Math.max(1, Math.round(secs / 60));
+  return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h' + (m % 60 ? ' ' + (m % 60) + ' min' : '');
+}
+// A time, and how far off it is when it's still ahead.
+function swapWhen(secs) {
+  const ahead = secs - Date.now() / 1000;
+  return swapTime(secs) + (ahead > 0 ? ' (in ' + swapSpan(ahead) + ')' : '');
+}
+function swapPrice(usdc, btcSats) {
+  return (usdc / (btcSats / 1e8)).toLocaleString([], { maximumFractionDigits: 2 }) + ' USDC per bitcoin';
+}
+// The next deadline a swap is working to, from the timing rules in
+// SWAPS-DESIGN.md: accept by reclaim - 2(W/3), the bitcoin refunds at
+// reclaim - W/3, the maker redeems only before that minus W/6.
+function swapNext(sw) { return swapNextText(sw).replace(/\.\.$/, '.'); }
+function swapNextText(sw) {
+  const third = Math.floor(sw.window / 3), sixth = Math.floor(sw.window / 6);
+  const acceptBy = sw.reclaim_after - 2 * third;
+  const making = sw.role === 'maker';
+  switch (sw.state) {
+    case 'incoming': return 'Accept by ' + swapWhen(acceptBy) + ', or the offer lapses.';
+    case 'offered':
+      if (sw.lock && sw.refund_after) return 'Redeeming at ' + sw.confirmations + ' confirmation' + (sw.confirmations === 1 ? '' : 's') + '; it must happen by ' + swapWhen(sw.refund_after - sixth) + '.';
+      return 'If no bitcoin is locked by ' + swapWhen(acceptBy) + ', the offer lapses and the USDC comes back after ' + swapWhen(sw.reclaim_after) + '.';
+    case 'locked': return sw.refund_after ? 'If the maker never redeems, your bitcoin comes back after ' + swapWhen(sw.refund_after) + '.' : '';
+    case 'btc_redeemed': return 'The escrow closes and its XLM comes back after ' + swapWhen(sw.reclaim_after) + '.';
+    case 'reclaiming': return making ? 'The USDC can come back after ' + swapWhen(sw.reclaim_after) + '.' : '';
+    default: return '';
+  }
+}
 
 // Maker: escrow USDC and offer it for bitcoin. Collapsed until opened.
 function offerForm(card) {
@@ -203,11 +239,17 @@ function offerForm(card) {
     offer.disabled = false; armed = false; offer.textContent = 'Offer';
     loadSwaps(card, card.swapParts, true);
   } }, 'Offer');
-  [peer, usdc, btc].forEach((i) => i.addEventListener('input', () => { armed = false; offer.textContent = 'Offer'; }));
+  const price = el('p', { class: 'muted' });
+  const showPrice = () => {
+    const u = Number(usdc.value), b = Number(btc.value);
+    price.textContent = u > 0 && b > 0 ? '= ' + swapPrice(u, b) : '';
+  };
+  [peer, usdc, btc].forEach((i) => i.addEventListener('input', () => { armed = false; offer.textContent = 'Offer'; showPrice(); }));
+  form.windowNote = el('span');
   form.node = el('details', { class: 'swap-block' },
     el('summary', {}, el('strong', {}, 'Make an offer'), ' ', el('span', { class: 'muted' }, 'give USDC, get bitcoin')),
-    el('p', { class: 'muted' }, "Your USDC goes into an escrow on Stellar first. If the taker declines or never answers, it comes back after the swap window."),
-    peer, usdc, btc, el('br'), offer, form.status);
+    el('p', { class: 'muted' }, "Your USDC goes into an escrow on Stellar first. If the taker declines or never answers, it comes back after the swap window", form.windowNote, '.'),
+    peer, usdc, btc, price, offer, form.status);
   return form;
 }
 
@@ -220,20 +262,23 @@ function takeBlock(endpointId, status) {
     el('p', { class: 'mono address' }, endpointId), copy);
 }
 
-function needsYou(sw) { return sw.state === 'incoming' || (sw.role === 'taker' && sw.state === 'locked'); }
+function needsYou(sw) { return sw.state === 'incoming'; }
 
 function swapRow(sw, card, parts) {
   const making = sw.role === 'maker';
   const terms = (making ? 'You give ' : 'You get ') + (sw.usdc_stroops / 1e7) + ' USDC, ' +
     (making ? 'you get ' : 'you give ') + sats(sw.btc_sats);
   const item = el('li', { style: 'margin-bottom:0.6rem' },
-    el('strong', {}, swapStates[sw.state] || sw.state), ' ',
-    el('span', { class: 'muted' }, (making ? "you're making" : "you're taking") + ' · ' + sw.id.slice(0, 8)), el('br'),
-    terms);
+    el('strong', {}, swapLabel(sw)), ' ',
+    el('span', { class: 'muted' }, (making ? "you're making" : "you're taking") + ' · with ' + sw.peer.slice(0, 8) + ' · ' + sw.id.slice(0, 8)), el('br'),
+    terms, ' ', el('span', { class: 'muted' }, '(' + swapPrice(sw.usdc_stroops / 1e7, sw.btc_sats) + ')'));
   if (sw.note) item.append(el('br'), el('span', { class: 'muted' }, sw.note));
+  const next = sw.finished ? '' : swapNext(sw);
+  if (next) item.append(el('br'), el('span', {}, next));
+  if (sw.finished) item.append(el('br'), el('span', { class: 'muted' }, 'Finished ' + swapTime(sw.updated_at)));
   if (sw.role === 'taker' && sw.state === 'locked') {
-    item.append(el('br'), el('span', { class: 'bad' }, 'Keep this chassis running until ' + swapTime(sw.reclaim_after) +
-      ': if it is off when the maker takes your bitcoin, the maker can take the USDC back and you get nothing.'));
+    item.append(el('br'), el('span', { class: 'muted' }, 'The maker hands your USDC over when it takes the bitcoin. Keep this chassis on until ' +
+      swapTime(sw.reclaim_after) + ' anyway: if the maker doesn\'t hand it over, this chassis claims it itself.'));
   }
   if (sw.state === 'incoming') {
     const status = parts.status;
@@ -258,16 +303,26 @@ async function loadSwaps(card, parts, quiet) {
   // Don't redraw over a form being filled in.
   if (quiet && card.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
   if (parts.endpointId !== r.endpoint_id) { parts.endpointId = r.endpoint_id; parts.take = takeBlock(r.endpoint_id, parts.status); }
+  if (r.window_secs) parts.offer.windowNote.textContent = ' (' + swapSpan(r.window_secs) + ')';
   // Unfinished first, then newest first.
   const swaps = r.swaps.slice().sort((a, b) => (a.finished - b.finished) || (b.created_at - a.created_at));
   const urgent = swaps.filter(needsYou);
-  const rest = swaps.filter((sw) => !needsYou(sw));
+  const rest = swaps.filter((sw) => !needsYou(sw) && !sw.finished);
+  const finished = swaps.filter((sw) => sw.finished);
   const nodes = [el('p', {}, el('strong', {}, 'Swaps'), ' ', el('span', { class: 'muted' }, 'USDC on Stellar for bitcoin, with another chassis'))];
   if (urgent.length) nodes.push(el('div', { class: 'swap-urgent' },
     el('p', {}, el('strong', {}, 'Needs you')), el('ul', {}, ...urgent.map((sw) => swapRow(sw, card, parts)))));
   nodes.push(parts.status);
-  nodes.push(el('p', { class: 'muted' }, 'Your swaps'),
-    rest.length ? el('ul', {}, ...rest.map((sw) => swapRow(sw, card, parts))) : el('p', { class: 'muted' }, urgent.length ? 'Nothing else.' : 'No swaps yet.'));
+  nodes.push(el('p', { class: 'muted' }, 'In progress'),
+    rest.length ? el('ul', {}, ...rest.map((sw) => swapRow(sw, card, parts))) : el('p', { class: 'muted' }, swaps.length ? 'Nothing else running.' : 'No swaps yet.'));
+  if (finished.length) {
+    // Finished swaps fold away; whether the fold is open survives the redraw.
+    const fold = el('details', { class: 'swap-block' }, el('summary', {}, el('span', { class: 'muted' }, 'Finished (' + finished.length + ')')),
+      el('ul', {}, ...finished.map((sw) => swapRow(sw, card, parts))));
+    fold.open = !!parts.finishedOpen;
+    fold.addEventListener('toggle', () => { parts.finishedOpen = fold.open; });
+    nodes.push(fold);
+  }
   nodes.push(parts.offer.node, parts.take);
   card.replaceChildren(...nodes);
 }

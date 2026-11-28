@@ -561,10 +561,7 @@ async fn handle_message(peer: &str, message: SwapMessage) -> Result<SwapReply> {
             if swap.peer != peer || swap.role != SwapRole::Maker {
                 anyhow::bail!("no such swap with this chassis");
             }
-            swap.note = format!(
-                "the taker declined; the USDC comes back after {} (the escrow can't release it sooner)",
-                swap.reclaim_after
-            );
+            swap.note = "the taker declined; the USDC comes back when the swap window ends (the escrow can't release it sooner)".into();
             save_swap(config, &mut swap)?;
             Ok(ok)
         }
