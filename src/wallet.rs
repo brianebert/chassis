@@ -361,6 +361,12 @@ impl StellarTransaction {
 const OP_CREATE_ACCOUNT: u32 = 0;
 const OP_SET_OPTIONS: u32 = 5;
 const OP_ACCOUNT_MERGE: u32 = 8;
+const OP_BUMP_SEQUENCE: u32 = 11;
+/// PreconditionsV2 (CAP-21, protocol 19): time bounds plus the sequence
+/// conditions. Used only when a transaction sets `min_seq_num` or
+/// `min_seq_age`, so every other transaction encodes, and hashes, exactly as
+/// before.
+const PRECOND_V2: u32 = 2;
 const SIGNER_KEY_TYPE_ED25519: u32 = 0;
 const SIGNER_KEY_TYPE_PRE_AUTH_TX: u32 = 1;
 const SIGNER_KEY_TYPE_HASH_X: u32 = 2;
@@ -386,6 +392,10 @@ pub enum StellarOp {
         signer: Option<(StellarSignerKey, u32)>,
     },
     AccountMerge { destination: String },
+    /// Raises the source account's sequence number to `bump_to` (no change
+    /// if it is already higher), and in either case restamps the account's
+    /// sequence time, which `min_seq_age` measures from.
+    BumpSequence { bump_to: i64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -397,6 +407,17 @@ pub struct StellarMultiTx {
     /// Unix seconds; 0 = no bound.
     pub min_time: u64,
     pub max_time: u64,
+    /// Valid while the source's sequence number is anywhere from this up to
+    /// `sequence` - 1, instead of only at exactly `sequence` - 1; applying
+    /// it sets the source's sequence to `sequence`.
+    pub min_seq_num: Option<i64>,
+    /// Valid only once this many seconds have passed since the source
+    /// account's sequence number last changed.
+    pub min_seq_age: u64,
+    /// Valid only from this ledger on; 0 = no bound.
+    pub min_ledger: u32,
+    /// Valid only in ledgers before this one; 0 = no bound.
+    pub max_ledger: u32,
     pub memo_text: Option<String>,
     /// Each operation, with its own source account if it isn't the
     /// transaction's.
@@ -422,9 +443,33 @@ impl StellarMultiTx {
         xdr.account(&self.source_public);
         xdr.u32(self.fee_stroops);
         xdr.i64(self.sequence);
-        xdr.u32(PRECOND_TIME);
-        xdr.u64(self.min_time);
-        xdr.u64(self.max_time);
+        if self.min_seq_num.is_none() && self.min_seq_age == 0 && self.min_ledger == 0 && self.max_ledger == 0 {
+            xdr.u32(PRECOND_TIME);
+            xdr.u64(self.min_time);
+            xdr.u64(self.max_time);
+        } else {
+            xdr.u32(PRECOND_V2);
+            xdr.u32(1); // timeBounds
+            xdr.u64(self.min_time);
+            xdr.u64(self.max_time);
+            if self.min_ledger == 0 && self.max_ledger == 0 {
+                xdr.u32(0); // ledgerBounds
+            } else {
+                xdr.u32(1);
+                xdr.u32(self.min_ledger);
+                xdr.u32(self.max_ledger);
+            }
+            match self.min_seq_num {
+                None => xdr.u32(0),
+                Some(min) => {
+                    xdr.u32(1);
+                    xdr.i64(min);
+                }
+            }
+            xdr.u64(self.min_seq_age);
+            xdr.u32(0); // minSeqLedgerGap
+            xdr.u32(0); // extraSigners
+        }
         match &self.memo_text {
             None => xdr.u32(MEMO_NONE),
             Some(text) => {
@@ -499,6 +544,10 @@ impl StellarMultiTx {
                 StellarOp::AccountMerge { destination } => {
                     xdr.u32(OP_ACCOUNT_MERGE);
                     xdr.account_id(destination)?; // MuxedAccount, ed25519 arm
+                }
+                StellarOp::BumpSequence { bump_to } => {
+                    xdr.u32(OP_BUMP_SEQUENCE);
+                    xdr.i64(*bump_to);
                 }
             }
         }
@@ -638,9 +687,23 @@ impl XdrReader<'_> {
         let source_public = self.account()?;
         let fee_stroops = self.u32()?;
         let sequence = self.i64()?;
+        let (mut min_seq_num, mut min_seq_age, mut min_ledger, mut max_ledger) = (None, 0, 0, 0);
         let (min_time, max_time) = match self.u32()? {
             0 => (0, 0),
             PRECOND_TIME => (self.u64()?, self.u64()?),
+            PRECOND_V2 => {
+                let bounds = if self.u32()? == 0 { (0, 0) } else { (self.u64()?, self.u64()?) };
+                if self.u32()? != 0 {
+                    min_ledger = self.u32()?;
+                    max_ledger = self.u32()?;
+                }
+                min_seq_num = if self.u32()? == 0 { None } else { Some(self.i64()?) };
+                min_seq_age = self.u64()?;
+                if self.u32()? != 0 || self.u32()? != 0 {
+                    anyhow::bail!("minSeqLedgerGap and extra signers aren't supported");
+                }
+                bounds
+            }
             other => anyhow::bail!("unsupported preconditions type {other}"),
         };
         let memo_text = match self.u32()? {
@@ -664,6 +727,7 @@ impl XdrReader<'_> {
                 OP_CHANGE_TRUST => StellarOp::ChangeTrust { asset: self.asset()?, limit_stroops: self.i64()? },
                 OP_CREATE_ACCOUNT => StellarOp::CreateAccount { destination: self.account_id()?, starting_balance_stroops: self.i64()? },
                 OP_ACCOUNT_MERGE => StellarOp::AccountMerge { destination: self.account_id()? },
+                OP_BUMP_SEQUENCE => StellarOp::BumpSequence { bump_to: self.i64()? },
                 OP_SET_OPTIONS => {
                     for field in ["inflationDest", "clearFlags", "setFlags"] {
                         if self.u32()? != 0 {
@@ -702,7 +766,7 @@ impl XdrReader<'_> {
         if self.at != self.bytes.len() && self.bytes.len() - self.at < 4 {
             anyhow::bail!("trailing bytes after the transaction");
         }
-        Ok(StellarMultiTx { source_public, fee_stroops, sequence, min_time, max_time, memo_text, operations })
+        Ok(StellarMultiTx { source_public, fee_stroops, sequence, min_time, max_time, min_seq_num, min_seq_age, min_ledger, max_ledger, memo_text, operations })
     }
 }
 

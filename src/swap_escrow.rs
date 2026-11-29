@@ -58,6 +58,10 @@ fn tx(source: [u8; 32], sequence: i64, min_time: u64, max_time: u64, operations:
         sequence,
         min_time,
         max_time,
+        min_seq_num: None,
+        min_seq_age: 0,
+        min_ledger: 0,
+        max_ledger: 0,
         memo_text: Some(ESCROW_MEMO.to_string()),
         operations,
     }
@@ -452,5 +456,260 @@ mod tests {
             let envelope = tx.envelope_base64(wallet::STELLAR_TESTNET_PASSPHRASE, &[]).unwrap();
             assert_eq!(&StellarMultiTx::decode_envelope_base64(&envelope).unwrap(), tx);
         }
+    }
+}
+
+/// Spike (2026-11-28): can a maker sell its offer as ONE pre-signed Stellar
+/// transaction that, when the taker submits it, creates, funds and seals
+/// the escrow? Live on Stellar testnet with fresh Friendbot accounts:
+/// `cargo test --release xdr_offer_spike -- --ignored --nocapture`.
+#[cfg(test)]
+mod xdr_offer_spike {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    const PASS: &str = wallet::STELLAR_TESTNET_PASSPHRASE;
+    /// The spike's escrow window, measured by `min_seq_age` from creation.
+    const W: u64 = 60;
+    /// How many ledgers (about 5 s each) the taker has to submit the offer.
+    /// The escrow's sequence is bumped to exactly (that last ledger << 32):
+    /// above any sequence E can start with if created in time, and low
+    /// enough that E can be merged (closed) once that ledger has passed.
+    const OFFER_LEDGERS: i64 = 30;
+
+    fn random32() -> [u8; 32] {
+        let mut b = [0u8; 32];
+        getrandom::getrandom(&mut b).unwrap();
+        b
+    }
+
+    struct Party {
+        seed: wallet::Seed,
+        secret: [u8; 32],
+        public: [u8; 32],
+        id: String,
+    }
+
+    async fn party(http: &reqwest::Client, usdc: f64) -> Party {
+        let mut seed = [0u8; 64];
+        getrandom::getrandom(&mut seed).unwrap();
+        let secret = wallet::stellar_secret(&seed, 0);
+        let public = wallet::stellar_public(&secret);
+        let id = wallet::stellar_account_id(&public);
+        fund_wallet_if_new(http, &id).await.unwrap();
+        assert!(ensure_usdc_trustline(http, &seed).await.unwrap());
+        if usdc > 0.0 {
+            top_up_usdc(http, &seed, usdc).await.unwrap();
+        }
+        Party { seed, secret, public, id }
+    }
+
+    async fn account(http: &reqwest::Client, id: &str) -> serde_json::Value {
+        stellar_account_settled(http, id, Duration::from_secs(20)).await.unwrap().expect("account on Horizon")
+    }
+
+    async fn latest_ledger(http: &reqwest::Client) -> i64 {
+        let v: serde_json::Value = http
+            .get(format!("{}/ledgers?order=desc&limit=1", STELLAR_TESTNET.horizon_base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["_embedded"]["records"][0]["sequence"].as_i64().unwrap()
+    }
+
+    fn plain(source: [u8; 32], sequence: i64, ops: Vec<(Option<[u8; 32]>, StellarOp)>) -> StellarMultiTx {
+        StellarMultiTx {
+            source_public: source,
+            fee_stroops: ESCROW_FEE_PER_OP_STROOPS * ops.len() as u32,
+            sequence,
+            min_time: 0,
+            max_time: 0,
+            min_seq_num: None,
+            min_seq_age: 0,
+            min_ledger: 0,
+            max_ledger: 0,
+            memo_text: Some(ESCROW_MEMO.to_string()),
+            operations: ops,
+        }
+    }
+
+    struct Offer {
+        xdr: String,
+        escrow_id: String,
+        bump_to: i64,
+        buyer: StellarMultiTx,
+        reclaim: StellarMultiTx,
+        close: StellarMultiTx,
+        preimage: [u8; 32],
+    }
+
+    /// The maker signs everything up front, knowing only its own current
+    /// sequence number and the latest ledger.
+    fn sign_offer(maker: &Party, maker_seq: i64, offer_seq: i64, taker: &Party, usdc: i64, ledger: i64) -> Offer {
+        let usdc_asset = wallet_usdc_asset();
+        let escrow_secret = random32();
+        let e = wallet::stellar_public(&escrow_secret);
+        let escrow_id = wallet::stellar_account_id(&e);
+        let preimage = random32();
+        let hash: [u8; 32] = Sha256::digest(preimage).into();
+        let last_ledger = ledger + OFFER_LEDGERS;
+        let bump_to = last_ledger << 32;
+        let buyer = plain(e, bump_to + 1, vec![(None, StellarOp::Payment { destination: taker.id.clone(), asset: usdc_asset.clone(), amount_stroops: usdc })]);
+        let mut reclaim = plain(e, bump_to + 1, vec![(None, StellarOp::Payment { destination: maker.id.clone(), asset: usdc_asset.clone(), amount_stroops: usdc })]);
+        reclaim.min_seq_age = W;
+        let mut close = plain(
+            e,
+            bump_to + 2,
+            vec![
+                (None, StellarOp::ChangeTrust { asset: usdc_asset.clone(), limit_stroops: 0 }),
+                (None, StellarOp::AccountMerge { destination: maker.id.clone() }),
+            ],
+        );
+        // The merge fails (op_seq_num_too_far) while E's sequence is at or
+        // above (ledger << 32), and a FAILED pre-authorized transaction still
+        // uses up its sequence number and its signer: the close would be
+        // gone for good. A ledger bound makes it merely invalid (not
+        // applied, nothing used up) until the merge is allowed.
+        close.min_ledger = (last_ledger + 1) as u32;
+        let mut creation = plain(
+            maker.public,
+            offer_seq,
+            vec![
+                (None, StellarOp::CreateAccount { destination: escrow_id.clone(), starting_balance_stroops: ESCROW_STARTING_XLM_STROOPS }),
+                (Some(e), StellarOp::ChangeTrust { asset: usdc_asset.clone(), limit_stroops: i64::MAX }),
+                (None, StellarOp::Payment { destination: escrow_id.clone(), asset: usdc_asset, amount_stroops: usdc }),
+                (Some(e), StellarOp::BumpSequence { bump_to }),
+                (Some(e), StellarOp::SetOptions { master_weight: None, thresholds: None, signer: Some((StellarSignerKey::Ed25519(taker.public), 1)) }),
+                (Some(e), StellarOp::SetOptions { master_weight: None, thresholds: None, signer: Some((StellarSignerKey::HashX(hash), 1)) }),
+                (Some(e), StellarOp::SetOptions { master_weight: None, thresholds: None, signer: Some((StellarSignerKey::PreAuthTx(reclaim.hash(PASS).unwrap()), 2)) }),
+                (
+                    Some(e),
+                    StellarOp::SetOptions { master_weight: Some(0), thresholds: Some((2, 2, 2)), signer: Some((StellarSignerKey::PreAuthTx(close.hash(PASS).unwrap()), 2)) },
+                ),
+            ],
+        );
+        creation.min_seq_num = Some(maker_seq);
+        creation.max_ledger = last_ledger as u32;
+        creation.max_time = now_secs() + 1800;
+        let xdr = creation
+            .envelope_base64(PASS, &[StellarSignature::Ed25519(&maker.secret), StellarSignature::Ed25519(&escrow_secret)])
+            .unwrap();
+        // The taker can decode and inspect what it would submit.
+        let decoded = StellarMultiTx::decode_envelope_base64(&xdr).unwrap();
+        assert_eq!(decoded, creation);
+        Offer { xdr, escrow_id, bump_to, buyer, reclaim, close, preimage }
+    }
+
+    /// The close is invalid (tx_too_early) until the offer's last ledger
+    /// has passed; retry until then.
+    async fn close_when_allowed(http: &reqwest::Client, close: &StellarMultiTx) -> (String, u64) {
+        let start = now_secs();
+        loop {
+            match submit_preauthorized(http, &close.envelope_base64(PASS, &[]).unwrap()).await {
+                Ok(hash) => return (hash, now_secs() - start),
+                Err(error) => {
+                    let text = format!("{error:#}");
+                    assert!(text.contains("tx_too_early"), "close failed otherwise: {text}");
+                    assert!(now_secs() - start < 600, "close still refused after 10 minutes");
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            }
+        }
+    }
+
+    fn seq(account: &serde_json::Value) -> i64 {
+        account["sequence"].as_str().unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn xdr_offer_spike() {
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+        let maker = party(&http, 3.0).await;
+        let taker = party(&http, 0.0).await;
+        let one = 10_000_000i64;
+        println!("maker {} taker {}", maker.id, taker.id);
+
+        // --- A: the reclaim path, with the maker busy in between.
+        let maker_seq = seq(&account(&http, &maker.id).await);
+        let a = sign_offer(&maker, maker_seq, maker_seq + 1_000_000, &taker, one, latest_ledger(&http).await);
+        // The maker keeps using its account after signing (minSeqNum).
+        let pay = plain(maker.public, maker_seq + 1, vec![(None, StellarOp::Payment { destination: taker.id.clone(), asset: wallet::StellarAsset::Native, amount_stroops: one })]);
+        submit_stellar_transaction(&http, &pay.envelope_base64(PASS, &[StellarSignature::Ed25519(&maker.secret)]).unwrap()).await.expect("maker's own payment");
+        println!("A: maker made an unrelated payment after signing");
+        let created = submit_stellar_transaction(&http, &a.xdr).await.expect("taker submits offer A");
+        println!("A: escrow {} created by the taker's submit {created}", a.escrow_id);
+        let e = account(&http, &a.escrow_id).await;
+        println!(
+            "A: escrow sequence {} (bump_to {}), sequence_time {:?}, sequence_ledger {:?}, thresholds {}, signers {}",
+            seq(&e), a.bump_to, e.get("sequence_time"), e.get("sequence_ledger"), e["thresholds"], e["signers"]
+        );
+        assert_eq!(seq(&e), a.bump_to);
+        let created_at: u64 = e["sequence_time"].as_str().and_then(|s| s.parse().ok()).expect("sequence_time");
+        let early = submit_preauthorized(&http, &a.reclaim.envelope_base64(PASS, &[]).unwrap()).await;
+        println!("A: reclaim right away -> {}", match &early { Ok(h) => format!("SUCCEEDED {h}"), Err(e) => format!("{e:#}").chars().take(300).collect() });
+        assert!(early.is_err(), "reclaim must not be valid before W");
+        let reclaimed = loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if let Ok(h) = submit_preauthorized(&http, &a.reclaim.envelope_base64(PASS, &[]).unwrap()).await {
+                break h;
+            }
+        };
+        println!("A: reclaim landed {}s after creation ({reclaimed}); W = {W}", now_secs().saturating_sub(created_at));
+        let (closed, waited) = close_when_allowed(&http, &a.close).await;
+        println!("A: escrow closed {closed} after waiting {waited}s for the ledger bound");
+
+        // --- B: the claim path.
+        let maker_seq = seq(&account(&http, &maker.id).await);
+        let b = sign_offer(&maker, maker_seq, maker_seq + 1_000_000, &taker, one, latest_ledger(&http).await);
+        submit_stellar_transaction(&http, &b.xdr).await.expect("taker submits offer B");
+        let claim = b
+            .buyer
+            .envelope_base64(PASS, &[StellarSignature::Ed25519(&taker.secret), StellarSignature::HashXPreimage(&b.preimage)])
+            .unwrap();
+        println!("B: taker claimed {}", submit_stellar_transaction(&http, &claim).await.expect("claim B"));
+        let (closed, waited) = close_when_allowed(&http, &b.close).await;
+        println!("B: escrow closed {closed} after waiting {waited}s for the ledger bound");
+
+        // --- C: the maker cancels by bumping its own sequence past the offer.
+        let maker_seq = seq(&account(&http, &maker.id).await);
+        let c = sign_offer(&maker, maker_seq, maker_seq + 1_000_000, &taker, one, latest_ledger(&http).await);
+        let cancel = plain(maker.public, maker_seq + 1, vec![(None, StellarOp::BumpSequence { bump_to: maker_seq + 1_000_000 })]);
+        submit_stellar_transaction(&http, &cancel.envelope_base64(PASS, &[StellarSignature::Ed25519(&maker.secret)]).unwrap()).await.expect("cancel");
+        let stale = submit_stellar_transaction(&http, &c.xdr).await;
+        println!("C: offer after cancel -> {}", match &stale { Ok(h) => format!("SUCCEEDED {h}"), Err(e) => format!("{e:#}").chars().take(300).collect() });
+        assert!(stale.is_err());
+
+        // --- D: two outstanding offers; taking the later one voids the earlier.
+        let maker_seq = seq(&account(&http, &maker.id).await);
+        let ledger = latest_ledger(&http).await;
+        let d1 = sign_offer(&maker, maker_seq, maker_seq + 1_000_000, &taker, one, ledger);
+        let d2 = sign_offer(&maker, maker_seq, maker_seq + 2_000_000, &taker, one, ledger);
+        submit_stellar_transaction(&http, &d2.xdr).await.expect("taker submits D2");
+        let d1_after = submit_stellar_transaction(&http, &d1.xdr).await;
+        println!("D: D1 after D2 -> {}", match &d1_after { Ok(h) => format!("SUCCEEDED {h}"), Err(e) => format!("{e:#}").chars().take(300).collect() });
+        let claim = d2
+            .buyer
+            .envelope_base64(PASS, &[StellarSignature::Ed25519(&taker.secret), StellarSignature::HashXPreimage(&d2.preimage)])
+            .unwrap();
+        println!("D: taker claimed D2 {}", submit_stellar_transaction(&http, &claim).await.expect("claim D2"));
+        let (closed, waited) = close_when_allowed(&http, &d2.close).await;
+        println!("D: escrow D2 closed {closed} after waiting {waited}s");
+
+        // --- E: an offer submitted after its last ledger is refused, so an
+        // escrow can never be created with its bump falling short.
+        let maker_seq = seq(&account(&http, &maker.id).await);
+        let ledger = latest_ledger(&http).await;
+        let late = sign_offer(&maker, maker_seq, maker_seq + 1_000_000, &taker, one, ledger);
+        while latest_ledger(&http).await < ledger + OFFER_LEDGERS {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        let refused = submit_stellar_transaction(&http, &late.xdr).await;
+        println!("E: offer after its last ledger -> {}", match &refused { Ok(h) => format!("SUCCEEDED {h}"), Err(e) => format!("{e:#}").chars().take(300).collect() });
+        assert!(refused.is_err());
+        let _ = (&maker.seed, &taker.seed, &late.escrow_id, late.bump_to);
     }
 }
