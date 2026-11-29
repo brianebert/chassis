@@ -31,7 +31,8 @@ use bdk_wallet::{
     bitcoin::{bip32::Xpriv, secp256k1::Secp256k1, Address, Amount, BlockHash, FeeRate, Network, ScriptBuf, Transaction, Txid},
     descriptor::IntoWalletDescriptor,
     miniscript::descriptor::KeyMapWrapper,
-    KeychainKind, SignOptions, Wallet,
+    chain::Merge,
+    ChangeSet, KeychainKind, SignOptions, Wallet,
 };
 
 pub(crate) const BITCOIN_NETWORK_ENV: &str = "BOTTOM_UP_BITCOIN_NETWORK";
@@ -192,6 +193,98 @@ struct BitcoinState {
     /// bitcoind backend: the last block applied, to continue from (and to
     /// notice a reorg under it).
     rpc_tip: Option<(u32, BlockHash)>,
+    /// Everything the wallet has learned, kept so it can be saved
+    /// (`persist`) and loaded after a restart instead of rescanned.
+    changeset: ChangeSet,
+}
+
+/// What `bitcoin-<network>.json` in the wallet directory holds: the
+/// wallet's public descriptors, addresses handed out, its transactions and
+/// the blocks applied, but no keys.
+#[derive(Serialize, Deserialize)]
+struct SavedBitcoinState {
+    /// The wallet's Stellar account id, which identifies the words.
+    account: String,
+    network: String,
+    scanned: bool,
+    rpc_tip: Option<(u32, BlockHash)>,
+    changeset: ChangeSet,
+}
+
+fn saved_state_path(network: &str) -> Option<PathBuf> {
+    wallet_config().map(|config| config.dir.join(format!("bitcoin-{network}.json")))
+}
+
+impl BitcoinState {
+    fn fresh(key: (String, &'static str), seed: &wallet::Seed, net: &BitcoinNetwork) -> Result<Self> {
+        let mut wallet = watch_only_wallet(seed, net)?;
+        // A new wallet stages its descriptors, network and genesis block.
+        let changeset = wallet.take_staged().unwrap_or_default();
+        Ok(Self { key, wallet, scanned: false, rpc_tip: None, changeset })
+    }
+
+    /// The saved state for these words and this network, if there is one
+    /// that loads and matches the descriptors these words give.
+    fn load(key: &(String, &'static str), seed: &wallet::Seed, net: &BitcoinNetwork) -> Option<Self> {
+        let path = saved_state_path(net.name)?;
+        let bytes = std::fs::read(&path).ok()?;
+        let saved: SavedBitcoinState = match serde_json::from_slice(&bytes) {
+            Ok(saved) => saved,
+            Err(error) => {
+                eprintln!("chassis wallet: ignoring {} ({error}); rescanning", path.display());
+                return None;
+            }
+        };
+        Self::from_saved(saved, key, seed, net)
+    }
+
+    fn from_saved(saved: SavedBitcoinState, key: &(String, &'static str), seed: &wallet::Seed, net: &BitcoinNetwork) -> Option<Self> {
+        if saved.account != key.0 || saved.network != key.1 {
+            return None;
+        }
+        let [(receive, _), (change, _)] = descriptors_with_keys(seed, net).ok()?;
+        let loaded = Wallet::load()
+            .descriptor(KeychainKind::External, Some(receive))
+            .descriptor(KeychainKind::Internal, Some(change))
+            .check_network(net.network)
+            .load_wallet_no_persist(saved.changeset.clone());
+        match loaded {
+            Ok(Some(wallet)) => {
+                println!("chassis wallet: loaded the bitcoin {} wallet, last block applied {:?}", net.name, saved.rpc_tip.map(|(h, _)| h));
+                Some(Self { key: key.clone(), wallet, scanned: saved.scanned, rpc_tip: saved.rpc_tip, changeset: saved.changeset })
+            }
+            Ok(None) => None,
+            Err(error) => {
+                eprintln!("chassis wallet: couldn't load the saved bitcoin {} wallet ({error}); rescanning", net.name);
+                None
+            }
+        }
+    }
+
+    /// Folds in what the wallet learned since the last call and saves the
+    /// whole state, whole-file-then-rename so a crash never leaves half of
+    /// it. A failed save only costs a rescan after the next restart.
+    fn persist(&mut self) {
+        let Some(staged) = self.wallet.take_staged() else { return };
+        self.changeset.merge(staged);
+        let Some(path) = saved_state_path(self.key.1) else { return };
+        let saved = SavedBitcoinState {
+            account: self.key.0.clone(),
+            network: self.key.1.to_string(),
+            scanned: self.scanned,
+            rpc_tip: self.rpc_tip,
+            changeset: self.changeset.clone(),
+        };
+        let write = || -> Result<()> {
+            let temporary = path.with_extension("json.new");
+            let _ = std::fs::remove_file(&temporary);
+            write_private_file(&temporary, &serde_json::to_vec(&saved)?)?;
+            std::fs::rename(&temporary, &path).with_context(|| format!("saving {}", path.display()))
+        };
+        if let Err(error) = write() {
+            eprintln!("chassis wallet: {error:#}");
+        }
+    }
 }
 
 static BITCOIN_STATE: OnceLock<tokio::sync::Mutex<Option<BitcoinState>>> = OnceLock::new();
@@ -213,7 +306,10 @@ async fn synced<'a>(
 ) -> Result<&'a mut Wallet> {
     let key = (wallet_account_id(seed), net.name);
     if state.as_ref().is_none_or(|s| s.key != key) {
-        *state = Some(BitcoinState { key: key.clone(), wallet: watch_only_wallet(seed, net)?, scanned: false, rpc_tip: None });
+        *state = Some(match BitcoinState::load(&key, seed, net) {
+            Some(loaded) => loaded,
+            None => BitcoinState::fresh(key.clone(), seed, net)?,
+        });
     }
     let current = state.as_mut().expect("just set");
     match backend {
@@ -222,6 +318,7 @@ async fn synced<'a>(
                 let request = current.wallet.start_sync_with_revealed_spks();
                 let update = client.sync(request, BITCOIN_PARALLEL_REQUESTS).await.context("syncing with the Esplora server")?;
                 current.wallet.apply_update(update).context("applying the bitcoin sync")?;
+                current.persist();
             } else {
                 let request = current.wallet.start_full_scan();
                 let update = client
@@ -230,6 +327,7 @@ async fn synced<'a>(
                     .context("scanning with the Esplora server")?;
                 current.wallet.apply_update(update).context("applying the bitcoin scan")?;
                 current.scanned = true;
+                current.persist();
             }
         }
         BitcoinBackend::Rpc(rpc) => {
@@ -238,7 +336,7 @@ async fn synced<'a>(
                 if height > tip || rpc.block_hash(height).await? != hash {
                     // The chain changed under the last block applied: start over.
                     println!("chassis wallet: bitcoin chain reorganized below height {height}; rescanning");
-                    *current = BitcoinState { key, wallet: watch_only_wallet(seed, net)?, scanned: false, rpc_tip: None };
+                    *current = BitcoinState::fresh(key, seed, net)?;
                 }
             }
             // In chunks, each applied as soon as it arrives: the scan can
@@ -254,12 +352,15 @@ async fn synced<'a>(
                     current.wallet.apply_block(&block, height).context("applying a block")?;
                     current.rpc_tip = Some((height, block.block_hash()));
                 }
+                // Saved chunk by chunk, so a restart mid-scan resumes too.
+                current.persist();
                 from = to + 1;
             }
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
             let mempool = rpc.mempool().await?;
             current.wallet.apply_unconfirmed_txs(mempool.into_iter().map(|tx| (tx, now)));
             current.scanned = true;
+            current.persist();
         }
     }
     Ok(&mut current.wallet)
@@ -294,6 +395,10 @@ pub(crate) async fn bitcoin_status(seed: &wallet::Seed) -> Result<serde_json::Va
             serde_json::json!({ "txid": txid.to_string(), "net_sats": net_sats, "confirmed_at": at })
         })
         .collect();
+    // Handing out an address is part of the wallet's state.
+    if let Some(current) = state.as_mut() {
+        current.persist();
+    }
     Ok(serde_json::json!({
         "network": net.name,
         "address": address.address.to_string(),
@@ -348,6 +453,9 @@ pub(crate) async fn bitcoin_pay_to_script(
     println!("chassis wallet: sent {sats} sats on bitcoin {} in {txid} (fee {} sats)", net.name, fee.to_sat());
     // Record it locally so the balance moves before the next sync sees it.
     wallet.apply_unconfirmed_txs([(tx.clone(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())]);
+    if let Some(current) = state.as_mut() {
+        current.persist();
+    }
     Ok((tx, fee.to_sat()))
 }
 
@@ -368,12 +476,17 @@ pub(crate) async fn bitcoin_receive_script(seed: &wallet::Seed) -> Result<Script
     let backend = bitcoin_backend(&net).await?;
     let mut state = bitcoin_state().lock().await;
     let wallet = synced(&mut state, seed, &net, &backend).await?;
-    Ok(wallet.reveal_next_address(KeychainKind::External).address.script_pubkey())
+    let script = wallet.reveal_next_address(KeychainKind::External).address.script_pubkey();
+    if let Some(current) = state.as_mut() {
+        current.persist();
+    }
+    Ok(script)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bdk_wallet::bitcoin::hashes::Hash;
 
     // BIP-86's vector is 12 words, which the wallet itself refuses (it wants
     // 24), so the seed comes straight from BIP-39 here.
@@ -395,6 +508,39 @@ mod tests {
         let (descriptor, _) = format!("tr({master}/86'/0'/0'/0/*)").into_wallet_descriptor(&secp, Network::Bitcoin.into()).unwrap();
         let address = descriptor.at_derivation_index(0).unwrap().address(Network::Bitcoin).unwrap();
         assert_eq!(address.to_string(), "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr");
+    }
+
+    #[test]
+    fn saved_state_loads_back_and_only_for_the_same_words() {
+        let seed = abandon_about_seed();
+        let key = (wallet_account_id(&seed), REGTEST.name);
+        let mut state = BitcoinState::fresh(key.clone(), &seed, &REGTEST).unwrap();
+        for _ in 0..3 {
+            state.wallet.reveal_next_address(KeychainKind::External);
+        }
+        state.rpc_tip = Some((7, BlockHash::all_zeros()));
+        state.scanned = true;
+        state.persist(); // no wallet directory in tests: folds in, writes nothing
+        let saved = SavedBitcoinState {
+            account: key.0.clone(),
+            network: key.1.to_string(),
+            scanned: state.scanned,
+            rpc_tip: state.rpc_tip,
+            changeset: state.changeset.clone(),
+        };
+        let json = serde_json::to_vec(&saved).unwrap();
+        let back: SavedBitcoinState = serde_json::from_slice(&json).unwrap();
+        let mut loaded = BitcoinState::from_saved(back, &key, &seed, &REGTEST).expect("loads");
+        assert_eq!(loaded.rpc_tip, Some((7, BlockHash::all_zeros())));
+        assert!(loaded.scanned);
+        // The three handed-out addresses are remembered: the next is the fourth.
+        assert_eq!(loaded.wallet.reveal_next_address(KeychainKind::External).index, 3);
+        // Other words, or another network, start fresh.
+        let other = wallet::seed_from_phrase(&wallet::new_phrase().unwrap(), "").unwrap();
+        let again: SavedBitcoinState = serde_json::from_slice(&json).unwrap();
+        assert!(BitcoinState::from_saved(again, &(wallet_account_id(&other), REGTEST.name), &other, &REGTEST).is_none());
+        let again: SavedBitcoinState = serde_json::from_slice(&json).unwrap();
+        assert!(BitcoinState::from_saved(again, &(key.0.clone(), SIGNET.name), &seed, &SIGNET).is_none());
     }
 
     #[test]
