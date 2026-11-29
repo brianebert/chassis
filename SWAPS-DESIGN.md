@@ -456,6 +456,22 @@ Swaps need bitcoind, because finding the transaction that spends the lock
 blocks, which an Esplora server doesn't offer in this form. `bitcoind()`
 in `swap.rs` refuses to start a swap with the Esplora backend.
 
+**The wallet keeps its place** (`bitcoin_wallet.rs`). The bitcoin wallet is
+BDK's, built in memory from the words' public descriptors. Everything it
+learns (addresses handed out, transactions, blocks applied) is staged as a
+BDK `ChangeSet`; `BitcoinState::persist` folds each staged change into an
+accumulated one and writes it, with the last block applied and whether the
+first scan finished, to `bitcoin-<network>.json` in the wallet directory
+(whole file then rename, mode 0600, no keys). It runs after every sync,
+chunk by chunk during a scan (so a restart mid-scan resumes), and after
+handing out an address or sending. At startup `BitcoinState::load` reads
+the file only if it is for the same words (by Stellar account id) and
+network, and loads it with BDK checking the descriptors match; otherwise
+the wallet starts fresh. The reorg check still runs on the saved last
+block, so a chain that changed under it rescans. Measured on the test
+chassis: the first look after a restart took 296 s before (about 2,400
+blocks read over iroh) and 2 to 8 s after.
+
 `BitcoinRpc` has two transports:
 
 - **HTTP:** `BOTTOM_UP_BITCOIN_RPC_URL` with `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE`
@@ -531,15 +547,19 @@ and windows too short for median-time-past lag on public networks.
 The redeem and refund are now replaced with a higher fee until they
 confirm (Bitcoin fee bumps, above).
 
-- **The wallet's own scan also starts from block 1** with a bitcoind
-  backend, after every restart, so a new wallet on signet or testnet4 reads
-  the whole chain. In practice the bitcoind backend, and so swaps, is
-  regtest-only for now. The scan applies blocks 100 at a time
-  (`RPC_SYNC_CHUNK`), so when it outlasts a page request (30 seconds) the
-  next request carries on from where it stopped; before that, a regtest
-  chain of about 2,000 blocks read through a serving chassis never finished.
-  The first look at the wallet after a restart can still time out once or
-  twice.
+- **A new wallet's first scan starts from block 1** with a bitcoind
+  backend, so on signet or testnet4 it reads the whole chain once. In
+  practice the bitcoind backend, and so swaps, is regtest-only for now. The
+  scan applies blocks 100 at a time (`RPC_SYNC_CHUNK`), so when it outlasts
+  a page request (30 seconds) the next request carries on from where it
+  stopped. After that the wallet keeps its place across restarts (below).
+  A start height for new wallets (the tip when the words were made) would
+  remove even the first scan; restored words would still need it.
+- **The saved wallet state grows with the chain.** BDK keeps a checkpoint
+  for every block applied, so `bitcoin-<network>.json` holds one per block
+  (about 2,400 on the regtest chain: 185 KB for a wallet with 4
+  transactions, 916 KB for one with 1,655). Fine on regtest; on signet it
+  would want pruning or a database.
 - **The offline-taker risk depends on the maker.** An unmodified maker
   delivers the taker's claim in the same step as its redeem, and never
   reclaims after redeeming, so with it an offline taker loses nothing. But

@@ -38,6 +38,14 @@ How swaps are implemented, for anyone changing the code, is in
   server learns the wallet's addresses; `BOTTOM_UP_BITCOIN_ESPLORA_URL`
   points it at your own. Nothing runs in the background: every look at the
   wallet is a fresh query, so a sleeping Mac misses nothing.
+- **What it remembers:** `bitcoin-<network>.json` in the wallet's
+  directory (in `DATA_DIR`, mode 0600) holds what the wallet has learned:
+  its public descriptors, the addresses it has handed out, its
+  transactions, and the last block it read. No keys. After a restart the
+  wallet loads it and reads only the blocks since; without it, or if it
+  doesn't match the words and network, the wallet scans again. On the
+  test chassis the first look after a restart went from about 5 minutes
+  (2,400 regtest blocks read over iroh) to a few seconds.
 
 | Variable | Meaning |
 |---|---|
@@ -70,9 +78,11 @@ the iroh protocol `chassis/bitcoin-rpc/1`, one connection per request.
   network that is anyone running chassis. The calls only read the chain
   or broadcast a transaction, so the risk is load, not theft; list
   endpoint ids to limit it.
-- **Regtest only, in practice.** The wallet scans from block 1, so on
-  signet or testnet4 a new client would pull the whole chain through the
-  serving chassis.
+- **Regtest only, in practice.** A wallet's first scan reads every block
+  from block 1, so on signet or testnet4 a new client would pull the whole
+  chain through the serving chassis once. After that it keeps its place
+  (see [The bitcoin wallet](#the-bitcoin-wallet)) and reads only new
+  blocks.
 - **One network per serving chassis:** the one its own bitcoind is on.
   The client checks the chain matches its `BOTTOM_UP_BITCOIN_NETWORK`.
 
