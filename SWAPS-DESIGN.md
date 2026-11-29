@@ -276,7 +276,7 @@ The swap id is 16 random bytes in hex, chosen by the maker. A lock
 | `declined` | taker | The owner said no | yes |
 | `expired` | taker | Too late to accept safely | yes |
 | `locked` | taker | Bitcoin locked; waiting for the maker's redeem | |
-| `btc_redeemed` | maker | The maker has the bitcoin; the escrow closes after `reclaim_after` | |
+| `btc_redeemed` | maker | The maker has the bitcoin; waits for its redeem to confirm and for the escrow to close (a quoted escrow as soon as its USDC is claimed, an offered one after `reclaim_after`) | |
 | `reclaiming` | maker | No usable bitcoin came; taking the USDC back | |
 | `refunding` | taker | The maker never redeemed; the refund is broadcast, and is replaced with a higher fee until it confirms | |
 | `refunded` | taker | The maker never redeemed; bitcoin refunded | yes |
@@ -284,8 +284,10 @@ The swap id is 16 random bytes in hex, chosen by the maker. A lock
 | `lost` | taker | The maker redeemed the bitcoin, but the reclaim landed before this chassis claimed the USDC | yes |
 
 The trade itself is over when the taker reaches `done`. The maker's
-`btc_redeemed` only waits to close the escrow and get its XLM back, which
-the escrow allows only after `reclaim_after`.
+`btc_redeemed` only waits for its redeem to confirm and to close the escrow
+and get its XLM back. An offered escrow's close is valid only after
+`reclaim_after`; a quoted escrow's close has no time bound, so it lands as
+soon as the taker's claim has used the escrow's turn.
 
 ## How a swap runs
 
@@ -379,14 +381,23 @@ the lock instead, go back to `locked`, where its secret claims the USDC.
 
 **Maker, `btc_redeemed`**: deliver the taker's claim if it hasn't landed
 yet, and tend the redeem (`tend_redeem`, `tend_spend`) until it confirms.
-Then, once the redeem has confirmed and 30 seconds after `reclaim_after` (Stellar checks the earliest
-time against the last ledger's close time, which lags the wall clock, so
-submitting right on time got `tx_too_early`; the same margin applies before
-reclaiming):
-- E already gone → `done`.
-- E's USDC is 0 (the taker claimed) → submit close → `done`.
+On each pass, when the close is valid, check E:
+- E already gone → closed.
+- E's USDC is 0 (the taker claimed) → submit close → closed.
 - E still holds the USDC → leave it. The maker already has the bitcoin, so
   this code never reclaims; the USDC waits for the taker.
+
+A quoted escrow's close is valid as soon as the claim has landed: its only
+bound is `min_ledger = last + 1`, long past. Until 2026-11-29 the maker
+waited for `reclaim_after` here too, which held the escrow's XLM for the
+whole window after a completed swap (swap 324353bd showed it). An offered
+escrow's close carries `reclaim_after` as its earliest time, so it still
+waits until 30 seconds after `reclaim_after` (Stellar checks the earliest
+time against the last ledger's close time, which lags the wall clock, so
+submitting right on time got `tx_too_early`; the same margin applies before
+reclaiming). Redeem confirmed and E closed → `done`. The note now says when
+the redeem has confirmed; it used to keep the last "isn't confirmed yet"
+message until `done`.
 
 **Maker, `reclaiming`**: submit reclaim if E still holds USDC, then close →
 `done`.
@@ -596,6 +607,28 @@ escrow's creation time.
 Stellar sequence number shares the quote's sequence number, so of quotes
 made before any is taken, at most one can land; the others fail harmlessly
 at Stellar. The maker's next quote starts from its new sequence number.
+
+**Live runs of the edge cases** (4949 maker, 4950 taker):
+- **Competing quotes.** Two requests quoted at once got the same sequence
+  number; one escrow was created and its bitcoin locked, the other quote
+  never landed (taker `expired`, maker `lapsed`). Two requests from one
+  chassis stand in for two takers: on Stellar the contest is the same.
+  The first run exposed that the taker held the swaps lock while locking
+  one quote's bitcoin, so the second quote waited out its time limit
+  (`tx_too_late`) instead of racing; the taker now submits and checks a
+  quote without the lock and takes it only to record the result and lock
+  the bitcoin.
+- **A submit that times out.** With the race real, Horizon held the losing
+  submission until the taker's HTTP timeout instead of refusing it. Such a
+  quote could still land before its limit, so after a failed submit the
+  taker waits until the limit has passed and then looks for the escrow on
+  Horizon: there, it carries on (checks it and locks); not there, it gives
+  up (`expired`). Notes show Stellar's result codes, not Horizon's JSON
+  (`stellar_failure`).
+- **A lapsed quote.** The taker was offline when the quote was sent. The
+  maker marked it `lapsed` 60 seconds after its limit, with nothing on
+  Stellar. When the taker came back, the quote reached it and it refused
+  it ("the quote's time limit passed ... seconds ago", `declined`).
 
 The rest of this section is the design and the spike that proved it.
 

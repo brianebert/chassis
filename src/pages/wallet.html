@@ -219,7 +219,9 @@ function swapNextText(sw) {
       if (sw.taker_declined) return 'The USDC comes back after ' + swapWhen(sw.reclaim_after) + '.';
       return 'If no bitcoin is locked by ' + swapWhen(acceptBy) + ', the offer lapses and the USDC comes back after ' + swapWhen(sw.reclaim_after) + '.';
     case 'locked': return sw.refund_after ? 'If the maker never redeems, your bitcoin comes back after ' + swapWhen(sw.refund_after) + '.' : '';
-    case 'btc_redeemed': return 'The escrow closes and its XLM comes back after ' + swapWhen(sw.reclaim_after) + '.';
+    case 'btc_redeemed':
+      if (!sw.quote) return 'The escrow closes and its XLM comes back after ' + swapWhen(sw.reclaim_after) + '.';
+      return sw.taker_paid ? '' : 'The escrow closes and its XLM comes back once the USDC is claimed.';
     case 'reclaiming': return making ? 'The USDC can come back after ' + swapWhen(sw.reclaim_after) + '.' : '';
     default: return '';
   }

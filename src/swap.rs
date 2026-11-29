@@ -158,7 +158,8 @@ pub(crate) enum SwapState {
     Declined,
     /// Taker: BTC locked, waiting for the maker to redeem it.
     Locked,
-    /// Maker: BTC redeemed; the escrow closes after reclaim_after.
+    /// Maker: BTC redeemed; waits for the redeem to confirm and closes the escrow
+    /// (a quoted one once its USDC is claimed, an offered one after reclaim_after).
     BtcRedeemed,
     /// Maker: the taker never locked in time; taking the USDC back.
     Reclaiming,
@@ -1165,12 +1166,13 @@ pub(crate) async fn swap_quote(endpoint: &Endpoint, config: &'static WalletConfi
 /// quote arrives.
 async fn take_quote(config: &'static WalletConfig, id: String) {
     if let Err(error) = take_quote_now(config, &id).await {
-        eprintln!("chassis swap {id}: taking the quote failed: {error:#}");
+        let error = stellar_failure(&error);
+        eprintln!("chassis swap {id}: taking the quote failed: {error}");
         let _guard = swaps_lock().lock().await;
         if let Ok(mut swap) = load_swap(config, &id) {
             if swap.state == SwapState::Requested {
                 swap.state = SwapState::Expired;
-                swap.note = format!("couldn't take the quote: {error:#}");
+                swap.note = format!("couldn't take the quote: {error}");
                 swap.outbox = Some(SwapMessage::Declined { swap_id: swap.id.clone() });
                 let _ = save_swap(config, &mut swap);
             }
@@ -1184,20 +1186,45 @@ async fn take_quote(config: &'static WalletConfig, id: String) {
 async fn take_quote_now(config: &'static WalletConfig, id: &str) -> Result<()> {
     let (net, rpc) = bitcoind().await?;
     let seed = load_wallet_seed(config).await?;
-    let _guard = swaps_lock().lock().await;
-    let mut swap = load_swap(config, id)?;
+    // Read under the swaps lock, but submit and check without it: a quote
+    // is good for seconds, and the lock can be held far longer by another
+    // swap locking its bitcoin (two quotes taken back to back starved the
+    // second until its time ran out).
+    let swap = {
+        let _guard = swaps_lock().lock().await;
+        load_swap(config, id)?
+    };
     let Some(quote) = swap.quote.clone() else { return Ok(()) };
     if swap.state != SwapState::Requested {
         return Ok(());
     }
     let hash: [u8; 32] = hex::decode(&swap.hash)?.try_into().map_err(|_| anyhow::anyhow!("bad hash"))?;
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
-    let created = submit_quote(&http, &seed, &swap.escrow, &quote, &swap.maker_stellar).await.context("creating the escrow")?;
-    println!("chassis swap {}: created escrow {} from the maker's quote ({created})", swap.id, swap.escrow.account);
-    swap.stellar_txs.push(created);
+    let created = match submit_quote(&http, &seed, &swap.escrow, &quote, &swap.maker_stellar).await {
+        Ok(hash) => Some(hash),
+        Err(error) => {
+            // A submit that timed out may still land, until the quote's time
+            // limit. Once that has passed, the escrow either exists or never
+            // will: if it does, carry on as if the submit had answered.
+            let wait = (quote.max_time + 10).saturating_sub(now_secs());
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            if escrow_state(&http, &swap.escrow).await?.is_none() {
+                return Err(error.context("creating the escrow"));
+            }
+            println!("chassis swap {}: the quote landed after all ({})", swap.id, stellar_failure(&error));
+            None
+        }
+    };
+    println!("chassis swap {}: created escrow {} from the maker's quote ({created:?})", swap.id, swap.escrow.account);
     let created_at = validate_quote_escrow(&http, &swap.escrow, &quote, &swap.taker_stellar, swap.usdc_stroops, hash)
         .await
         .context("checking the new escrow")?;
+    let _guard = swaps_lock().lock().await;
+    let mut swap = load_swap(config, id)?;
+    if swap.state != SwapState::Requested {
+        return Ok(());
+    }
+    swap.stellar_txs.extend(created);
     swap.reclaim_after = created_at + swap.window;
     swap.validation = Some("ok".into());
     save_swap(config, &mut swap)?;
@@ -1332,25 +1359,37 @@ async fn step(seed: &wallet::Seed, swap: &mut SwapRecord) -> Result<()> {
             if !swap.taker_paid {
                 deliver_claim(swap, &http).await;
             }
-            let redeem_confirmed = tend_redeem(seed, swap).await?;
-            if redeem_confirmed && now >= swap.reclaim_after + STELLAR_CLOCK_MARGIN {
-                let escrow = escrow_state(&http, &swap.escrow).await?;
-                match escrow {
-                    None => {
-                        swap.state = SwapState::Done;
-                        swap.note = "done: bitcoin received, escrow closed".into();
-                    }
-                    Some(account) if usdc_balance(&account).is_some_and(|b| stroops_from_decimal(&b).unwrap_or(-1) == 0) => {
-                        let hash = submit_preauthorized(&http, &swap.escrow.close_tx).await.context("closing the escrow")?;
-                        swap.stellar_txs.push(hash);
-                        swap.state = SwapState::Done;
-                        swap.note = "done: bitcoin received, escrow closed and its XLM returned".into();
-                    }
-                    Some(_) => {
-                        // The taker hasn't claimed the USDC. This chassis already has
-                        // the bitcoin, so it leaves the USDC for the taker.
-                        swap.note = "bitcoin received; the taker hasn't claimed the USDC yet, so the escrow stays open for it".into();
-                    }
+            // A quoted escrow's close has no time bound, only a ledger bound
+            // long past, so once the taker's claim has taken the escrow's
+            // next sequence number it closes at once: only the reclaim waits
+            // for reclaim_after. An offered escrow's close carries
+            // reclaim_after as its earliest time, so it still waits.
+            let close_ready = swap.quote.is_some() || now >= swap.reclaim_after + STELLAR_CLOCK_MARGIN;
+            let escrow_closed = match escrow_state(&http, &swap.escrow).await? {
+                None => true,
+                Some(account) if close_ready && usdc_balance(&account).is_some_and(|b| stroops_from_decimal(&b).unwrap_or(-1) == 0) => {
+                    let hash = submit_preauthorized(&http, &swap.escrow.close_tx).await.context("closing the escrow")?;
+                    println!("chassis swap {}: closed the escrow ({hash})", swap.id);
+                    swap.stellar_txs.push(hash);
+                    true
+                }
+                Some(_) => false,
+            };
+            let redeem_confirmed = tend_redeem(seed, swap, escrow_closed).await?;
+            if redeem_confirmed {
+                if escrow_closed {
+                    swap.state = SwapState::Done;
+                    swap.note = "done: bitcoin received, escrow closed and its XLM returned".into();
+                } else if now >= swap.reclaim_after + STELLAR_CLOCK_MARGIN {
+                    // The taker hasn't claimed the USDC. This chassis already has
+                    // the bitcoin, so it leaves the USDC for the taker.
+                    swap.note = "bitcoin received; the taker hasn't claimed the USDC yet, so the escrow stays open for it".into();
+                } else if swap.quote.is_some() {
+                    swap.note = "bitcoin received; the escrow closes once the taker's USDC claim lands".into();
+                } else if swap.taker_paid {
+                    swap.note = "bitcoin received and the USDC delivered; the escrow closes once its time is up".into();
+                } else {
+                    swap.note = "bitcoin received; the escrow closes once the taker's USDC claim lands".into();
                 }
             }
         }
@@ -1420,7 +1459,7 @@ async fn maker_watch(seed: &wallet::Seed, swap: &mut SwapRecord, _http: &reqwest
         if swap_htlc::preimage_from_spend(&spender, &outpoint, &hash).is_some() {
             swap.btc_redeem_txid = Some(spender.compute_txid().to_string());
             swap.state = SwapState::BtcRedeemed;
-            swap.note = "bitcoin redeemed; the escrow closes once its time is up".into();
+            swap.note = "bitcoin redeemed; waiting for the USDC claim and the redeem to confirm".into();
         } else {
             swap.note = "the taker refunded its bitcoin; taking the USDC back when the escrow allows".into();
             swap.lock = None;
@@ -1455,7 +1494,7 @@ async fn maker_watch(seed: &wallet::Seed, swap: &mut SwapRecord, _http: &reqwest
     swap.btc_redeem_txid = Some(txid.to_string());
     swap.btc_spend = Some(BtcSpend { txid: txid.to_string(), to: to.to_hex_string(), fee_rate, height: tip, confirmed: false });
     swap.state = SwapState::BtcRedeemed;
-    swap.note = "bitcoin redeemed; the escrow closes once its time is up".into();
+    swap.note = "bitcoin redeemed; waiting for the USDC claim and the redeem to confirm".into();
     swap.outbox = Some(SwapMessage::Redeemed { swap_id: swap.id.clone(), txid: txid.to_string() });
     // Deliver the USDC now, in the same step, so the taker needn't be online.
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
@@ -1477,7 +1516,7 @@ async fn deliver_claim(swap: &mut SwapRecord, http: &reqwest::Client) {
                 swap.stellar_txs.push(hash);
             }
             swap.taker_paid = true;
-            swap.note = "bitcoin redeemed and the USDC delivered to the taker; the escrow closes once its time is up".into();
+            swap.note = "bitcoin redeemed and the USDC delivered to the taker".into();
         }
         Ok(EscrowOutcome::Reclaimed(_)) => {
             // This code never reclaims after redeeming; nothing left to deliver.
@@ -1488,7 +1527,7 @@ async fn deliver_claim(swap: &mut SwapRecord, http: &reqwest::Client) {
                 println!("chassis swap {}: delivered {} USDC to the taker ({hash})", swap.id, swap.usdc_stroops as f64 / 1e7);
                 swap.stellar_txs.push(hash);
                 swap.taker_paid = true;
-                swap.note = "bitcoin redeemed and the USDC delivered to the taker; the escrow closes once its time is up".into();
+                swap.note = "bitcoin redeemed and the USDC delivered to the taker".into();
             }
             Err(error) => swap.note = format!("bitcoin redeemed; delivering the USDC to the taker failed (will retry): {error:#}"),
         },
@@ -1574,7 +1613,7 @@ async fn taker_watch(seed: &wallet::Seed, swap: &mut SwapRecord, http: &reqwest:
 /// Maker, after redeeming: tends the redeem until it confirms (true once it
 /// has). A swap redeemed before spends were tended has no record of it, and
 /// counts as confirmed.
-async fn tend_redeem(seed: &wallet::Seed, swap: &mut SwapRecord) -> Result<bool> {
+async fn tend_redeem(seed: &wallet::Seed, swap: &mut SwapRecord, escrow_closed: bool) -> Result<bool> {
     let Some(mut spend) = swap.btc_spend.clone() else { return Ok(true) };
     if spend.confirmed {
         return Ok(true);
@@ -1600,7 +1639,9 @@ async fn tend_redeem(seed: &wallet::Seed, swap: &mut SwapRecord) -> Result<bool>
     match status {
         SpendStatus::Confirmed => Ok(true),
         SpendStatus::Pending(why) => {
-            if swap.taker_paid {
+            if escrow_closed {
+                swap.note = format!("bitcoin redeemed, the USDC delivered and the escrow closed; the redeem isn't confirmed yet: {why}");
+            } else if swap.taker_paid {
                 swap.note = format!("bitcoin redeemed and the USDC delivered; the redeem isn't confirmed yet: {why}");
             }
             Ok(false)

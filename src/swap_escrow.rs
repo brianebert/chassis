@@ -548,6 +548,24 @@ fn quote_transactions(
     Ok(QuoteTransactions { creation, buyer, reclaim, close })
 }
 
+/// An error with Horizon's JSON reply cut down to Stellar's result codes,
+/// for a note: "creating the escrow: Stellar transaction did not succeed
+/// (tx_bad_seq)".
+pub(crate) fn stellar_failure(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}");
+    let Some(at) = text.find('{') else { return text };
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(&text[at..]) else { return text };
+    let codes = &body["extras"]["result_codes"];
+    let Some(transaction) = codes["transaction"].as_str() else { return text };
+    let failed_ops: Vec<&str> = codes["operations"].as_array().into_iter().flatten().filter_map(|op| op.as_str()).filter(|op| *op != "op_success").collect();
+    let prefix = text[..at].trim_end_matches([':', ' ']);
+    if failed_ops.is_empty() {
+        format!("{prefix} ({transaction})")
+    } else {
+        format!("{prefix} ({transaction}: {})", failed_ops.join(", "))
+    }
+}
+
 async fn latest_ledger(http: &reqwest::Client) -> Result<i64> {
     let ledgers: serde_json::Value = http
         .get(format!("{}/ledgers?order=desc&limit=1", STELLAR_TESTNET.horizon_base))
@@ -646,8 +664,11 @@ pub(crate) fn check_quote(
     if info.swap_fee > usdc_stroops * SWAP_FEE_BPS / 10_000 || info.swap_fee < 0 {
         anyhow::bail!("the swap fee is {} USDC, more than {}%", info.swap_fee as f64 / 1e7, SWAP_FEE_BPS as f64 / 100.0);
     }
-    if info.max_time <= now || info.max_time > now + QUOTE_SECS + 60 {
-        anyhow::bail!("the quote's time limit ({}) isn't within the next {} seconds", info.max_time, QUOTE_SECS + 60);
+    if info.max_time <= now {
+        anyhow::bail!("the quote's time limit passed {} seconds ago", now - info.max_time);
+    }
+    if info.max_time > now + QUOTE_SECS + 60 {
+        anyhow::bail!("the quote's time limit is {} seconds away, more than {}", info.max_time - now, QUOTE_SECS + 60);
     }
     let creation = StellarMultiTx::decode_envelope_base64(&info.creation_tx).context("the quote's creation transaction")?;
     let min_seq = creation.min_seq_num.context("the quote has no minimum sequence number")?;

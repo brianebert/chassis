@@ -139,8 +139,8 @@ How a swap runs:
    and submits it, so the USDC reaches the taker. A taker that's running
    also reads the secret off bitcoin and submits the same claim itself;
    whichever lands first counts.
-6. After `reclaim_after`, the maker closes the escrow and gets its
-   reserve XLM back.
+6. The maker closes the escrow and gets its reserve XLM back: a quoted
+   escrow as soon as the claim lands, an offered one after `reclaim_after`.
 
 After Accept everything runs by itself, every 10 seconds, from each
 swap's saved record (`swaps/<id>.json` in the wallet's directory, in
@@ -166,7 +166,7 @@ reads "declined by the taker" until its USDC comes back. An unfinished swap also
 
 - an offer must be accepted by `reclaim_after` - 2W/3, or it lapses;
 - a locked bitcoin refunds after `refund_after`;
-- the maker's escrow closes after `reclaim_after`.
+- an offered escrow closes after `reclaim_after` (a quoted one closes as soon as the USDC is claimed).
 
 **Make an offer** takes the taker chassis's swap id, the USDC and the sats.
 It shows the resulting rate as you type, and asks for a second click
