@@ -621,6 +621,84 @@ All live on testnet, W = 60 s, `k` = 30 ledgers:
 The output cut off Stellar's error text for the refused cases, so their
 exact result codes weren't recorded.
 
+### Quotes: fees, time limit, competing takers, new accounts
+
+Two more tests, `xdr_quote_spike` and `xdr_quote_checks_spike`, turn the
+offer into a short-lived **quote** (`sign_quote` and `quote_for` in the
+test module). All of the following ran live on testnet.
+
+**Takers already have a Stellar account.** A chassis is assumed to have a
+funded Stellar account with a USDC trustline before it swaps. `quote_for`
+checks on Horizon and gives no quote, saying why, to a taker with no
+account, with no USDC trustline, or with too little XLM above its reserve
+for the escrow fee. (Creating the taker's account inside the quote was
+tried and dropped: on a failed swap the taker kept the maker's XLM, which
+made such quotes a faucet, and a new account couldn't pay the escrow fee.)
+
+**Only the named taker can submit it.** The quote carries an operation
+with the taker as source (its escrow-fee payment), or, when it has none,
+names the taker as an `extraSigners` precondition. Either way it needs the
+taker's signature next to the maker's and E's. Another taker's signature
+is rejected before the quote is applied (`op_bad_auth`), so nothing is used
+up.
+
+**Two fees** (`QuotePolicy`):
+
+| Fee | Size | Paid | When |
+|---|---|---|---|
+| Escrow fee | 0.1 XLM per escrow for now (`escrow_fee_xlm`, `ESCROW_FEE_XLM_STROOPS`), refused if below the maker's network fees for the escrow | In XLM, taker to maker, inside the quote | When the escrow is created; the maker keeps it whatever happens next |
+| Swap fee | 1% of the USDC (`swap_fee_bps`) | In USDC, out of the escrow: the claim pays the taker 99% and the maker 1% | Only when the taker claims, so only if the swap completes; a reclaim returns everything to the maker |
+
+- **Why split it.** A single fee taken when the escrow is created rewards a
+  maker for failing: it could quote, collect, never redeem, and get its
+  USDC back after W. Stellar can't tell a taker that never locked from a
+  maker that never redeemed, so a creation fee can't be refunded only on
+  the maker's fault. Keeping the escrow fee small means a maker that fails
+  gains little; the 1% comes only from swaps that complete.
+- **Why XLM for the escrow fee.** Every taker with an account has XLM,
+  while a bitcoin seller may hold no USDC, so nobody needs USDC up front.
+- **The network floor** (`maker_network_fees`): the maker pays the
+  creation transaction's fee, and the claim or reclaim and the close are
+  paid from E's XLM, which would otherwise come back to it. At 10,000
+  stroops an operation that is 13 operations, 0.013 XLM; `fees_for`
+  refuses an escrow fee below it.
+- **Where the fee should go.** The escrow fee is meant to price the
+  maker's USDC sitting idle for up to W: escrowed USDC × an annual rate ×
+  W ÷ a year, converted to XLM at the exchange's price, but at least the
+  network floor. The spike computed that before the flat fee replaced it
+  (at 5% a year: 100 USDC for 6 h is about 0.005 XLM, so the floor;
+  1,000 USDC for 24 h about 0.21 XLM; 10,000 USDC for 24 h about 2.1 XLM).
+  A flat 0.1 XLM overcharges small swaps and undercharges large ones.
+
+**Bitcoin network fees** are each side's own: the taker's wallet pays the
+lock's fee on top of `btc_sats`; the redeem's and the refund's come out of
+the locked coins (`spend_htlc`: bitcoind's 2-block estimate × 180 vbytes,
+raised by the fee bump while they stay unconfirmed).
+So the maker receives `btc_sats` less its redeem fee and should price that
+in, and a failed swap costs the taker two bitcoin fees plus the escrow fee.
+
+**30-second limit:** `max_time = signed + 30`, with `max_ledger` 10
+ledgers on (only to guarantee the sequence bump). Stellar judges the time
+limit by the close time of the ledger the quote would land in, so the
+usable window is shorter: quotes submitted at 4–21 s landed; at 22 s, 25 s
+and 32 s they were refused (`tx_too_late`). A 30-second quote means
+"submit within about 20 seconds"; a quote a person has to click should
+last longer.
+
+**Competing takers:** quotes for three takers signed with the same
+sequence number. The one submitted first landed; the others were then
+refused before inclusion (`tx_bad_seq`, or `tx_too_late` when also past
+the limit), so they cost nothing, and only the winner paid the escrow fee.
+A maker can quote many takers at once and fill at most one.
+
+**USDC holders buying bitcoin.** The roles stay fixed (the USDC side signs
+the quote and holds the secret, the bitcoin side submits it), because the
+timing depends on them. Only who starts changes: the USDC holder posts a
+bid, sellers answer with their Stellar accounts, the USDC holder sends each
+a quote on one shared sequence number, and the first to submit fills it.
+The fees can follow who asked for liquidity: a USDC holder's bid can set
+the swap fee to 0, or pay the seller through its price.
+
 ### What it would change, and what it wouldn't
 
 - **Better:** the maker's USDC is committed only when the taker submits,
@@ -630,9 +708,10 @@ exact result codes weren't recorded.
 - **Unchanged:** the bitcoin lock, the timing rules, claim delivery and
   the recovery paths. The maker must still be online to redeem, since its
   redeem spends a bitcoin lock that doesn't exist when it signs.
-- **Limits:** several outstanding offers from one maker account conflict
-  (taking one voids the others), so a maker wanting several at once needs a
-  small source account per offer. A taker can still submit and never lock
+- **Limits:** offers from one maker account share its sequence number,
+  so at most one per round can fill (which quotes rely on); a maker
+  wanting several escrows open at once needs a small source account per
+  offer. A taker can still submit and never lock
   bitcoin, holding the USDC for W at the cost of a fee, as a silent taker
   can today. The close can't land until ledger `last + 1`, so `k` should
   stay short.
