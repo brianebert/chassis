@@ -221,7 +221,10 @@ USDC, and both only lose time.
 ### Other limits
 
 - **Declining still ties up the USDC.** If the taker declines or never
-  answers, the maker's USDC stays in the escrow until `reclaim_after`.
+  answers, the maker's USDC stays in the escrow until `reclaim_after`. A
+  design where the taker creates the escrow from one transaction the maker
+  pre-signs would remove this; it has been tested on testnet but not built
+  (see [SWAPS-DESIGN.md](SWAPS-DESIGN.md#the-escrow-as-one-pre-signed-transaction-spike-not-built)).
 - **A crash at the wrong moment.** The taker saves the refund terms
   before broadcasting its lock, but not yet the lock's transaction id.
   If the chassis dies between the broadcast and the save, the record

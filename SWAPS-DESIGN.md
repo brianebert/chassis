@@ -535,6 +535,118 @@ signatures, reversed timing, new bitcoin-side checks and every recovery path
 rebuilt. About as much work as the original swaps plus a full new round of
 live tests, and its only gain is that the starting side locks first.
 
+## The escrow as one pre-signed transaction (spike, not built)
+
+Today the maker creates and seals the escrow before the taker has said
+anything, so the USDC is committed while the taker decides, stays locked
+for the whole window after a decline, and gives the taker a free option
+(lock only if the price still suits it). The alternative: the maker signs,
+in advance, **one** Stellar transaction that creates, funds and seals the
+escrow, and hands its XDR to the taker. The taker submits it, checks the
+escrow on Horizon exactly as `validate_escrow` does now, and only then
+locks bitcoin. Stellar applies a transaction all or nothing, so it either
+produces a correctly sealed escrow or does nothing. The XDR has to name its
+taker (an escrow claimable by the secret alone could be claimed by anyone
+once the redeem makes the secret public), so it is a firm quote to one
+taker, not an order-book listing.
+
+The branch `escrow-xdr-spike` tests this live on Stellar testnet
+(`xdr_offer_spike` in `swap_escrow.rs`, run with
+`cargo test --release xdr_offer_spike -- --ignored --nocapture`), using
+fresh Friendbot accounts. The encoder in `wallet.rs` gained the
+`BumpSequence` operation and Stellar's v2 preconditions (`min_seq_num`,
+`min_seq_age`, `min_ledger`, `max_ledger`); a transaction that sets none
+of them encodes, and hashes, exactly as before.
+
+### The transactions
+
+The maker reads its own sequence number `m` and the latest ledger `L`, picks
+`last = L + k` (the offer's life in ledgers, about 5 seconds each) and an
+offer sequence number `n` well above `m`, and signs:
+
+| Transaction | Source, sequence | Conditions | Operations |
+|---|---|---|---|
+| Offer (creation) | maker, `n` | `min_seq_num = m`; `max_ledger = last` | create E; E's USDC trustline; pay the USDC to E; E bumps its sequence to `last << 32`; E adds the taker (1), the hash (1) and the reclaim and close (2 each) as signers, then sets its own key to 0 and thresholds to 2/2/2 |
+| Buyer | E, `(last << 32) + 1` | none | pay the USDC to the taker |
+| Reclaim | E, `(last << 32) + 1` | `min_seq_age = W` | pay the USDC back to the maker |
+| Close | E, `(last << 32) + 2` | `min_ledger = last + 1` | remove the trustline; merge E into the maker |
+
+The maker signs the offer as itself and as E (E's key is used only for
+this signature and then thrown away). The thresholds are set in the last
+operation, so the earlier ones still need only E's own signature.
+
+### Why each condition is there
+
+- **`max_ledger` and the bump target.** A new account starts at sequence
+  (creation ledger << 32), which the maker can't know, and the reclaim and
+  close are pre-authorized by hash, which covers their sequence numbers. So
+  E bumps itself to a fixed value. `max_ledger = last` guarantees E is
+  created before ledger `last`, so its starting sequence is below
+  `last << 32` and the bump always takes effect. The target can't be higher:
+  Stellar refuses to merge an account whose sequence is at or above
+  (current ledger << 32) (`op_seq_num_too_far`), so a far-future target
+  would make the close impossible for that long.
+- **`min_seq_num` on the offer.** Without it the offer would be valid only
+  while the maker's sequence is exactly `n - 1`, and any other payment
+  from the maker would void it. With it the offer stays valid while the
+  maker's sequence is anywhere from `m` up to `n - 1`; applying it sets
+  the maker's sequence to `n`.
+- **`min_seq_age = W` on the reclaim.** It counts from the moment E's
+  sequence last changed, which is the bump in the offer, so the window
+  starts when the taker submits, not when the maker signed. The taker
+  reads the creation time from Horizon (`sequence_time` on E) and sets the
+  bitcoin `refund_after` from it, keeping the [timing](#timing) rules
+  unchanged.
+- **`min_ledger = last + 1` on the close.** Before that ledger the merge
+  would fail, and **a failed pre-authorized transaction still uses up its
+  sequence number and its signer**: the close would be gone for good and
+  E's XLM stranded. The spike's first run lost one test escrow's 5 XLM that
+  way. With the bound, an early close is merely invalid (`tx_too_early`),
+  nothing is used up, and it can be retried. The same rule applies to any
+  pre-authorized transaction: it must be invalid, never failing, until it
+  can succeed.
+
+### What the spike showed
+
+All live on testnet, W = 60 s, `k` = 30 ledgers:
+
+| Case | Result |
+|---|---|
+| Reclaim path | The maker made another payment after signing; the taker's submit still created and sealed E, with its sequence exactly `last << 32`. The reclaim was refused right away, then landed 66 s after creation. The close landed once the ledger bound passed. |
+| Claim path | The taker claimed with its signature and the secret; the close landed later. |
+| Maker cancels | The maker bumped its own sequence to `n`; the taker's submit was then refused. |
+| Two offers | Two offers signed from the same `m` (sequences `n1 < n2`): taking the later one voided the earlier. |
+| Too late | An offer submitted after ledger `last` was refused. |
+
+The output cut off Stellar's error text for the refused cases, so their
+exact result codes weren't recorded.
+
+### What it would change, and what it wouldn't
+
+- **Better:** the maker's USDC is committed only when the taker submits,
+  a decline costs the maker nothing, the taker's free option shrinks to the
+  offer's life (`k` ledgers), the taker pays the fee, and the maker can be
+  offline when the offer goes out and can cancel with one transaction.
+- **Unchanged:** the bitcoin lock, the timing rules, claim delivery and
+  the recovery paths. The maker must still be online to redeem, since its
+  redeem spends a bitcoin lock that doesn't exist when it signs.
+- **Limits:** several outstanding offers from one maker account conflict
+  (taking one voids the others), so a maker wanting several at once needs a
+  small source account per offer. A taker can still submit and never lock
+  bitcoin, holding the USDC for W at the cost of a fee, as a silent taker
+  can today. The close can't land until ledger `last + 1`, so `k` should
+  stay short.
+- **Two-way swaps:** with the taker submitting the escrow, a bitcoin
+  holder that asks for an offer and gets an XDR back is effectively
+  starting the swap, which covers much of [Option A](#two-way-swaps-options-not-built)'s
+  request step.
+
+To build it: `create_escrow` becomes "sign the offer XDR", `Offer` carries
+the XDR instead of an escrow account, the taker submits it before
+`validate_escrow` (which also checks the decoded XDR before submitting),
+`refund_after` comes from E's `sequence_time`, and `step` handles an offer
+that is never submitted (it simply lapses at ledger `last`).
+
 ## Known gaps
 
 Fixed so far: the maker used to search for the lock's spender from block 0
