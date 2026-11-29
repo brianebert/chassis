@@ -621,7 +621,7 @@ All live on testnet, W = 60 s, `k` = 30 ledgers:
 The output cut off Stellar's error text for the refused cases, so their
 exact result codes weren't recorded.
 
-### Quotes: fees, time limit, competing takers, new accounts
+### Quotes: fees, time limit, competing takers
 
 Two more tests, `xdr_quote_spike` and `xdr_quote_checks_spike`, turn the
 offer into a short-lived **quote** (`sign_quote` and `quote_for` in the
