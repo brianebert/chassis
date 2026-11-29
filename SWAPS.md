@@ -242,7 +242,8 @@ uses 403, a missing wallet or route uses 404, and the wrong method uses 405.
 Maker states are `offered` (which lasts until the maker redeems, so it
 covers the taker's lock confirming), `btc_redeemed`, `reclaiming` and
 `done`.
-Taker states are `incoming`, `declined`, `locked`, `refunded`, `lost`,
-`done` and `expired`. `lost` means the maker took the bitcoin and the USDC
+Taker states are `incoming`, `declined`, `locked`, `refunding`,
+`refunded`, `lost`, `done` and `expired`. `refunding` lasts until the
+refund confirms. `lost` means the maker took the bitcoin and the USDC
 went back to the maker before the taker claimed it: see
 [Staying online](#staying-online).

@@ -272,6 +272,7 @@ The swap id is 16 random bytes in hex, chosen by the maker. A lock
 | `locked` | taker | Bitcoin locked; waiting for the maker's redeem | |
 | `btc_redeemed` | maker | The maker has the bitcoin; the escrow closes after `reclaim_after` | |
 | `reclaiming` | maker | No usable bitcoin came; taking the USDC back | |
+| `refunding` | taker | The maker never redeemed; the refund is broadcast, and is replaced with a higher fee until it confirms | |
 | `refunded` | taker | The maker never redeemed; bitcoin refunded | yes |
 | `done` | either | Taker: USDC claimed. Maker: escrow closed | yes |
 | `lost` | taker | The maker redeemed the bitcoin, but the reclaim landed before this chassis claimed the USDC | yes |
@@ -364,10 +365,15 @@ pending messages (see The outbox, above):
   never succeed now; neither → sign and submit the buyer transaction →
   `done`.
 - Otherwise, once the chain's median time past is past `refund_after`:
-  broadcast the refund → `refunded`.
+  broadcast the refund → `refunding`.
+
+**Taker, `refunding`** (`taker_refunding`): tend the refund
+(`tend_spend`, below). Confirmed → `refunded`. If the maker's redeem took
+the lock instead, go back to `locked`, where its secret claims the USDC.
 
 **Maker, `btc_redeemed`**: deliver the taker's claim if it hasn't landed
-yet. Then, 30 seconds after `reclaim_after` (Stellar checks the earliest
+yet, and tend the redeem (`tend_redeem`, `tend_spend`) until it confirms.
+Then, once the redeem has confirmed and 30 seconds after `reclaim_after` (Stellar checks the earliest
 time against the last ledger's close time, which lags the wall clock, so
 submitting right on time got `tx_too_early`; the same margin applies before
 reclaiming):
@@ -378,6 +384,34 @@ reclaiming):
 
 **Maker, `reclaiming`**: submit reclaim if E still holds USDC, then close →
 `done`.
+
+**Bitcoin fee bumps** (`tend_spend`). Each side records its spend of the
+lock (`btc_spend`: txid, the address it pays, its fee rate and the tip
+height when broadcast) and tends it every pass until it confirms:
+- In a block → confirmed.
+- In the mempool, no block since it was broadcast → wait.
+- In the mempool after a block went by, or gone from bitcoind's view →
+  rebuild it paying the same address at `bumped_fee_rate` and broadcast it,
+  replacing the earlier version: bitcoind's next-block estimate or 1.25×
+  the old rate, whichever is higher, and at least 1 sat/vB more (what a
+  replacement must add). The fee never goes past half the locked coins;
+  at that cap the spend is rebroadcast as it is.
+- Gone, and the lock spent by a transaction paying elsewhere: the other
+  side's spend won (`SpentElsewhere`). For the taker that means the maker's
+  redeem, whose secret claims the USDC. For the maker it means the taker's
+  refund confirmed first, which can only happen with a taker that refunds
+  despite a redeem in the mempool and wins a fee race; the swap stays in
+  `btc_redeemed` with a note saying so.
+
+Both spends signal replace-by-fee: the redeem with sequence `0xfffffffd`,
+and since this change the refund too (it used `0xfffffffe`, which
+disables replacement). Below `0xffffffff` the refund's lock time is still
+enforced. A swap redeemed before spends were tended has no `btc_spend`,
+and its redeem counts as confirmed. Tested against a local regtest node
+(`spends_are_replaced_with_a_higher_fee_until_they_confirm`): each spend
+went out at 1 sat/vB, was replaced at 2 sat/vB after an empty block, the
+mempool dropped the original, and the next block confirmed the
+replacement.
 
 **Taker, `incoming`**: expire the offer once it's too late to accept
 safely.
@@ -494,6 +528,8 @@ four are described above. The `Declined` note no longer shows a raw Unix
 time; the wallet page shows each unfinished swap's next deadline instead.
 The taker now refuses an offer whose escrow runs past its stated window,
 and windows too short for median-time-past lag on public networks.
+The redeem and refund are now replaced with a higher fee until they
+confirm (Bitcoin fee bumps, above).
 
 - **The wallet's own scan also starts from block 1** with a bitcoind
   backend, after every restart, so a new wallet on signet or testnet4 reads
@@ -517,6 +553,10 @@ and windows too short for median-time-past lag on public networks.
   run under the lock, and can each wait up to 20 seconds when a service is
   slow, holding up other swaps and the owner's actions meanwhile. Fetching
   outside the lock and applying the result under it would fix this.
+- **The fee bump waits a whole block.** It raises the fee only after a
+  block has gone by without the spend, and only by a quarter (or to the
+  next-block estimate). Close to `refund_after` the maker may want to bump
+  harder; the bump doesn't yet look at how much time is left.
 - **A crash between the lock's broadcast and its save** leaves the taker's
   record with the refund terms but without the lock's txid, so the refund
   has to be found by hand.
