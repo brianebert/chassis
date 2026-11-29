@@ -105,6 +105,13 @@ impl BitcoinRpc {
         }))
     }
 
+    /// A direct bitcoind client for tests against a local node.
+    #[cfg(test)]
+    pub(crate) fn http_for_test(url: &str, user: &str, password: &str) -> Self {
+        let http = reqwest::Client::builder().timeout(RPC_TIMEOUT).build().unwrap();
+        Self { transport: RpcTransport::Http { url: url.to_string(), user: user.to_string(), password: password.to_string(), http } }
+    }
+
     fn batch_size(&self) -> usize {
         match self.transport {
             RpcTransport::Http { .. } => RPC_BATCH,

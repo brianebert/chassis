@@ -152,6 +152,9 @@ pub(crate) enum SwapState {
     BtcRedeemed,
     /// Maker: the taker never locked in time; taking the USDC back.
     Reclaiming,
+    /// Taker: the maker never redeemed; the refund is broadcast and is
+    /// rebroadcast with a higher fee until it confirms.
+    Refunding,
     /// Taker: the maker never redeemed; BTC refunded.
     Refunded,
     /// Taker: USDC claimed. Maker: escrow closed.
@@ -229,9 +232,108 @@ pub(crate) struct SwapRecord {
     /// Maker: the taker said no, so the escrow only waits for its reclaim.
     #[serde(default)]
     pub(crate) taker_declined: bool,
+    /// This side's spend of the lock (the maker's redeem or the taker's
+    /// refund), tended until it confirms.
+    #[serde(default)]
+    pub(crate) btc_spend: Option<BtcSpend>,
     /// The latest thing worth telling the owner.
     #[serde(default)]
     pub(crate) note: String,
+}
+
+/// A spend of the bitcoin lock that `tend_spend` replaces with a higher fee
+/// until it confirms.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct BtcSpend {
+    /// The version last broadcast.
+    pub(crate) txid: String,
+    /// Where it pays (script hex), so every replacement pays the same place.
+    pub(crate) to: String,
+    /// Its fee rate, sat/vB.
+    pub(crate) fee_rate: f64,
+    /// The chain tip when it was broadcast.
+    pub(crate) height: u32,
+    #[serde(default)]
+    pub(crate) confirmed: bool,
+}
+
+/// What `tend_spend` found.
+#[derive(Debug)]
+pub(crate) enum SpendStatus {
+    Confirmed,
+    /// Still unconfirmed; why, for the note.
+    Pending(String),
+    /// Something else spent the lock (the other side's redeem or refund).
+    SpentElsewhere(bdk_wallet::bitcoin::Transaction),
+}
+
+/// The fee rate for replacing an unconfirmed spend that paid `old` sat/vB:
+/// bitcoind's next-block estimate or a quarter more than before, whichever
+/// is higher, and always at least 1 sat/vB more (what a replacement must
+/// add). None once the fee would pass half the locked coins: past that the
+/// spend is left as it is.
+pub(crate) fn bumped_fee_rate(old: f64, estimate: Option<f64>, value_sats: u64) -> Option<f64> {
+    let rate = estimate.unwrap_or(0.0).max(old * 1.25).max(old + 1.0);
+    let cap = (value_sats / 2) as f64 / swap_htlc::HTLC_SPEND_VBYTES as f64;
+    let rate = rate.min(cap.floor());
+    (rate >= old + 1.0).then_some(rate)
+}
+
+/// Keeps a broadcast spend of the lock moving. Confirmed once bitcoind
+/// shows it in a block. Otherwise, once a block has passed since it was
+/// broadcast (or bitcoind no longer knows it), it is rebuilt at
+/// `bumped_fee_rate` and broadcast again, replacing the earlier version.
+pub(crate) async fn tend_spend(
+    rpc: &bitcoin_rpc::BitcoinRpc,
+    spend: &mut BtcSpend,
+    outpoint: OutPoint,
+    from_height: u32,
+    value_sats: u64,
+    rebuild: impl Fn(f64, ScriptBuf) -> Result<bdk_wallet::bitcoin::Transaction>,
+) -> Result<SpendStatus> {
+    if spend.confirmed {
+        return Ok(SpendStatus::Confirmed);
+    }
+    let to = ScriptBuf::from_hex(&spend.to).context("bad spend script")?;
+    let txid: Txid = spend.txid.parse().context("bad spend txid")?;
+    let (tip, _) = rpc.tip().await?;
+    match rpc.transaction(&txid).await? {
+        Some((_, confirmations)) if confirmations > 0 => {
+            spend.confirmed = true;
+            return Ok(SpendStatus::Confirmed);
+        }
+        Some(_) if tip <= spend.height => {
+            return Ok(SpendStatus::Pending(format!("in the mempool at {} sat/vB", spend.fee_rate)));
+        }
+        Some(_) => {}
+        None => {
+            // Gone from bitcoind's view: another spend may have taken the
+            // lock, perhaps an earlier version of this one.
+            if let Some(spender) = rpc.spender(&outpoint, from_height).await? {
+                if spender.output.first().is_some_and(|out| out.script_pubkey == to) {
+                    spend.txid = spender.compute_txid().to_string();
+                    let confirmed = rpc.transaction(&spender.compute_txid()).await?.is_some_and(|(_, c)| c > 0);
+                    spend.confirmed = confirmed;
+                    return Ok(if confirmed { SpendStatus::Confirmed } else { SpendStatus::Pending("in the mempool".into()) });
+                }
+                return Ok(SpendStatus::SpentElsewhere(spender));
+            }
+        }
+    }
+    let Some(rate) = bumped_fee_rate(spend.fee_rate, rpc.fee_rate(1).await, value_sats) else {
+        // At the cap: make sure the current version is still out there.
+        let _ = rpc.broadcast(&rebuild(spend.fee_rate, to)?).await;
+        return Ok(SpendStatus::Pending(format!("unconfirmed at {} sat/vB, the most this swap will pay", spend.fee_rate)));
+    };
+    let replacement = rebuild(rate, to)?;
+    match rpc.broadcast(&replacement).await {
+        Ok(new_txid) => {
+            println!("chassis: bitcoin spend {} replaced by {new_txid} at {rate} sat/vB", spend.txid);
+            *spend = BtcSpend { txid: new_txid.to_string(), to: spend.to.clone(), fee_rate: rate, height: tip, confirmed: false };
+            Ok(SpendStatus::Pending(format!("rebroadcast at {rate} sat/vB")))
+        }
+        Err(error) => Ok(SpendStatus::Pending(format!("raising the fee to {rate} sat/vB failed (will retry): {error:#}"))),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -563,6 +665,7 @@ async fn handle_message(peer: &str, message: SwapMessage) -> Result<SwapReply> {
                 taker_claim_signature: None,
                 taker_paid: false,
                 taker_declined: false,
+                btc_spend: None,
                 note: "offer received; checking the escrow on Stellar".into(),
             };
             let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
@@ -713,6 +816,7 @@ pub(crate) async fn swap_offer(
         taker_claim_signature: None,
         taker_paid: false,
         taker_declined: false,
+        btc_spend: None,
         note: "escrow sealed; offering it".into(),
     };
     swap.outbox = Some(SwapMessage::Offer {
@@ -882,12 +986,14 @@ async fn step(seed: &wallet::Seed, swap: &mut SwapRecord) -> Result<()> {
             }
         }
         (SwapRole::Taker, SwapState::Locked) => taker_watch(seed, swap, &http).await?,
+        (SwapRole::Taker, SwapState::Refunding) => taker_refunding(seed, swap, &http).await?,
         (SwapRole::Maker, SwapState::Offered) => maker_watch(seed, swap, &http).await?,
         (SwapRole::Maker, SwapState::BtcRedeemed) => {
             if !swap.taker_paid {
                 deliver_claim(swap, &http).await;
             }
-            if now >= swap.reclaim_after + STELLAR_CLOCK_MARGIN {
+            let redeem_confirmed = tend_redeem(seed, swap).await?;
+            if redeem_confirmed && now >= swap.reclaim_after + STELLAR_CLOCK_MARGIN {
                 let escrow = escrow_state(&http, &swap.escrow).await?;
                 match escrow {
                     None => {
@@ -1003,10 +1109,11 @@ async fn maker_watch(seed: &wallet::Seed, swap: &mut SwapRecord, _http: &reqwest
         .map_err(|_| anyhow::anyhow!("bad secret"))?;
     let to = bitcoin_receive_script(seed).await?;
     let fee_rate = rpc.fee_rate(2).await.unwrap_or(2.0);
-    let redeem = swap_htlc::spend_htlc(outpoint, swap.btc_sats, &script, to, fee_rate, &maker_key, swap_htlc::HtlcPath::Redeem { preimage: &preimage })?;
+    let redeem = swap_htlc::spend_htlc(outpoint, swap.btc_sats, &script, to.clone(), fee_rate, &maker_key, swap_htlc::HtlcPath::Redeem { preimage: &preimage })?;
     let txid = rpc.broadcast(&redeem).await.context("broadcasting the redeem")?;
     println!("chassis swap {}: redeemed the bitcoin in {txid}", swap.id);
     swap.btc_redeem_txid = Some(txid.to_string());
+    swap.btc_spend = Some(BtcSpend { txid: txid.to_string(), to: to.to_hex_string(), fee_rate, height: tip, confirmed: false });
     swap.state = SwapState::BtcRedeemed;
     swap.note = "bitcoin redeemed; the escrow closes once its time is up".into();
     swap.outbox = Some(SwapMessage::Redeemed { swap_id: swap.id.clone(), txid: txid.to_string() });
@@ -1102,7 +1209,7 @@ async fn taker_watch(seed: &wallet::Seed, swap: &mut SwapRecord, http: &reqwest:
         return Ok(());
     }
     let refund_after = swap.refund_after.context("no refund time")?;
-    let (_, median_time) = rpc.tip().await?;
+    let (tip, median_time) = rpc.tip().await?;
     if median_time <= refund_after {
         let confirmations = rpc.transaction(&outpoint.txid).await?.map(|(_, c)| c).unwrap_or(0);
         swap.note = format!("bitcoin locked ({confirmations} confirmations); waiting for the maker to redeem it");
@@ -1114,12 +1221,97 @@ async fn taker_watch(seed: &wallet::Seed, swap: &mut SwapRecord, http: &reqwest:
     let script = swap_htlc::htlc_script(&hash, &maker_key, refund_after, &bdk_wallet::bitcoin::secp256k1::PublicKey::from_secret_key(&bdk_wallet::bitcoin::secp256k1::Secp256k1::new(), &taker_key))?;
     let to = bitcoin_receive_script(seed).await?;
     let fee_rate = rpc.fee_rate(2).await.unwrap_or(2.0);
-    let refund = swap_htlc::spend_htlc(outpoint, swap.btc_sats, &script, to, fee_rate, &taker_key, swap_htlc::HtlcPath::Refund { refund_after })?;
+    let refund = swap_htlc::spend_htlc(outpoint, swap.btc_sats, &script, to.clone(), fee_rate, &taker_key, swap_htlc::HtlcPath::Refund { refund_after })?;
     let txid = rpc.broadcast(&refund).await.context("broadcasting the refund")?;
-    println!("chassis swap {}: refunded the bitcoin in {txid}", swap.id);
+    println!("chassis swap {}: refunding the bitcoin in {txid}", swap.id);
     swap.btc_refund_txid = Some(txid.to_string());
-    swap.state = SwapState::Refunded;
-    swap.note = "the maker never redeemed; bitcoin refunded".into();
+    swap.btc_spend = Some(BtcSpend { txid: txid.to_string(), to: to.to_hex_string(), fee_rate, height: tip, confirmed: false });
+    swap.state = SwapState::Refunding;
+    swap.note = "the maker never redeemed; refunding the bitcoin".into();
+    Ok(())
+}
+
+/// Maker, after redeeming: tends the redeem until it confirms (true once it
+/// has). A swap redeemed before spends were tended has no record of it, and
+/// counts as confirmed.
+async fn tend_redeem(seed: &wallet::Seed, swap: &mut SwapRecord) -> Result<bool> {
+    let Some(mut spend) = swap.btc_spend.clone() else { return Ok(true) };
+    if spend.confirmed {
+        return Ok(true);
+    }
+    let (net, rpc) = bitcoind().await?;
+    let lock = swap.lock.clone().context("redeemed without a lock")?;
+    let outpoint = lock_outpoint(&lock)?;
+    let refund_after = swap.refund_after.context("lock without a refund time")?;
+    let hash: [u8; 32] = hex::decode(&swap.hash)?.try_into().map_err(|_| anyhow::anyhow!("bad hash"))?;
+    let maker_key = swap_htlc::swap_key(seed, net.network, &swap.id)?;
+    let taker_key = swap_htlc::parse_public(swap.taker_btc_key.as_deref().unwrap_or_default())?;
+    let script = swap_htlc::htlc_script(&hash, &bdk_wallet::bitcoin::secp256k1::PublicKey::from_secret_key(&bdk_wallet::bitcoin::secp256k1::Secp256k1::new(), &maker_key), refund_after, &taker_key)?;
+    let preimage: [u8; 32] = hex::decode(swap.preimage.as_deref().context("the maker lost its secret")?)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("bad secret"))?;
+    let value = swap.btc_sats;
+    let status = tend_spend(&rpc, &mut spend, outpoint, lock.from_height, value, |rate, to| {
+        swap_htlc::spend_htlc(outpoint, value, &script, to, rate, &maker_key, swap_htlc::HtlcPath::Redeem { preimage: &preimage })
+    })
+    .await?;
+    swap.btc_redeem_txid = Some(spend.txid.clone());
+    swap.btc_spend = Some(spend);
+    match status {
+        SpendStatus::Confirmed => Ok(true),
+        SpendStatus::Pending(why) => {
+            if swap.taker_paid {
+                swap.note = format!("bitcoin redeemed and the USDC delivered; the redeem isn't confirmed yet: {why}");
+            }
+            Ok(false)
+        }
+        SpendStatus::SpentElsewhere(tx) => {
+            // The taker refunded before the redeem confirmed. The secret is
+            // public, so the taker can also claim the USDC: nothing to do.
+            swap.note = format!("the taker's refund {} took the bitcoin before this chassis's redeem confirmed", tx.compute_txid());
+            Ok(false)
+        }
+    }
+}
+
+/// Taker, after broadcasting its refund: tends it until it confirms. If the
+/// maker's redeem takes the lock instead, its secret pays for the USDC.
+async fn taker_refunding(seed: &wallet::Seed, swap: &mut SwapRecord, http: &reqwest::Client) -> Result<()> {
+    let Some(mut spend) = swap.btc_spend.clone() else {
+        swap.state = SwapState::Refunded;
+        return Ok(());
+    };
+    let (net, rpc) = bitcoind().await?;
+    let lock = swap.lock.clone().context("refunding without a lock")?;
+    let outpoint = lock_outpoint(&lock)?;
+    let refund_after = swap.refund_after.context("no refund time")?;
+    let hash: [u8; 32] = hex::decode(&swap.hash)?.try_into().map_err(|_| anyhow::anyhow!("bad hash"))?;
+    let taker_key = swap_htlc::swap_key(seed, net.network, &swap.id)?;
+    let maker_key = swap_htlc::parse_public(&swap.maker_btc_key)?;
+    let script = swap_htlc::htlc_script(&hash, &maker_key, refund_after, &bdk_wallet::bitcoin::secp256k1::PublicKey::from_secret_key(&bdk_wallet::bitcoin::secp256k1::Secp256k1::new(), &taker_key))?;
+    let value = swap.btc_sats;
+    let status = tend_spend(&rpc, &mut spend, outpoint, lock.from_height, value, |rate, to| {
+        swap_htlc::spend_htlc(outpoint, value, &script, to, rate, &taker_key, swap_htlc::HtlcPath::Refund { refund_after })
+    })
+    .await?;
+    swap.btc_refund_txid = Some(spend.txid.clone());
+    swap.btc_spend = Some(spend);
+    match status {
+        SpendStatus::Confirmed => {
+            swap.state = SwapState::Refunded;
+            swap.note = "the maker never redeemed; bitcoin refunded".into();
+        }
+        SpendStatus::Pending(why) => swap.note = format!("refunding the bitcoin; not confirmed yet: {why}"),
+        SpendStatus::SpentElsewhere(_) => {
+            // The maker's redeem got there first: back to Locked, where the
+            // secret in it claims the USDC.
+            swap.state = SwapState::Locked;
+            swap.btc_spend = None;
+            swap.btc_refund_txid = None;
+            swap.note = "the maker redeemed after all; claiming the USDC".into();
+            taker_watch(seed, swap, http).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1165,5 +1357,87 @@ mod window_tests {
         // bitcoin longer than it agreed to.
         assert!(offer_timing_problem("regtest", 3600, now + 3600 + SWAP_OFFER_CLOCK_SLACK + 1, now).is_some());
         assert_eq!(offer_timing_problem("regtest", 3600, now + 3600 + SWAP_OFFER_CLOCK_SLACK, now), None);
+    }
+}
+
+#[cfg(test)]
+mod fee_bump_tests {
+    use super::*;
+    use bdk_wallet::bitcoin::{secp256k1::{PublicKey, Secp256k1, SecretKey}, Address, Network};
+
+    #[test]
+    fn a_bump_rises_by_a_quarter_or_to_the_estimate_and_stops_at_half_the_coins() {
+        // No estimate (regtest): a quarter more, but at least 1 sat/vB more.
+        assert_eq!(bumped_fee_rate(2.0, None, 1_000_000), Some(3.0));
+        assert_eq!(bumped_fee_rate(10.0, None, 1_000_000), Some(12.5));
+        // A higher estimate wins.
+        assert_eq!(bumped_fee_rate(10.0, Some(30.0), 1_000_000), Some(30.0));
+        // Half of 10,000 sats over 180 vbytes caps the rate at 27 sat/vB.
+        assert_eq!(bumped_fee_rate(20.0, Some(100.0), 10_000), Some(27.0));
+        assert_eq!(bumped_fee_rate(27.0, Some(100.0), 10_000), None);
+    }
+
+    /// Against a local regtest bitcoind with a wallet (it mines): set
+    /// REGTEST_RPC_URL and REGTEST_RPC_AUTH (user:password), then
+    /// `cargo test --release spends_are_replaced -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn spends_are_replaced_with_a_higher_fee_until_they_confirm() {
+        let url = std::env::var("REGTEST_RPC_URL").expect("REGTEST_RPC_URL");
+        let auth = std::env::var("REGTEST_RPC_AUTH").expect("REGTEST_RPC_AUTH");
+        let (user, password) = auth.split_once(':').unwrap();
+        let rpc = bitcoin_rpc::BitcoinRpc::http_for_test(&url, user, password);
+        let _ = rpc.call("createwallet", serde_json::json!(["feebump"])).await;
+        let mine_to = rpc.call("getnewaddress", serde_json::json!([])).await.unwrap().as_str().unwrap().to_string();
+        rpc.call("generatetoaddress", serde_json::json!([101, mine_to])).await.unwrap();
+        let to = Address::from_str(&mine_to).unwrap().assume_checked().script_pubkey();
+
+        for redeem in [true, false] {
+            let secp = Secp256k1::new();
+            let (maker, taker) = (SecretKey::new(&mut rand_core_rng()), SecretKey::new(&mut rand_core_rng()));
+            let preimage = [9u8; 32];
+            let hash = sha256::Hash::hash(&preimage).to_byte_array();
+            let (_, median_time) = rpc.tip().await.unwrap();
+            // A refund time already passed, so the refund is valid now.
+            let refund_after = median_time - 60;
+            let script = swap_htlc::htlc_script(&hash, &PublicKey::from_secret_key(&secp, &maker), refund_after, &PublicKey::from_secret_key(&secp, &taker)).unwrap();
+            let lock_address = Address::p2wsh(&script, Network::Regtest);
+            let value = 100_000u64;
+            let txid: Txid = rpc.call("sendtoaddress", serde_json::json!([lock_address.to_string(), 0.001])).await.unwrap().as_str().unwrap().parse().unwrap();
+            rpc.call("generatetoaddress", serde_json::json!([1, mine_to])).await.unwrap();
+            let (lock_tx, _) = rpc.transaction(&txid).await.unwrap().unwrap();
+            let vout = lock_tx.output.iter().position(|o| o.script_pubkey == lock_address.script_pubkey()).unwrap() as u32;
+            let outpoint = OutPoint { txid, vout };
+            let (lock_height, _) = rpc.tip().await.unwrap();
+            let build = |rate: f64, to: ScriptBuf| {
+                if redeem {
+                    swap_htlc::spend_htlc(outpoint, value, &script, to, rate, &maker, swap_htlc::HtlcPath::Redeem { preimage: &preimage })
+                } else {
+                    swap_htlc::spend_htlc(outpoint, value, &script, to, rate, &taker, swap_htlc::HtlcPath::Refund { refund_after })
+                }
+            };
+            let what = if redeem { "redeem" } else { "refund" };
+            let first = rpc.broadcast(&build(1.0, to.clone()).unwrap()).await.unwrap();
+            let mut spend = BtcSpend { txid: first.to_string(), to: to.to_hex_string(), fee_rate: 1.0, height: lock_height, confirmed: false };
+            let status = tend_spend(&rpc, &mut spend, outpoint, lock_height, value, &build).await.unwrap();
+            println!("{what}: broadcast {first} at 1 sat/vB; same block -> {status:?}");
+            assert!(matches!(status, SpendStatus::Pending(_)) && spend.txid == first.to_string());
+            // A block that leaves it out.
+            rpc.call("generateblock", serde_json::json!([mine_to, []])).await.unwrap();
+            let status = tend_spend(&rpc, &mut spend, outpoint, lock_height, value, &build).await.unwrap();
+            println!("{what}: after an empty block -> {status:?}, now {} at {} sat/vB", spend.txid, spend.fee_rate);
+            assert!(spend.txid != first.to_string() && spend.fee_rate > 1.0);
+            let mempool: Vec<String> = serde_json::from_value(rpc.call("getrawmempool", serde_json::json!([])).await.unwrap()).unwrap();
+            println!("{what}: mempool holds the replacement {}, the original {}", mempool.contains(&spend.txid), mempool.contains(&first.to_string()));
+            assert!(mempool.contains(&spend.txid) && !mempool.contains(&first.to_string()));
+            rpc.call("generatetoaddress", serde_json::json!([1, mine_to])).await.unwrap();
+            let status = tend_spend(&rpc, &mut spend, outpoint, lock_height, value, &build).await.unwrap();
+            println!("{what}: after a block that includes it -> {status:?}");
+            assert!(matches!(status, SpendStatus::Confirmed));
+        }
+    }
+
+    fn rand_core_rng() -> impl bdk_wallet::bitcoin::secp256k1::rand::RngCore {
+        bdk_wallet::bitcoin::secp256k1::rand::thread_rng()
     }
 }

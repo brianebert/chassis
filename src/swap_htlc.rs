@@ -37,7 +37,7 @@ use bdk_wallet::bitcoin::{
 const SWAP_KEY_PURPOSE: u32 = 7700;
 // Generous upper bound on a redeem/refund spend's virtual size (one P2WSH
 // input with this script, one output).
-const HTLC_SPEND_VBYTES: u64 = 180;
+pub(crate) const HTLC_SPEND_VBYTES: u64 = 180;
 const DUST_SATS: u64 = 330;
 
 /// The swap's own key on this chassis.
@@ -86,7 +86,14 @@ pub(crate) enum HtlcPath<'a> {
     Refund { refund_after: u64 },
 }
 
-/// Spends the HTLC output to `to`, paying `fee_rate` sat/vB.
+/// The fee, in sats, of an HTLC spend at `fee_rate` sat/vB.
+pub(crate) fn spend_fee(fee_rate: f64) -> u64 {
+    (fee_rate.max(1.0) * HTLC_SPEND_VBYTES as f64).ceil() as u64
+}
+
+/// Spends the HTLC output to `to`, paying `fee_rate` sat/vB. Both paths
+/// signal replace-by-fee, so a spend that doesn't confirm can be replaced
+/// with a higher fee (`tend_spend` in swap.rs).
 pub(crate) fn spend_htlc(
     outpoint: OutPoint,
     value_sats: u64,
@@ -96,13 +103,17 @@ pub(crate) fn spend_htlc(
     key: &SecretKey,
     path: HtlcPath,
 ) -> Result<Transaction> {
-    let fee = (fee_rate.max(1.0) * HTLC_SPEND_VBYTES as f64).ceil() as u64;
+    let fee = spend_fee(fee_rate);
     let out = value_sats.checked_sub(fee).filter(|out| *out >= DUST_SATS).context("the locked amount doesn't cover the fee")?;
     let (lock_time, sequence) = match path {
         HtlcPath::Redeem { .. } => (LockTime::ZERO, Sequence::ENABLE_RBF_NO_LOCKTIME),
         HtlcPath::Refund { refund_after } => (
             LockTime::from_time(refund_after as u32).context("refund time")?,
-            Sequence::ENABLE_LOCKTIME_NO_RBF,
+            // 0xfffffffd: below 0xffffffff, so nLockTime (and with it
+            // CHECKLOCKTIMEVERIFY) is still enforced, and it signals
+            // replace-by-fee. "NO_LOCKTIME" in the name means no BIP68
+            // relative lock time.
+            Sequence::ENABLE_RBF_NO_LOCKTIME,
         ),
     };
     let mut tx = Transaction {
