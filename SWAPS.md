@@ -45,7 +45,7 @@ How swaps are implemented, for anyone changing the code, is in
   wallet loads it and reads only the blocks since; without it, or if it
   doesn't match the words and network, the wallet scans again. On the
   test chassis the first look after a restart went from about 5 minutes
-  (2,400 regtest blocks read over iroh) to a few seconds.
+  (2,400 regtest blocks read over iroh) to about 15 seconds.
 
 | Variable | Meaning |
 |---|---|

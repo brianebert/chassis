@@ -470,7 +470,8 @@ network, and loads it with BDK checking the descriptors match; otherwise
 the wallet starts fresh. The reorg check still runs on the saved last
 block, so a chain that changed under it rescans. Measured on the test
 chassis: the first look after a restart took 296 s before (about 2,400
-blocks read over iroh) and 2 to 8 s after.
+blocks read over iroh) and 13 to 16 s after, in fresh processes that
+loaded the saved state and caught up on the blocks since.
 
 `BitcoinRpc` has two transports:
 
