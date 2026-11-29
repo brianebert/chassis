@@ -38,7 +38,7 @@ const ESCROW_FEE_PER_OP_STROOPS: u32 = 10_000;
 const ESCROW_SETUP_VALID_SECS: u64 = 180;
 const ESCROW_MEMO: &str = "chassis swap escrow";
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct EscrowOffer {
     /// E's account id.
     pub(crate) account: String,
@@ -223,9 +223,7 @@ pub(crate) async fn validate_escrow(
     hash: [u8; 32],
     reclaim_after: u64,
 ) -> Result<()> {
-    let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
     let escrow_public = wallet::decode_stellar_account_id(&offer.account)?;
-    let taker_public = wallet::decode_stellar_account_id(taker_account)?;
     let buyer = StellarMultiTx::decode_envelope_base64(&offer.buyer_tx).context("buyer transaction")?;
     let reclaim = StellarMultiTx::decode_envelope_base64(&offer.reclaim_tx).context("reclaim transaction")?;
     let close = StellarMultiTx::decode_envelope_base64(&offer.close_tx).context("close transaction")?;
@@ -245,6 +243,25 @@ pub(crate) async fn validate_escrow(
         anyhow::bail!("the close transaction isn't the agreed one");
     }
 
+    check_sealed_escrow(http, &ledger, offer, taker_account, usdc_stroops, hash).await
+}
+
+/// The Horizon checks on a sealed escrow: thresholds 2/2/2, exactly the
+/// agreed signers (E's own key at 0, the taker's key and the hash at 1,
+/// the pre-authorized reclaim and close at 2), exactly the agreed USDC, no
+/// sponsorships, and a USDC trustline on the taker to receive it.
+async fn check_sealed_escrow(
+    http: &reqwest::Client,
+    ledger: &serde_json::Value,
+    offer: &EscrowOffer,
+    taker_account: &str,
+    usdc_stroops: i64,
+    hash: [u8; 32],
+) -> Result<()> {
+    let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
+    let taker_public = wallet::decode_stellar_account_id(taker_account)?;
+    let reclaim = StellarMultiTx::decode_envelope_base64(&offer.reclaim_tx).context("reclaim transaction")?;
+    let close = StellarMultiTx::decode_envelope_base64(&offer.close_tx).context("close transaction")?;
     // Thresholds 2/2/2, and exactly these signers.
     for (name, want) in [("low_threshold", 2), ("med_threshold", 2), ("high_threshold", 2)] {
         if ledger["thresholds"][name].as_u64() != Some(want) {
@@ -397,6 +414,423 @@ async fn stellar_transaction_succeeded(http: &reqwest::Client, hash: &str) -> Re
 /// The escrow account as Horizon sees it now, if it still exists.
 pub(crate) async fn escrow_state(http: &reqwest::Client, offer: &EscrowOffer) -> Result<Option<serde_json::Value>> {
     stellar_account(http, &offer.account).await
+}
+
+// ---------------------------------------------------------------- quotes
+//
+// The escrow as one transaction (SWAPS-DESIGN.md, "Quotes"). The maker
+// signs, in advance, a single transaction that creates E, funds it, bumps
+// its sequence to a fixed value and seals it; the taker submits it. Nothing
+// is on Stellar until the taker does, and the quote expires after
+// QUOTE_SECS. The reclaim counts W from E's creation (min_seq_age), the
+// close waits for the quote's last ledger to pass (min_ledger), and the
+// claim pays the taker the USDC less the swap fee and the maker the fee.
+
+/// How long a quote may be submitted for. Stellar judges the limit by the
+/// close time of the ledger the quote would land in, so in practice the
+/// taker has about 20 of these seconds; it submits as soon as it has checked.
+pub(crate) const QUOTE_SECS: u64 = 30;
+/// The quote's last ledger, past the time limit (a ledger closes about
+/// every 5 s). E bumps its sequence to exactly `last_ledger << 32`: above
+/// any sequence E can start with if created in time, and low enough that E
+/// can be merged once that ledger has passed.
+const QUOTE_LEDGERS: i64 = 10;
+/// The escrow fee, 0.1 XLM, paid by the taker when E is created and kept by
+/// the maker whatever happens next. Also the most a taker accepts.
+pub(crate) const ESCROW_FEE_XLM_STROOPS: i64 = 1_000_000;
+/// The swap fee, 1% of the USDC, paid out of the escrow when the taker
+/// claims. Also the most a taker accepts.
+pub(crate) const SWAP_FEE_BPS: i64 = 100;
+/// A quote's sequence number is the maker's current one plus this: every
+/// quote signed from the same maker sequence shares it, so at most one of
+/// them can ever be submitted.
+const QUOTE_SEQ_STEP: i64 = 1_000_000;
+
+/// What a quote carries besides E's account and its three transactions.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub(crate) struct QuoteInfo {
+    /// The creation transaction, as an envelope without signatures.
+    pub(crate) creation_tx: String,
+    /// The maker's and E's ed25519 signatures over it, hex.
+    pub(crate) maker_signature: String,
+    pub(crate) escrow_signature: String,
+    /// Unix time after which it can't be submitted.
+    pub(crate) max_time: u64,
+    /// The last ledger it can land in.
+    pub(crate) last_ledger: u32,
+    /// XLM stroops the taker pays the maker when E is created.
+    pub(crate) escrow_fee_xlm: i64,
+    /// USDC stroops the claim pays the maker.
+    pub(crate) swap_fee: i64,
+}
+
+/// The network fees the maker pays for one quoted escrow, in XLM stroops,
+/// in the worst case: the creation (nine operations), then the claim (two)
+/// or the reclaim (one), then the close (two). The claim, reclaim and close
+/// are paid from E's XLM, which would otherwise come back to the maker.
+fn maker_network_fees() -> i64 {
+    (9 + 2 + 2) * ESCROW_FEE_PER_OP_STROOPS as i64
+}
+
+struct QuoteTransactions {
+    creation: StellarMultiTx,
+    buyer: StellarMultiTx,
+    reclaim: StellarMultiTx,
+    close: StellarMultiTx,
+}
+
+/// The four transactions of a quote. The maker builds them to sign; the
+/// taker builds them again from the quote's free values and requires the
+/// quote to be exactly these.
+#[allow(clippy::too_many_arguments)]
+fn quote_transactions(
+    maker: [u8; 32],
+    taker: [u8; 32],
+    escrow: [u8; 32],
+    usdc_stroops: i64,
+    hash: [u8; 32],
+    window: u64,
+    info: &QuoteInfo,
+    min_seq: i64,
+    offer_seq: i64,
+) -> Result<QuoteTransactions> {
+    let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
+    let usdc = wallet_usdc_asset();
+    let maker_account = wallet::stellar_account_id(&maker);
+    let taker_account = wallet::stellar_account_id(&taker);
+    let escrow_account = wallet::stellar_account_id(&escrow);
+    let bump_to = (info.last_ledger as i64) << 32;
+    let mut claim = vec![(None, StellarOp::Payment { destination: taker_account, asset: usdc.clone(), amount_stroops: usdc_stroops - info.swap_fee })];
+    if info.swap_fee > 0 {
+        claim.push((None, StellarOp::Payment { destination: maker_account.clone(), asset: usdc.clone(), amount_stroops: info.swap_fee }));
+    }
+    let buyer = tx(escrow, bump_to + 1, 0, 0, claim);
+    let mut reclaim = tx(escrow, bump_to + 1, 0, 0, vec![(None, StellarOp::Payment { destination: maker_account.clone(), asset: usdc.clone(), amount_stroops: usdc_stroops })]);
+    reclaim.min_seq_age = window;
+    let mut close = tx(
+        escrow,
+        bump_to + 2,
+        0,
+        0,
+        vec![
+            (None, StellarOp::ChangeTrust { asset: usdc.clone(), limit_stroops: 0 }),
+            (None, StellarOp::AccountMerge { destination: maker_account.clone() }),
+        ],
+    );
+    // A failed pre-authorized transaction still uses up its sequence number
+    // and its signer, so the close must be invalid, not failing, until the
+    // merge is allowed (after the quote's last ledger).
+    close.min_ledger = info.last_ledger + 1;
+    let mut ops = vec![
+        (None, StellarOp::CreateAccount { destination: escrow_account.clone(), starting_balance_stroops: ESCROW_STARTING_XLM_STROOPS }),
+        (Some(escrow), StellarOp::ChangeTrust { asset: usdc.clone(), limit_stroops: i64::MAX }),
+        (None, StellarOp::Payment { destination: escrow_account, asset: usdc, amount_stroops: usdc_stroops }),
+        (Some(escrow), StellarOp::BumpSequence { bump_to }),
+        (Some(escrow), StellarOp::SetOptions { master_weight: None, thresholds: None, signer: Some((StellarSignerKey::Ed25519(taker), 1)) }),
+        (Some(escrow), StellarOp::SetOptions { master_weight: None, thresholds: None, signer: Some((StellarSignerKey::HashX(hash), 1)) }),
+        (Some(escrow), StellarOp::SetOptions { master_weight: None, thresholds: None, signer: Some((StellarSignerKey::PreAuthTx(reclaim.hash(passphrase)?), 2)) }),
+        (
+            Some(escrow),
+            StellarOp::SetOptions { master_weight: Some(0), thresholds: Some((2, 2, 2)), signer: Some((StellarSignerKey::PreAuthTx(close.hash(passphrase)?), 2)) },
+        ),
+    ];
+    if info.escrow_fee_xlm > 0 {
+        ops.push((Some(taker), StellarOp::Payment { destination: maker_account, asset: wallet::StellarAsset::Native, amount_stroops: info.escrow_fee_xlm }));
+    }
+    let mut creation = tx(maker, offer_seq, 0, info.max_time, ops);
+    creation.min_seq_num = Some(min_seq);
+    creation.max_ledger = info.last_ledger;
+    if info.escrow_fee_xlm == 0 {
+        // No operation needs the taker's signature, so require it anyway:
+        // only the named taker can submit the quote.
+        creation.extra_signer = Some(taker);
+    }
+    Ok(QuoteTransactions { creation, buyer, reclaim, close })
+}
+
+async fn latest_ledger(http: &reqwest::Client) -> Result<i64> {
+    let ledgers: serde_json::Value = http
+        .get(format!("{}/ledgers?order=desc&limit=1", STELLAR_TESTNET.horizon_base))
+        .send()
+        .await
+        .context("asking Horizon for the latest ledger")?
+        .json()
+        .await
+        .context("reading the latest ledger")?;
+    ledgers["_embedded"]["records"][0]["sequence"].as_i64().context("Horizon gave no latest ledger")
+}
+
+/// Maker: signs a quote escrowing `usdc_stroops` for `taker_account`, locked
+/// to `hash`, reclaimable `window` seconds after the taker creates it. Only
+/// quotes a taker that can take it: a Stellar account with a USDC trustline
+/// and XLM to spare for the escrow fee.
+pub(crate) async fn make_quote(
+    http: &reqwest::Client,
+    seed: &wallet::Seed,
+    taker_account: &str,
+    usdc_stroops: i64,
+    hash: [u8; 32],
+    window: u64,
+) -> Result<(EscrowOffer, QuoteInfo)> {
+    let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
+    let taker_public = wallet::decode_stellar_account_id(taker_account)?;
+    let escrow_fee_xlm = ESCROW_FEE_XLM_STROOPS;
+    if escrow_fee_xlm < maker_network_fees() {
+        anyhow::bail!("an escrow fee of {} XLM doesn't cover the network fees", escrow_fee_xlm as f64 / 1e7);
+    }
+    let Some(taker) = stellar_account(http, taker_account).await? else {
+        anyhow::bail!("the taker has no Stellar account yet");
+    };
+    if usdc_balance(&taker).is_none() {
+        anyhow::bail!("the taker's Stellar account has no USDC trustline");
+    }
+    let spare_xlm = xlm_balance(&taker).map(|b| stroops_from_decimal(&b)).transpose()?.unwrap_or(0)
+        - 10_000_000
+        - 5_000_000 * taker["subentry_count"].as_i64().unwrap_or(1);
+    if spare_xlm < escrow_fee_xlm {
+        anyhow::bail!("the taker has too little XLM for the {} XLM escrow fee", escrow_fee_xlm as f64 / 1e7);
+    }
+    let _guard = wallet_lock().lock().await;
+    let maker = WalletAccount::load(http, seed).await?;
+    let have = usdc_balance(&maker.ledger).map(|b| stroops_from_decimal(&b)).transpose()?.unwrap_or(0);
+    if have < usdc_stroops {
+        anyhow::bail!("this wallet has {} USDC, not enough to quote {}", have as f64 / 1e7, usdc_stroops as f64 / 1e7);
+    }
+    let mut escrow_secret = [0u8; 32];
+    getrandom::getrandom(&mut escrow_secret).map_err(|e| anyhow::anyhow!("random escrow key: {e}"))?;
+    let escrow_public = wallet::stellar_public(&escrow_secret);
+    let maker_seq = sequence_of(&maker.ledger)?;
+    let mut info = QuoteInfo {
+        max_time: now_secs() + QUOTE_SECS,
+        last_ledger: u32::try_from(latest_ledger(http).await? + QUOTE_LEDGERS).context("ledger number")?,
+        escrow_fee_xlm,
+        swap_fee: usdc_stroops * SWAP_FEE_BPS / 10_000,
+        ..Default::default()
+    };
+    let txs = quote_transactions(maker.public, taker_public, escrow_public, usdc_stroops, hash, window, &info, maker_seq, maker_seq + QUOTE_SEQ_STEP)?;
+    info.creation_tx = txs.creation.envelope_base64(passphrase, &[])?;
+    info.maker_signature = hex::encode(txs.creation.ed25519_signature(passphrase, &maker.secret)?);
+    info.escrow_signature = hex::encode(txs.creation.ed25519_signature(passphrase, &escrow_secret)?);
+    let offer = EscrowOffer {
+        account: wallet::stellar_account_id(&escrow_public),
+        buyer_tx: txs.buyer.envelope_base64(passphrase, &[])?,
+        reclaim_tx: txs.reclaim.envelope_base64(passphrase, &[])?,
+        close_tx: txs.close.envelope_base64(passphrase, &[])?,
+    };
+    Ok((offer, info))
+}
+
+/// Taker, before submitting a quote: it must be exactly the quote this code
+/// would build for these terms - the same four transactions, from E's
+/// creation to its close - with only the sequence numbers, limits and fees
+/// left to the maker, and those within bounds. The taker's signature on the
+/// quote also pays the escrow fee, so nothing else may be in it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_quote(
+    offer: &EscrowOffer,
+    info: &QuoteInfo,
+    maker_account: &str,
+    taker_account: &str,
+    usdc_stroops: i64,
+    hash: [u8; 32],
+    window: u64,
+    now: u64,
+) -> Result<()> {
+    let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
+    let maker = wallet::decode_stellar_account_id(maker_account)?;
+    let taker = wallet::decode_stellar_account_id(taker_account)?;
+    let escrow = wallet::decode_stellar_account_id(&offer.account)?;
+    if info.escrow_fee_xlm > ESCROW_FEE_XLM_STROOPS || info.escrow_fee_xlm < 0 {
+        anyhow::bail!("the escrow fee is {} XLM, more than {} XLM", info.escrow_fee_xlm as f64 / 1e7, ESCROW_FEE_XLM_STROOPS as f64 / 1e7);
+    }
+    if info.swap_fee > usdc_stroops * SWAP_FEE_BPS / 10_000 || info.swap_fee < 0 {
+        anyhow::bail!("the swap fee is {} USDC, more than {}%", info.swap_fee as f64 / 1e7, SWAP_FEE_BPS as f64 / 100.0);
+    }
+    if info.max_time <= now || info.max_time > now + QUOTE_SECS + 60 {
+        anyhow::bail!("the quote's time limit ({}) isn't within the next {} seconds", info.max_time, QUOTE_SECS + 60);
+    }
+    let creation = StellarMultiTx::decode_envelope_base64(&info.creation_tx).context("the quote's creation transaction")?;
+    let min_seq = creation.min_seq_num.context("the quote has no minimum sequence number")?;
+    if creation.sequence <= min_seq {
+        anyhow::bail!("the quote's sequence numbers don't make sense");
+    }
+    let want = quote_transactions(maker, taker, escrow, usdc_stroops, hash, window, info, min_seq, creation.sequence)?;
+    if creation != want.creation {
+        anyhow::bail!("the quote's creation transaction isn't exactly the agreed escrow");
+    }
+    for (name, envelope, want) in [("buyer", &offer.buyer_tx, &want.buyer), ("reclaim", &offer.reclaim_tx, &want.reclaim), ("close", &offer.close_tx, &want.close)] {
+        if StellarMultiTx::decode_envelope_base64(envelope).with_context(|| format!("the quote's {name} transaction"))? != *want {
+            anyhow::bail!("the quote's {name} transaction isn't the agreed one");
+        }
+    }
+    let signature = |hex_sig: &str| hex::decode(hex_sig).ok().and_then(|s| <[u8; 64]>::try_from(s).ok());
+    let (Some(maker_sig), Some(escrow_sig)) = (signature(&info.maker_signature), signature(&info.escrow_signature)) else {
+        anyhow::bail!("the quote's signatures aren't hex");
+    };
+    if !creation.ed25519_signature_valid(passphrase, &maker, &maker_sig) || !creation.ed25519_signature_valid(passphrase, &escrow, &escrow_sig) {
+        anyhow::bail!("the quote isn't signed by the maker and the escrow");
+    }
+    Ok(())
+}
+
+/// Taker: adds its signature to a checked quote and submits it, creating
+/// the escrow. Returns the Stellar transaction hash.
+pub(crate) async fn submit_quote(http: &reqwest::Client, seed: &wallet::Seed, offer: &EscrowOffer, info: &QuoteInfo, maker_account: &str) -> Result<String> {
+    let creation = StellarMultiTx::decode_envelope_base64(&info.creation_tx)?;
+    let maker = wallet::decode_stellar_account_id(maker_account)?;
+    let escrow = wallet::decode_stellar_account_id(&offer.account)?;
+    let maker_sig: [u8; 64] = hex::decode(&info.maker_signature)?.try_into().map_err(|_| anyhow::anyhow!("bad maker signature"))?;
+    let escrow_sig: [u8; 64] = hex::decode(&info.escrow_signature)?.try_into().map_err(|_| anyhow::anyhow!("bad escrow signature"))?;
+    let secret = wallet::stellar_secret(seed, 0);
+    let xdr = creation.envelope_base64(
+        wallet::STELLAR_TESTNET_PASSPHRASE,
+        &[
+            StellarSignature::Ed25519Made { public: &maker, signature: &maker_sig },
+            StellarSignature::Ed25519Made { public: &escrow, signature: &escrow_sig },
+            StellarSignature::Ed25519(&secret),
+        ],
+    )?;
+    submit_stellar_transaction(http, &xdr).await
+}
+
+/// Taker, after submitting a quote: the same Horizon checks as
+/// `validate_escrow` (exactly these signers and thresholds, exactly the
+/// USDC, no sponsorships, a trustline to receive it), plus E's sequence at
+/// the bump target. Returns when E was created (its sequence time), which
+/// the reclaim's W counts from.
+pub(crate) async fn validate_quote_escrow(
+    http: &reqwest::Client,
+    offer: &EscrowOffer,
+    info: &QuoteInfo,
+    taker_account: &str,
+    usdc_stroops: i64,
+    hash: [u8; 32],
+) -> Result<u64> {
+    let ledger = stellar_account(http, &offer.account).await?.context("the escrow account doesn't exist")?;
+    if sequence_of(&ledger)? != (info.last_ledger as i64) << 32 {
+        anyhow::bail!("the escrow's sequence number isn't the quote's");
+    }
+    check_sealed_escrow(http, &ledger, offer, taker_account, usdc_stroops, hash).await?;
+    ledger["sequence_time"].as_str().and_then(|t| t.parse().ok()).context("Horizon gave no sequence time for the escrow")
+}
+
+#[cfg(test)]
+mod quote_check_tests {
+    use super::*;
+
+    fn key() -> [u8; 32] {
+        let mut k = [0u8; 32];
+        getrandom::getrandom(&mut k).unwrap();
+        k
+    }
+
+    struct Fixture {
+        offer: EscrowOffer,
+        info: QuoteInfo,
+        maker: String,
+        taker: String,
+        hash: [u8; 32],
+        maker_secret: [u8; 32],
+        escrow_secret: [u8; 32],
+    }
+
+    const USDC: i64 = 10_000_000;
+    const WINDOW: u64 = 6 * 3600;
+
+    /// A quote as `make_quote` signs it, without Horizon.
+    fn signed(now: u64, edit: impl Fn(&mut QuoteInfo)) -> Fixture {
+        let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
+        let (maker_secret, taker_secret, escrow_secret) = (key(), key(), key());
+        let (maker, taker, escrow) = (wallet::stellar_public(&maker_secret), wallet::stellar_public(&taker_secret), wallet::stellar_public(&escrow_secret));
+        let hash = key();
+        let mut info = QuoteInfo { max_time: now + QUOTE_SECS, last_ledger: 5_000_010, escrow_fee_xlm: ESCROW_FEE_XLM_STROOPS, swap_fee: USDC / 100, ..Default::default() };
+        edit(&mut info);
+        let txs = quote_transactions(maker, taker, escrow, USDC, hash, WINDOW, &info, 77, 77 + QUOTE_SEQ_STEP).unwrap();
+        info.creation_tx = txs.creation.envelope_base64(passphrase, &[]).unwrap();
+        info.maker_signature = hex::encode(txs.creation.ed25519_signature(passphrase, &maker_secret).unwrap());
+        info.escrow_signature = hex::encode(txs.creation.ed25519_signature(passphrase, &escrow_secret).unwrap());
+        let offer = EscrowOffer {
+            account: wallet::stellar_account_id(&escrow),
+            buyer_tx: txs.buyer.envelope_base64(passphrase, &[]).unwrap(),
+            reclaim_tx: txs.reclaim.envelope_base64(passphrase, &[]).unwrap(),
+            close_tx: txs.close.envelope_base64(passphrase, &[]).unwrap(),
+        };
+        Fixture { offer, info, maker: wallet::stellar_account_id(&maker), taker: wallet::stellar_account_id(&taker), hash, maker_secret, escrow_secret }
+    }
+
+    fn check(f: &Fixture, now: u64) -> Result<()> {
+        check_quote(&f.offer, &f.info, &f.maker, &f.taker, USDC, f.hash, WINDOW, now)
+    }
+
+    #[test]
+    fn a_quote_built_as_agreed_passes() {
+        let now = 1_800_000_000;
+        check(&signed(now, |_| {}), now).unwrap();
+    }
+
+    #[test]
+    fn fees_above_the_limits_are_refused() {
+        let now = 1_800_000_000;
+        let f = signed(now, |i| i.swap_fee = USDC / 50);
+        assert!(format!("{:#}", check(&f, now).unwrap_err()).contains("swap fee"));
+        let f = signed(now, |i| i.escrow_fee_xlm = ESCROW_FEE_XLM_STROOPS * 2);
+        assert!(format!("{:#}", check(&f, now).unwrap_err()).contains("escrow fee"));
+    }
+
+    #[test]
+    fn a_time_limit_too_far_ahead_or_past_is_refused() {
+        let now = 1_800_000_000;
+        assert!(check(&signed(now, |i| i.max_time = now + 3600), now).is_err());
+        assert!(check(&signed(now, |_| {}), now + QUOTE_SECS + 1).is_err());
+    }
+
+    #[test]
+    fn a_tampered_transaction_is_refused() {
+        let now = 1_800_000_000;
+        let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
+        // A claim paying the taker less than agreed.
+        let mut f = signed(now, |_| {});
+        let mut buyer = StellarMultiTx::decode_envelope_base64(&f.offer.buyer_tx).unwrap();
+        if let StellarOp::Payment { amount_stroops, .. } = &mut buyer.operations[0].1 {
+            *amount_stroops -= 1;
+        }
+        f.offer.buyer_tx = buyer.envelope_base64(passphrase, &[]).unwrap();
+        assert!(format!("{:#}", check(&f, now).unwrap_err()).contains("buyer"));
+        // A reclaim valid sooner than W: its hash no longer matches the
+        // signer the creation transaction installs.
+        let mut f = signed(now, |_| {});
+        let mut reclaim = StellarMultiTx::decode_envelope_base64(&f.offer.reclaim_tx).unwrap();
+        reclaim.min_seq_age = 60;
+        f.offer.reclaim_tx = reclaim.envelope_base64(passphrase, &[]).unwrap();
+        assert!(format!("{:#}", check(&f, now).unwrap_err()).contains("reclaim"));
+        // A creation transaction escrowing less USDC, re-signed by the maker.
+        let mut f = signed(now, |_| {});
+        let mut creation = StellarMultiTx::decode_envelope_base64(&f.info.creation_tx).unwrap();
+        if let StellarOp::Payment { amount_stroops, .. } = &mut creation.operations[2].1 {
+            *amount_stroops -= 1;
+        }
+        f.info.creation_tx = creation.envelope_base64(passphrase, &[]).unwrap();
+        f.info.maker_signature = hex::encode(creation.ed25519_signature(passphrase, &f.maker_secret).unwrap());
+        f.info.escrow_signature = hex::encode(creation.ed25519_signature(passphrase, &f.escrow_secret).unwrap());
+        assert!(format!("{:#}", check(&f, now).unwrap_err()).contains("creation"));
+    }
+
+    #[test]
+    fn signatures_that_dont_verify_are_refused() {
+        let now = 1_800_000_000;
+        let mut f = signed(now, |_| {});
+        let mut sig = hex::decode(&f.info.maker_signature).unwrap();
+        sig[0] ^= 1;
+        f.info.maker_signature = hex::encode(sig);
+        assert!(format!("{:#}", check(&f, now).unwrap_err()).contains("signed"));
+    }
+
+    #[test]
+    fn the_wrong_amount_is_refused() {
+        let now = 1_800_000_000;
+        let f = signed(now, |_| {});
+        assert!(check_quote(&f.offer, &f.info, &f.maker, &f.taker, USDC + 1, f.hash, WINDOW, now).is_err());
+    }
 }
 
 #[cfg(test)]

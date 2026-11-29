@@ -162,7 +162,12 @@ const swapStates = {
   locked: 'your bitcoin is locked - waiting for the maker', btc_redeemed: 'bitcoin received',
   reclaiming: 'taking the USDC back', refunding: 'taking the bitcoin back', refunded: 'bitcoin refunded', done: 'done', expired: 'expired',
   lost: 'lost - the maker took the bitcoin and the USDC back',
+  requested: 'requested - waiting for their quote', request_in: 'asks you for a quote',
+  quoted: 'quoted - waiting for them to create the escrow', lapsed: 'quote lapsed - nothing was escrowed',
 };
+// Quote fees (src/swap_escrow.rs): an escrow fee in XLM paid by the taker
+// when the escrow is created, and a swap fee out of the USDC when it claims.
+const QUOTE_ESCROW_FEE_XLM = 0.1, QUOTE_SWAP_FEE = 0.01, REQUEST_SECS = 15 * 60;
 function swapLabel(sw) {
   if (sw.state === 'btc_redeemed') return sw.taker_paid ? 'bitcoin received - USDC handed over' : 'bitcoin received - handing over the USDC';
   if (sw.state === 'offered' && sw.lock) return 'their bitcoin is locked - redeeming it';
@@ -206,6 +211,9 @@ function swapNextText(sw) {
   const making = sw.role === 'maker';
   switch (sw.state) {
     case 'incoming': return 'Accept by ' + swapWhen(acceptBy) + ', or the offer lapses.';
+    case 'requested': return sw.quote ? '' : 'If no quote comes by ' + swapWhen(sw.created_at + REQUEST_SECS) + ', the request lapses.';
+    case 'request_in': return 'Quote or decline by ' + swapWhen(sw.created_at + REQUEST_SECS) + '.';
+    case 'quoted': return sw.quote ? 'They have until ' + swapWhen(sw.quote.max_time) + ' to create the escrow; after that the quote lapses.' : '';
     case 'offered':
       if (sw.lock && sw.refund_after) return 'Redeeming at ' + sw.confirmations + ' confirmation' + (sw.confirmations === 1 ? '' : 's') + '; it must happen by ' + swapWhen(sw.refund_after - sixth) + '.';
       if (sw.taker_declined) return 'The USDC comes back after ' + swapWhen(sw.reclaim_after) + '.';
@@ -267,16 +275,49 @@ function offerForm(card) {
   return form;
 }
 
-// Taker: hand this chassis's swap id to the maker; offers then arrive above.
-function takeBlock(endpointId, status) {
+// Taker: ask a maker for a quote, or hand this chassis's swap id to a maker
+// whose offers then arrive above.
+function takeBlock(endpointId, status, card) {
   const copy = el('button', { onclick: async () => { try { await navigator.clipboard.writeText(endpointId); copy.textContent = 'Copied'; } catch (e) { fail(status, e); } } }, 'Copy');
+  const peer = input("The maker chassis's swap id");
+  const btc = input('Bitcoin you give, in sats', 'number');
+  const usdc = input('USDC you get', 'number');
+  const price = el('p', { class: 'muted' });
+  let armed = false;
+  const ask = el('button', { onclick: async () => {
+    if (!peer.value.trim() || !(Number(usdc.value) > 0) || !Number.isInteger(Number(btc.value)) || Number(btc.value) <= 0) {
+      status.textContent = 'Enter their swap id, the sats and the USDC.'; return;
+    }
+    if (!armed) {
+      armed = true;
+      ask.textContent = 'Confirm: ' + sats(btc.value) + ' for ' + usdc.value + ' USDC, fees ' + QUOTE_ESCROW_FEE_XLM + ' XLM + ' +
+        (Number(usdc.value) * QUOTE_SWAP_FEE).toLocaleString([], { maximumFractionDigits: 7 }) + ' USDC';
+      return;
+    }
+    ask.disabled = true; status.textContent = 'Asking for a quote...';
+    try {
+      await api('swap/request', { peer: peer.value.trim(), btc_sats: Number(btc.value), usdc: Number(usdc.value) });
+      status.textContent = 'Asked. A matching quote is taken automatically: this chassis creates the escrow and locks the bitcoin.';
+      peer.value = btc.value = usdc.value = ''; price.textContent = '';
+    } catch (e) { fail(status, e); }
+    ask.disabled = false; armed = false; ask.textContent = 'Ask for a quote';
+    if (card.swapParts) loadSwaps(card, card.swapParts, true);
+  } }, 'Ask for a quote');
+  [peer, btc, usdc].forEach((i) => i.addEventListener('input', () => {
+    armed = false; ask.textContent = 'Ask for a quote';
+    const u = Number(usdc.value), b = Number(btc.value);
+    price.textContent = u > 0 && b > 0 ? '= ' + swapPrice(u, b) : '';
+  }));
   return el('div', { class: 'swap-block' },
     el('p', {}, el('strong', {}, 'Take an offer'), ' ', el('span', { class: 'muted' }, 'give bitcoin, get USDC')),
-    el('p', { class: 'muted' }, "Give this swap id to the chassis making the offer. Its offer shows up under Needs you."),
+    el('p', { class: 'muted' }, 'Ask a maker for a quote. When it comes, this chassis checks it, creates the escrow and locks your bitcoin without asking again. ' +
+      'Fees: ' + QUOTE_ESCROW_FEE_XLM + ' XLM when the escrow is created, and ' + (QUOTE_SWAP_FEE * 100) + '% of the USDC if the swap completes.'),
+    peer, btc, usdc, price, ask,
+    el('p', { class: 'muted' }, 'Or give this swap id to a maker; its offers show up under Needs you.'),
     el('p', { class: 'mono address' }, endpointId), copy);
 }
 
-function needsYou(sw) { return sw.state === 'incoming'; }
+function needsYou(sw) { return sw.state === 'incoming' || sw.state === 'request_in'; }
 
 function swapRow(sw, card, parts) {
   const making = sw.role === 'maker';
@@ -287,6 +328,10 @@ function swapRow(sw, card, parts) {
     el('span', { class: 'muted' }, (making ? "you're making" : "you're taking") + ' · with ' + sw.peer.slice(0, 8) + ' · ' + sw.id.slice(0, 8)), el('br'),
     terms, ' ', el('span', { class: 'muted' }, '(' + swapPrice(sw.usdc_stroops / 1e7, sw.btc_sats) + ')'), el('br'),
     el('span', { class: 'muted' }, swapSpan(sw.window) + ' window · redeemed after ' + sw.confirmations + ' confirmation' + (sw.confirmations === 1 ? '' : 's')));
+  if (sw.quote) {
+    item.append(el('br'), el('span', { class: 'muted' }, 'Fees: ' + (sw.quote.escrow_fee_xlm / 1e7) + ' XLM escrow fee (taker to maker), ' +
+      (sw.quote.swap_fee / 1e7) + ' USDC swap fee (out of the USDC, only if the swap completes)'));
+  }
   if (sw.note) item.append(el('br'), el('span', { class: 'muted' }, sw.note));
   const next = sw.finished ? '' : swapNext(sw);
   if (next) item.append(el('br'), el('span', {}, next));
@@ -294,6 +339,18 @@ function swapRow(sw, card, parts) {
   if (sw.role === 'taker' && sw.state === 'locked') {
     item.append(el('br'), el('span', { class: 'muted' }, 'The maker hands your USDC over when it takes the bitcoin. Keep this chassis on until ' +
       swapTime(sw.reclaim_after) + ' anyway: if the maker doesn\'t hand it over, this chassis claims it itself.'));
+  }
+  if (sw.state === 'request_in') {
+    const status = parts.status;
+    let sure = false;
+    const quote = el('button', { class: 'primary', onclick: async () => {
+      if (!sure) { sure = true; quote.textContent = 'Confirm: quote ' + (sw.usdc_stroops / 1e7) + ' USDC for ' + sats(sw.btc_sats); return; }
+      quote.disabled = decline.disabled = true; status.textContent = 'Signing the quote and sending it...';
+      try { const q = await api('swap/quote', { id: sw.id }); status.textContent = q.pending ? q.note : 'Quote sent; it is good for ' + 30 + ' seconds.'; loadSwaps(card, parts, true); }
+      catch (e) { fail(status, e); quote.disabled = decline.disabled = false; }
+    } }, 'Quote');
+    const decline = el('button', { onclick: async () => { try { await api('swap/decline', { id: sw.id }); status.textContent = 'Declined.'; loadSwaps(card, parts); } catch (e) { fail(status, e); } } }, 'Decline');
+    item.append(el('br'), quote, decline);
   }
   if (sw.state === 'incoming') {
     const status = parts.status;
@@ -317,7 +374,7 @@ async function loadSwaps(card, parts, quiet) {
   try { r = await api('swap/list'); } catch (e) { if (!quiet) { const p = el('p'); fail(p, e); card.replaceChildren(el('p', {}, el('strong', {}, 'Swaps')), p); } return; }
   // Don't redraw over a form being filled in.
   if (quiet && card.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
-  if (parts.endpointId !== r.endpoint_id) { parts.endpointId = r.endpoint_id; parts.take = takeBlock(r.endpoint_id, parts.status); }
+  if (parts.endpointId !== r.endpoint_id) { parts.endpointId = r.endpoint_id; parts.take = takeBlock(r.endpoint_id, parts.status, card); }
   const pick = parts.offer.windowPick, choices = (r.window_choices || []).join(',');
   if (pick.dataset.choices !== choices) {
     // Rebuilt only when the choices change, so a pick survives the redraw.
