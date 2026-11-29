@@ -62,6 +62,7 @@ fn tx(source: [u8; 32], sequence: i64, min_time: u64, max_time: u64, operations:
         min_seq_age: 0,
         min_ledger: 0,
         max_ledger: 0,
+        extra_signer: None,
         memo_text: Some(ESCROW_MEMO.to_string()),
         operations,
     }
@@ -531,6 +532,7 @@ mod xdr_offer_spike {
             min_seq_age: 0,
             min_ledger: 0,
             max_ledger: 0,
+            extra_signer: None,
             memo_text: Some(ESCROW_MEMO.to_string()),
             operations: ops,
         }
@@ -622,6 +624,342 @@ mod xdr_offer_spike {
 
     fn seq(account: &serde_json::Value) -> i64 {
         account["sequence"].as_str().unwrap().parse().unwrap()
+    }
+
+    /// A quote: the creation transaction with the maker's and E's
+    /// signatures made in advance. Only the named taker can submit it,
+    /// adding its own signature (needed for its own operations, or named as
+    /// an extra signer when it has none).
+    struct Quote {
+        creation: StellarMultiTx,
+        maker_sig: [u8; 64],
+        escrow_public: [u8; 32],
+        escrow_sig: [u8; 64],
+        escrow_id: String,
+        buyer: StellarMultiTx,
+        close: StellarMultiTx,
+        preimage: [u8; 32],
+        signed_at: u64,
+    }
+
+    /// How long a quote may be submitted for, in seconds. Stellar judges
+    /// it by the close time of the ledger the quote would land in, so in
+    /// practice the taker has about 20 of them.
+    const QUOTE_SECS: u64 = 30;
+    /// The quote's last ledger, past the time limit (Stellar closes a ledger
+    /// about every 5 s), so the time bound is what ends it; the ledger
+    /// bound only guarantees the sequence bump.
+    const QUOTE_LEDGERS: i64 = 10;
+
+    /// What a maker charges and offers.
+    struct QuotePolicy {
+        /// The escrow fee, a flat amount of XLM (stroops) per escrow, paid by
+        /// the taker when the escrow is created and kept whatever happens
+        /// next. It must cover the maker's network fees for the escrow
+        /// (`maker_network_fees`).
+        escrow_fee_xlm: i64,
+        /// The swap fee in hundredths of a percent of the USDC (100 = 1%),
+        /// taken out of the escrow when the taker claims: paid only if the
+        /// swap completes.
+        swap_fee_bps: i64,
+    }
+
+    struct Fees {
+        /// XLM stroops, from the taker to the maker, in the creation transaction.
+        escrow_xlm: i64,
+        /// USDC stroops, from the escrow to the maker, in the claim.
+        swap_usdc: i64,
+    }
+
+    /// 0.1 XLM per escrow, for now.
+    const ESCROW_FEE_XLM_STROOPS: i64 = 1_000_000;
+
+    /// The network fees the maker pays for one escrow, in XLM stroops, in
+    /// the worst case: the creation transaction, then the claim or the
+    /// reclaim (whichever has more operations), then the close. The claim,
+    /// reclaim and close are paid from the escrow's XLM, which would
+    /// otherwise come back to the maker, so all of it is the maker's cost.
+    fn maker_network_fees(swap_fee: bool) -> i64 {
+        // Create E, its trustline, the USDC, the bump, four signer changes,
+        // the taker's escrow-fee payment.
+        let creation = 9;
+        let claim_or_reclaim = if swap_fee { 2 } else { 1 };
+        let close = 2;
+        (creation + claim_or_reclaim + close) * ESCROW_FEE_PER_OP_STROOPS as i64
+    }
+
+    /// The fees for escrowing `usdc`: the policy's flat escrow fee, refused
+    /// if it wouldn't cover the maker's network fees, and its swap fee.
+    fn fees_for(policy: &QuotePolicy, usdc: i64) -> Result<Fees> {
+        let swap_usdc = usdc * policy.swap_fee_bps / 10_000;
+        let floor = maker_network_fees(swap_usdc > 0);
+        if policy.escrow_fee_xlm < floor {
+            anyhow::bail!("an escrow fee of {} XLM doesn't cover the maker's {} XLM of network fees", usd(policy.escrow_fee_xlm), usd(floor));
+        }
+        Ok(Fees { escrow_xlm: policy.escrow_fee_xlm, swap_usdc })
+    }
+
+    /// The taker already has a Stellar account with a USDC trustline
+    /// (`quote_for` checks).
+    fn sign_quote(maker: &Party, maker_seq: i64, offer_seq: i64, taker: &Party, usdc: i64, fees: &Fees, ledger: i64) -> Quote {
+        let usdc_asset = wallet_usdc_asset();
+        let escrow_secret = random32();
+        let e = wallet::stellar_public(&escrow_secret);
+        let escrow_id = wallet::stellar_account_id(&e);
+        let preimage = random32();
+        let hash: [u8; 32] = Sha256::digest(preimage).into();
+        let last_ledger = ledger + QUOTE_LEDGERS;
+        let bump_to = last_ledger << 32;
+        // The claim pays the taker the USDC less the swap fee, and the maker the fee.
+        let mut claim_ops = vec![(None, StellarOp::Payment { destination: taker.id.clone(), asset: usdc_asset.clone(), amount_stroops: usdc - fees.swap_usdc })];
+        if fees.swap_usdc > 0 {
+            claim_ops.push((None, StellarOp::Payment { destination: maker.id.clone(), asset: usdc_asset.clone(), amount_stroops: fees.swap_usdc }));
+        }
+        let buyer = plain(e, bump_to + 1, claim_ops);
+        let mut reclaim = plain(e, bump_to + 1, vec![(None, StellarOp::Payment { destination: maker.id.clone(), asset: usdc_asset.clone(), amount_stroops: usdc })]);
+        reclaim.min_seq_age = W;
+        let mut close = plain(
+            e,
+            bump_to + 2,
+            vec![
+                (None, StellarOp::ChangeTrust { asset: usdc_asset.clone(), limit_stroops: 0 }),
+                (None, StellarOp::AccountMerge { destination: maker.id.clone() }),
+            ],
+        );
+        close.min_ledger = (last_ledger + 1) as u32;
+        let mut ops = vec![
+            (None, StellarOp::CreateAccount { destination: escrow_id.clone(), starting_balance_stroops: ESCROW_STARTING_XLM_STROOPS }),
+            (Some(e), StellarOp::ChangeTrust { asset: usdc_asset.clone(), limit_stroops: i64::MAX }),
+            (None, StellarOp::Payment { destination: escrow_id.clone(), asset: usdc_asset, amount_stroops: usdc }),
+            (Some(e), StellarOp::BumpSequence { bump_to }),
+            (Some(e), StellarOp::SetOptions { master_weight: None, thresholds: None, signer: Some((StellarSignerKey::Ed25519(taker.public), 1)) }),
+            (Some(e), StellarOp::SetOptions { master_weight: None, thresholds: None, signer: Some((StellarSignerKey::HashX(hash), 1)) }),
+            (Some(e), StellarOp::SetOptions { master_weight: None, thresholds: None, signer: Some((StellarSignerKey::PreAuthTx(reclaim.hash(PASS).unwrap()), 2)) }),
+            (
+                Some(e),
+                StellarOp::SetOptions { master_weight: Some(0), thresholds: Some((2, 2, 2)), signer: Some((StellarSignerKey::PreAuthTx(close.hash(PASS).unwrap()), 2)) },
+            ),
+        ];
+        if fees.escrow_xlm > 0 {
+            // The escrow fee, kept by the maker whatever happens next.
+            ops.push((Some(taker.public), StellarOp::Payment { destination: maker.id.clone(), asset: wallet::StellarAsset::Native, amount_stroops: fees.escrow_xlm }));
+        }
+        let taker_has_op = fees.escrow_xlm > 0;
+        let mut creation = plain(maker.public, offer_seq, ops);
+        let signed_at = now_secs();
+        creation.min_seq_num = Some(maker_seq);
+        creation.max_time = signed_at + QUOTE_SECS;
+        creation.max_ledger = last_ledger as u32;
+        if !taker_has_op {
+            creation.extra_signer = Some(taker.public);
+        }
+        let maker_sig = creation.ed25519_signature(PASS, &maker.secret).unwrap();
+        let escrow_sig = creation.ed25519_signature(PASS, &escrow_secret).unwrap();
+        Quote { creation, maker_sig, escrow_public: e, escrow_sig, escrow_id, buyer, close, preimage, signed_at }
+    }
+
+    /// Signs a quote for a taker that can take it: one with a Stellar
+    /// account holding a USDC trustline (to receive the USDC) and enough
+    /// XLM above its reserve for the escrow fee. Otherwise no quote, and why.
+    async fn quote_for(http: &reqwest::Client, policy: &QuotePolicy, maker: &Party, maker_seq: i64, offer_seq: i64, taker: &Party, usdc: i64) -> Result<(Quote, Fees)> {
+        let Some(account) = stellar_account(http, &taker.id).await? else {
+            anyhow::bail!("the taker has no Stellar account yet");
+        };
+        if usdc_balance(&account).is_none() {
+            anyhow::bail!("the taker's Stellar account has no USDC trustline");
+        }
+        let fees = fees_for(policy, usdc)?;
+        let spendable = account["balances"]
+            .as_array()
+            .and_then(|b| b.iter().find(|b| b["asset_type"] == "native"))
+            .and_then(|b| b["balance"].as_str())
+            .map(stroops_from_decimal)
+            .transpose()?
+            .unwrap_or(0)
+            // 1 XLM base reserve plus 0.5 per subentry (the trustline at least).
+            - 10_000_000
+            - 5_000_000 * account["subentry_count"].as_i64().unwrap_or(1);
+        if spendable < fees.escrow_xlm {
+            anyhow::bail!("the taker has {} XLM to spare, less than the {} XLM escrow fee", usd(spendable), usd(fees.escrow_xlm));
+        }
+        let quote = sign_quote(maker, maker_seq, offer_seq, taker, usdc, &fees, latest_ledger(http).await);
+        Ok((quote, fees))
+    }
+
+    /// What a taker submits: the maker's two signatures plus its own.
+    fn taker_envelope(quote: &Quote, maker: &Party, taker: &Party) -> String {
+        quote
+            .creation
+            .envelope_base64(
+                PASS,
+                &[
+                    StellarSignature::Ed25519Made { public: &maker.public, signature: &quote.maker_sig },
+                    StellarSignature::Ed25519Made { public: &quote.escrow_public, signature: &quote.escrow_sig },
+                    StellarSignature::Ed25519(&taker.secret),
+                ],
+            )
+            .unwrap()
+    }
+
+    fn claim_envelope(quote: &Quote, taker: &Party) -> String {
+        quote.buyer.envelope_base64(PASS, &[StellarSignature::Ed25519(&taker.secret), StellarSignature::HashXPreimage(&quote.preimage)]).unwrap()
+    }
+
+    /// Stellar's result codes out of a failed submit, or the start of the text.
+    fn codes(result: &Result<String>) -> String {
+        match result {
+            Ok(hash) => format!("SUCCEEDED {hash}"),
+            Err(error) => {
+                let text = format!("{error:#}");
+                text.find('{')
+                    .and_then(|at| serde_json::from_str::<serde_json::Value>(&text[at..]).ok())
+                    .map(|body| body["extras"]["result_codes"].to_string())
+                    .unwrap_or_else(|| text.chars().take(200).collect())
+            }
+        }
+    }
+
+    async fn usdc(http: &reqwest::Client, id: &str) -> i64 {
+        usdc_balance(&account(http, id).await).map(|b| stroops_from_decimal(&b).unwrap()).unwrap_or(0)
+    }
+
+    async fn xlm(http: &reqwest::Client, id: &str) -> i64 {
+        stroops_from_decimal(&xlm_balance(&account(http, id).await).unwrap()).unwrap()
+    }
+
+    async fn sleep_until(at: u64) {
+        let now = now_secs();
+        if at > now {
+            tokio::time::sleep(Duration::from_secs(at - now)).await;
+        }
+    }
+
+    fn usd(stroops: i64) -> f64 {
+        stroops as f64 / 1e7
+    }
+
+    /// The quote market: a flat 0.1 XLM escrow fee when the escrow is created, a 1% swap fee out of the escrow when the taker
+    /// claims, a 30-second limit, quotes only their named taker can submit,
+    /// and one sequence number shared by competing quotes.
+    /// `cargo test --release xdr_quote_spike -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn xdr_quote_spike() {
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+        let maker = party(&http, 4.0).await;
+        // Takers hold no USDC: neither fee needs any up front.
+        let takers = [party(&http, 0.0).await, party(&http, 0.0).await, party(&http, 0.0).await];
+        let one = 10_000_000i64;
+        let policy = QuotePolicy { escrow_fee_xlm: ESCROW_FEE_XLM_STROOPS, swap_fee_bps: 100 };
+        let fees = fees_for(&policy, one).unwrap();
+        println!(
+            "fees on 1 USDC: escrow {} XLM (the maker's network fees are {} XLM), swap {} USDC",
+            usd(fees.escrow_xlm),
+            usd(maker_network_fees(true)),
+            usd(fees.swap_usdc)
+        );
+        let too_low = fees_for(&QuotePolicy { escrow_fee_xlm: 100_000, swap_fee_bps: 100 }, one);
+        println!("an escrow fee of 0.01 XLM -> {}", match &too_low { Ok(_) => "accepted".to_string(), Err(e) => format!("refused: {e:#}") });
+        assert!(too_low.is_err());
+
+        // --- F: the escrow fee lands with the escrow; the swap fee with the claim.
+        let maker_seq = seq(&account(&http, &maker.id).await);
+        let f = sign_quote(&maker, maker_seq, maker_seq + 1_000_000, &takers[0], one, &fees, latest_ledger(&http).await);
+        assert_eq!(StellarMultiTx::decode_envelope_base64(&taker_envelope(&f, &maker, &takers[0])).unwrap(), f.creation);
+        let stolen = submit_stellar_transaction(&http, &taker_envelope(&f, &maker, &takers[1])).await;
+        println!("F: another taker submitting it -> {}", codes(&stolen));
+        assert!(stolen.is_err());
+        let (maker_usdc, taker_xlm) = (usdc(&http, &maker.id).await, xlm(&http, &takers[0].id).await);
+        let landed = submit_stellar_transaction(&http, &taker_envelope(&f, &maker, &takers[0])).await;
+        println!("F: submitted {}s after signing -> {}", now_secs() - f.signed_at, codes(&landed));
+        landed.as_ref().unwrap();
+        let taker_xlm_change = xlm(&http, &takers[0].id).await - taker_xlm;
+        println!("F: escrow holds {} USDC; taker paid {} XLM escrow fee", usd(usdc(&http, &f.escrow_id).await), usd(-taker_xlm_change));
+        assert_eq!(taker_xlm_change, -fees.escrow_xlm);
+        println!("F: taker claimed {}", submit_stellar_transaction(&http, &claim_envelope(&f, &takers[0])).await.expect("claim F"));
+        let (taker_got, maker_change) = (usdc(&http, &takers[0].id).await, usdc(&http, &maker.id).await - maker_usdc);
+        println!("F: taker received {} USDC; maker USDC {:+} (escrowed -1, swap fee +{})", usd(taker_got), usd(maker_change), usd(fees.swap_usdc));
+        assert_eq!(taker_got, one - fees.swap_usdc);
+        assert_eq!(maker_change, fees.swap_usdc - one);
+        let (closed, waited) = close_when_allowed(&http, &f.close).await;
+        println!("F: escrow closed {closed} after waiting {waited}s for the ledger bound");
+
+        // --- G: three quotes, one sequence number; the second taker submits
+        // at about 15 s and wins, and the others are refused at no cost.
+        let maker_seq = seq(&account(&http, &maker.id).await);
+        let ledger = latest_ledger(&http).await;
+        let offer_seq = maker_seq + 1_000_000;
+        let quotes: Vec<Quote> = takers.iter().map(|t| sign_quote(&maker, maker_seq, offer_seq, t, one, &fees, ledger)).collect();
+        let mut before = Vec::new();
+        for t in &takers {
+            before.push(xlm(&http, &t.id).await);
+        }
+        sleep_until(quotes[1].signed_at + 15).await;
+        let won = submit_stellar_transaction(&http, &taker_envelope(&quotes[1], &maker, &takers[1])).await;
+        println!("G: taker 2 submitted {}s after signing -> {}", now_secs() - quotes[1].signed_at, codes(&won));
+        won.as_ref().unwrap();
+        for i in [0, 2] {
+            let lost = submit_stellar_transaction(&http, &taker_envelope(&quotes[i], &maker, &takers[i])).await;
+            println!("G: taker {} after that -> {}", i + 1, codes(&lost));
+            assert!(lost.is_err());
+        }
+        let mut changes = Vec::new();
+        for (t, b) in takers.iter().zip(&before) {
+            changes.push(xlm(&http, &t.id).await - b);
+        }
+        println!("G: taker XLM changes {:?} stroops (only the winner paid the escrow fee)", changes);
+        assert_eq!(changes, vec![0, -fees.escrow_xlm, 0]);
+        println!("G: taker 2 claimed {}", submit_stellar_transaction(&http, &claim_envelope(&quotes[1], &takers[1])).await.expect("claim G"));
+        let (closed, waited) = close_when_allowed(&http, &quotes[1].close).await;
+        println!("G: escrow closed {closed} after waiting {waited}s");
+
+        // --- H: past the 30 seconds, a quote is refused.
+        let maker_seq = seq(&account(&http, &maker.id).await);
+        let h = sign_quote(&maker, maker_seq, maker_seq + 1_000_000, &takers[2], one, &fees, latest_ledger(&http).await);
+        sleep_until(h.signed_at + QUOTE_SECS + 2).await;
+        let late = submit_stellar_transaction(&http, &taker_envelope(&h, &maker, &takers[2])).await;
+        println!("H: submitted {}s after signing -> {}", now_secs() - h.signed_at, codes(&late));
+        assert!(late.is_err());
+        let _ = (&maker.seed, &h.escrow_id);
+    }
+
+    /// `quote_for` quotes only takers that can take a quote: one with an
+    /// account and a USDC trustline. Horizon reads only; nothing submitted.
+    /// `cargo test --release xdr_quote_checks_spike -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn xdr_quote_checks_spike() {
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+        let maker = party(&http, 1.0).await;
+        let policy = QuotePolicy { escrow_fee_xlm: ESCROW_FEE_XLM_STROOPS, swap_fee_bps: 100 };
+        let one = 10_000_000i64;
+        let maker_seq = seq(&account(&http, &maker.id).await);
+        let attempt = |taker: Party| {
+            let (http, policy, maker) = (&http, &policy, &maker);
+            async move {
+                match quote_for(http, policy, maker, maker_seq, maker_seq + 1_000_000, &taker, one).await {
+                    Ok((q, _)) => format!("QUOTED ({} operations)", q.creation.operations.len()),
+                    Err(e) => format!("no quote: {e:#}"),
+                }
+            }
+        };
+        let mut seed = [0u8; 64];
+        getrandom::getrandom(&mut seed).unwrap();
+        let secret = wallet::stellar_secret(&seed, 0);
+        let public = wallet::stellar_public(&secret);
+        let id = wallet::stellar_account_id(&public);
+        let fresh = || Party { seed, secret, public, id: id.clone() };
+        let none = attempt(fresh()).await;
+        println!("no account -> {none}");
+        assert!(none.starts_with("no quote"));
+        fund_wallet_if_new(&http, &id).await.unwrap();
+        let untrusted = attempt(fresh()).await;
+        println!("account, no USDC trustline -> {untrusted}");
+        assert!(untrusted.starts_with("no quote"));
+        assert!(ensure_usdc_trustline(&http, &seed).await.unwrap());
+        let ready = attempt(fresh()).await;
+        println!("account with a USDC trustline -> {ready}");
+        assert!(ready.starts_with("QUOTED"));
     }
 
     #[tokio::test]

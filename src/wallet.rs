@@ -418,6 +418,9 @@ pub struct StellarMultiTx {
     pub min_ledger: u32,
     /// Valid only in ledgers before this one; 0 = no bound.
     pub max_ledger: u32,
+    /// Valid only if this ed25519 key has also signed, whether or not any
+    /// operation needs it.
+    pub extra_signer: Option<[u8; 32]>,
     pub memo_text: Option<String>,
     /// Each operation, with its own source account if it isn't the
     /// transaction's.
@@ -443,7 +446,7 @@ impl StellarMultiTx {
         xdr.account(&self.source_public);
         xdr.u32(self.fee_stroops);
         xdr.i64(self.sequence);
-        if self.min_seq_num.is_none() && self.min_seq_age == 0 && self.min_ledger == 0 && self.max_ledger == 0 {
+        if self.min_seq_num.is_none() && self.min_seq_age == 0 && self.min_ledger == 0 && self.max_ledger == 0 && self.extra_signer.is_none() {
             xdr.u32(PRECOND_TIME);
             xdr.u64(self.min_time);
             xdr.u64(self.max_time);
@@ -468,7 +471,14 @@ impl StellarMultiTx {
             }
             xdr.u64(self.min_seq_age);
             xdr.u32(0); // minSeqLedgerGap
-            xdr.u32(0); // extraSigners
+            match &self.extra_signer {
+                None => xdr.u32(0),
+                Some(key) => {
+                    xdr.u32(1);
+                    xdr.u32(SIGNER_KEY_TYPE_ED25519);
+                    xdr.fixed(key);
+                }
+            }
         }
         match &self.memo_text {
             None => xdr.u32(MEMO_NONE),
@@ -687,7 +697,7 @@ impl XdrReader<'_> {
         let source_public = self.account()?;
         let fee_stroops = self.u32()?;
         let sequence = self.i64()?;
-        let (mut min_seq_num, mut min_seq_age, mut min_ledger, mut max_ledger) = (None, 0, 0, 0);
+        let (mut min_seq_num, mut min_seq_age, mut min_ledger, mut max_ledger, mut extra_signer) = (None, 0, 0, 0, None);
         let (min_time, max_time) = match self.u32()? {
             0 => (0, 0),
             PRECOND_TIME => (self.u64()?, self.u64()?),
@@ -699,8 +709,18 @@ impl XdrReader<'_> {
                 }
                 min_seq_num = if self.u32()? == 0 { None } else { Some(self.i64()?) };
                 min_seq_age = self.u64()?;
-                if self.u32()? != 0 || self.u32()? != 0 {
-                    anyhow::bail!("minSeqLedgerGap and extra signers aren't supported");
+                if self.u32()? != 0 {
+                    anyhow::bail!("minSeqLedgerGap isn't supported");
+                }
+                match self.u32()? {
+                    0 => {}
+                    1 => {
+                        if self.u32()? != SIGNER_KEY_TYPE_ED25519 {
+                            anyhow::bail!("only an ed25519 extra signer is supported");
+                        }
+                        extra_signer = Some(self.key32()?);
+                    }
+                    _ => anyhow::bail!("more than one extra signer isn't supported"),
                 }
                 bounds
             }
@@ -766,7 +786,7 @@ impl XdrReader<'_> {
         if self.at != self.bytes.len() && self.bytes.len() - self.at < 4 {
             anyhow::bail!("trailing bytes after the transaction");
         }
-        Ok(StellarMultiTx { source_public, fee_stroops, sequence, min_time, max_time, min_seq_num, min_seq_age, min_ledger, max_ledger, memo_text, operations })
+        Ok(StellarMultiTx { source_public, fee_stroops, sequence, min_time, max_time, min_seq_num, min_seq_age, min_ledger, max_ledger, extra_signer, memo_text, operations })
     }
 }
 
