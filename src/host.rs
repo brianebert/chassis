@@ -483,6 +483,40 @@ pub(crate) async fn handle_empty_host_request(
         .await;
     }
 
+    // Import an app from files (src/app_upload.rs). Only on the bare
+    // loopback origin, which exists only with per-app origins on: there an
+    // uploaded app runs on its own origin and can't reach this route (it's
+    // an admin route, see is_admin_post_path). Never through a proxy.
+    if path == "/upload-app" {
+        let bare = local.as_ref().is_some_and(|local| local.kind == LocalOrigin::Bare);
+        if !bare {
+            return write_async_http_response(
+                &mut stream,
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                b"importing apps from files needs a local chassis with per-app origins on\n",
+            )
+            .await;
+        }
+        if method == "GET" || method == "HEAD" {
+            return write_async_http_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                UPLOAD_APP_PAGE.as_bytes(),
+            )
+            .await;
+        }
+        if method == "POST" {
+            let (status, body) =
+                match handle_upload_app(&store, &endpoint, &docs, &gossip, &presence_peers, &provider, root_namespace, &body).await {
+                    Ok(reply) => ("200 OK", serde_json::to_vec(&reply).unwrap_or_default()),
+                    Err(error) => json_error("400 Bad Request", format!("{error:#}")),
+                };
+            return write_async_http_response(&mut stream, status, "application/json", &body).await;
+        }
+    }
+
     // Resource-server half of the Tenki-proxy design (see
     // `TENKI_PROXY_URL_ENV` in src/tenki.rs): only ever does anything useful
     // on whichever chassis holds the real Tenki key and a configured

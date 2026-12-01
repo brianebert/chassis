@@ -1,0 +1,156 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Import app from files</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 46rem; }
+  label { display: block; font-weight: 600; margin: 1rem 0 0.3rem; }
+  input[type=text] { font: inherit; padding: 4px; width: 20rem; max-width: 100%; box-sizing: border-box; }
+  .hint { color: #555; font-size: 0.9rem; margin: 0.3rem 0; }
+  ul { padding-left: 1.2rem; }
+  .warn { color: #a15c00; }
+  .error { color: #b00020; }
+  button, .btn-link { background: none; border: none; padding: 0; font: inherit; cursor: pointer; text-transform: lowercase; text-decoration: underline; text-decoration-thickness: 1px; color: inherit; }
+  button:disabled { cursor: default; color: #999; }
+  code { background: #f4f4f4; padding: 0 3px; }
+</style>
+</head>
+<body>
+<p><a class="btn-link" id="backLink" href="/">back to apps</a></p>
+<h2>Import app from files</h2>
+<p class="hint">Pick your app's files: <code>index.html</code>, and by convention <code>app_name.css</code> and <code>app_name.js</code>. Images and other files can come too. They become an app on this chassis, listed under Imported apps; publish it from there when you're ready.</p>
+<p class="hint">Refer to the other files from <code>index.html</code> by plain relative names (<code>app_name.js</code>, not <code>/app_name.js</code>), so the app works wherever it's served from.</p>
+<p class="hint">Uploading again under the same name replaces that app's files.</p>
+<p class="hint">For tables and SQL, add <code>&lt;script src="fauxql.js"&gt;&lt;/script&gt;</code> to <code>index.html</code>: every chassis serves fauxql to its apps, so you don't need to upload it. See <code>FAUXQL.md</code> and <code>APP-DATA.md</code> in the chassis repository for how to use it and where an app's data should live.</p>
+
+<form id="uploadForm">
+  <label for="appName">App name</label>
+  <input type="text" id="appName" autocomplete="off" required>
+  <label for="files">Files</label>
+  <input type="file" id="files" multiple>
+  <ul id="fileList"></ul>
+  <div id="checks"></div>
+  <p><button type="submit" id="uploadButton" disabled>import app</button></p>
+  <p id="status"></p>
+</form>
+
+<script>
+// The page is always mounted at '/upload-app'; whatever precedes that in
+// the URL is a proxy prefix every request must keep.
+function pathPrefix() {
+  const path = window.location.pathname;
+  const idx = path.indexOf('/upload-app');
+  return idx > 0 ? path.slice(0, idx) : '';
+}
+document.getElementById('backLink').href = pathPrefix() + '/';
+
+const nameInput = document.getElementById('appName');
+const filesInput = document.getElementById('files');
+const fileList = document.getElementById('fileList');
+const checks = document.getElementById('checks');
+const button = document.getElementById('uploadButton');
+const statusLine = document.getElementById('status');
+const MAX_BYTES = 6 * 1024 * 1024;
+const NAME_OK = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$/;
+let blocking = true;
+
+function line(text, cls) {
+  const p = document.createElement('p');
+  p.className = cls;
+  p.textContent = text;
+  checks.appendChild(p);
+}
+
+// Checks what can be checked before sending: the server repeats the
+// blocking ones.
+async function review() {
+  const files = [...filesInput.files];
+  fileList.textContent = '';
+  checks.textContent = '';
+  blocking = false;
+  let total = 0;
+  for (const f of files) {
+    total += f.size;
+    const li = document.createElement('li');
+    li.textContent = f.name + ' (' + (f.size < 1024 ? f.size + ' bytes' : Math.round(f.size / 1024) + ' KB') + ')';
+    fileList.appendChild(li);
+    if (!NAME_OK.test(f.name)) {
+      line(f.name + ': file names may only use letters, digits, ".", "-" and "_", and can\'t start with a dot.', 'error');
+      blocking = true;
+    }
+  }
+  if (files.length && !files.some(f => f.name === 'index.html')) {
+    line('An app needs an index.html.', 'error');
+    blocking = true;
+  }
+  if (total > MAX_BYTES) {
+    line('These files come to ' + Math.round(total / 1024 / 1024 * 10) / 10 + ' MB; an upload can be at most 6 MB.', 'error');
+    blocking = true;
+  }
+  const index = files.find(f => f.name === 'index.html');
+  if (index) {
+    const html = await index.text();
+    for (const f of files) {
+      if (f.name === 'index.html') continue;
+      if (/\.(css|js)$/.test(f.name) && !html.includes(f.name)) {
+        line('index.html doesn\'t mention ' + f.name + ', so it may never load.', 'warn');
+      }
+    }
+    const rooted = [...html.matchAll(/(?:src|href)\s*=\s*["']\/(?!\/)([^"']*)["']/gi)].map(m => '/' + m[1]);
+    if (rooted.length) {
+      line('index.html refers to ' + rooted.slice(0, 3).join(', ') + (rooted.length > 3 ? ' and more' : '') + ' with a leading "/". Use a plain relative name instead, or the app may break when served through a proxy.', 'warn');
+    }
+  }
+  if (!files.length) blocking = true;
+  button.disabled = blocking || !nameInput.value.trim();
+}
+
+filesInput.addEventListener('change', review);
+nameInput.addEventListener('input', () => { button.disabled = blocking || !nameInput.value.trim(); });
+
+function base64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',', 2)[1] || '');
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+document.getElementById('uploadForm').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (button.disabled) return;
+  button.disabled = true;
+  statusLine.className = '';
+  statusLine.textContent = 'Uploading...';
+  try {
+    const files = await Promise.all([...filesInput.files].map(async f => ({ path: f.name, content_base64: await base64(f) })));
+    const response = await fetch(pathPrefix() + '/upload-app', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: nameInput.value.trim(), files }),
+    });
+    const text = await response.text();
+    let reply = {};
+    try { reply = JSON.parse(text); } catch (_) {}
+    if (!response.ok) throw new Error(reply.error || text);
+    statusLine.textContent = (reply.updated ? 'Updated ' : 'Imported ') + reply.name + ' (' + reply.files + ' file' + (reply.files === 1 ? '' : 's') + '). ';
+    const open = document.createElement('a');
+    open.href = pathPrefix() + '/' + encodeURIComponent(reply.name) + '/';
+    open.textContent = 'Open it';
+    const back = document.createElement('a');
+    back.href = pathPrefix() + '/';
+    back.textContent = 'back to apps';
+    statusLine.append(open, ' or ', back, '.');
+  } catch (error) {
+    statusLine.className = 'error';
+    statusLine.textContent = 'Import failed: ' + error.message;
+  } finally {
+    button.disabled = blocking || !nameInput.value.trim();
+  }
+});
+</script>
+</body>
+</html>

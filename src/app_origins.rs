@@ -165,6 +165,7 @@ pub(crate) fn origin_header_kind(origin: &str, port: &str) -> Option<LocalOrigin
 
 pub(crate) fn is_admin_post_path(path: &str) -> bool {
     path == "/apps"
+        || path == "/upload-app"
         || path.starts_with("/create-app/")
         || (path.starts_with("/apps/") && path.ends_with("/delete"))
         || (path.starts_with("/imports/") && path.ends_with("/delete"))

@@ -35,6 +35,8 @@ mod administration;
 use administration::*;
 mod create_app;
 use create_app::*;
+mod app_upload;
+use app_upload::*;
 mod payments;
 use payments::*;
 mod horizon;

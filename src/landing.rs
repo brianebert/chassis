@@ -151,6 +151,14 @@ pub(crate) async fn landing_page(
     } else {
         ""
     };
+    // Importing from files needs the bare loopback origin (per-app origins
+    // on), where uploaded code runs on its own origin; see app_upload.rs.
+    let upload_link = if APP_ORIGINS_ENABLED.load(Ordering::Relaxed) {
+        format!(r#"
+    <p><a class="btn-link" id="uploadAppLink" href="{prefix}/upload-app">Import app from files</a></p>"#)
+    } else {
+        String::new()
+    };
     format!(
         r#"<!doctype html>
 <html>
@@ -177,11 +185,11 @@ pub(crate) async fn landing_page(
   <h2>Imported apps</h2>
   <ul>{imported_rows}</ul>
   <form id="importForm">
-    <p><button type="submit" id="importSubmit">Import app</button></p>
+    <p><button type="submit" id="importSubmit">Import app from ticket</button></p>
     <p id="ticketField" hidden>
       <label for="ticket">App ticket (paste an "appaaa..." string from a "Read ticket"/"Write ticket" button above)</label><br>
       <textarea id="ticket" name="ticket" rows="6" style="box-sizing:border-box;width:100%;"></textarea>
-    </p>
+    </p>{upload_link}
     <p><a class="btn-link" id="createAppLink" href="{prefix}/create-app">Create app</a> <span id="createAppStatus"></span></p>{wallet_link}
   </form>
   <script>
