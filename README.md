@@ -199,6 +199,7 @@ CSS and JavaScript that calls its own chassis's HTTP API.
 | `install-chassis.sh`, `release/` | The macOS installer and release build. |
 | [`API.md`](API.md) | App developer reference. |
 | [`APP-DATA.md`](APP-DATA.md) | Storing an app's data in documents: where it goes, keys, sharing, trust. |
+| [`FAUXQL.md`](FAUXQL.md) | fauxql: tables and a subset of SQL on a document (`clients/fauxql/`). |
 | [`PAYMENTS.md`](PAYMENTS.md) | Payments and the chassis wallet. |
 | [`SWAPS.md`](SWAPS.md) | The wallet's bitcoin, and BTC/USDC swaps between chassis. |
 | [`HARDENING.md`](HARDENING.md) | Trust model and open security issues. |

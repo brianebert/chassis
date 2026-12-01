@@ -4,7 +4,8 @@ How a chassis app keeps data: what goes where, how to read and write it,
 and the mistakes that look like they work until a second chassis tries.
 It generalizes what chassis's chat already does, so it applies to any
 data an app keeps: posts, votes, profiles, settings, receipts, game
-state. Routes are in [API.md](API.md#the-api); URL helpers
+state. If you'd rather use tables and SQL, [FAUXQL.md](FAUXQL.md) builds
+them on the same documents, under the same rules. Routes are in [API.md](API.md#the-api); URL helpers
 (`apiUrl`, `pathPrefix`, `documentsUrl`, `fetchJson`) are in
 [API.md's URLs section](API.md#urls), and the examples here use them.
 

@@ -291,4 +291,4 @@ always. `<path>` below is the part after that mount:
 | GET/HEAD | `collection/<hash>` | - | `{hash, entries: [{name, hash}, ...]}` |
 | GET/HEAD | `blob/<hash>[/<name>]` | - | The raw bytes. With `<name>`, `Content-Type` follows its extension |
 | GET/HEAD | (empty) or `index.html` | - | The app's `index.html`, from the collection `app.collection` points at |
-| GET/HEAD | `<bare-asset-name>` | - | Any other single-segment file from `app.collection` (`.css`, `.js`, images, etc.) |
+| GET/HEAD | `<bare-asset-name>` | - | Any other single-segment file from `app.collection` (`.css`, `.js`, images, etc.). `fauxql.js` falls back to chassis's built-in copy when the app has none ([FAUXQL.md](FAUXQL.md)) |

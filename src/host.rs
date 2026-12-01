@@ -1152,6 +1152,18 @@ pub(crate) async fn handle_empty_host_request(
                     }
                 }
             }
+            // Libraries chassis ships for every app (see FAUXQL.md): served
+            // only when the app's own files don't have one by that name, so
+            // an app that bundles its own copy keeps it.
+            if name == "fauxql.js" {
+                return write_async_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/javascript; charset=utf-8",
+                    FAUXQL_JS.as_bytes(),
+                )
+                .await;
+            }
         }
     }
     // Every route this namespace could serve is generic and already handled
@@ -1165,6 +1177,10 @@ pub(crate) async fn handle_empty_host_request(
     )
     .await
 }
+
+/// fauxql (clients/fauxql/fauxql.js), compiled in so every app can load
+/// it as a relative `fauxql.js` without bundling it.
+pub(crate) const FAUXQL_JS: &str = include_str!("../clients/fauxql/fauxql.js");
 
 #[cfg(test)]
 mod tests {
