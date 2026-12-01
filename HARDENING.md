@@ -8,7 +8,10 @@ The core trust model and HTTP hardening were audited against commit
 `4860cda` (2026-11-16). Later Done entries track the code that introduced
 them: signed releases at `0cfcdca` (2026-11-18), payment redemption at
 `1704108` (2026-11-22), and swaps at `a246105` (2026-11-22), documented at
-`69f5aa1`. Function names
+`69f5aa1`. Swap changes since then, through `6362435` (2026-11-29), are
+**reconciled here but not security-audited**: bitcoind over iroh, per-offer
+windows and their limits, bitcoin fee bumps, the saved bitcoin wallet state,
+and requests and quotes. Function names
 are given instead of line numbers so this stays findable as files move.
 
 ## Trust model
@@ -134,11 +137,16 @@ Read this first. Several things that look like holes are deliberate.
   `payments::redemption_tests`.
 - **Swaps trust nothing a peer says until it's checked.** Swap messages
   (`chassis/swap/1`, `src/swap.rs`) are accepted only from the swap's own
-  counterparty, capped at 64 KiB, and only after the owner's Accept does a
-  chassis move its own funds. The taker rebuilds the escrow's three
-  transactions and compares them byte for byte, then checks its signers,
-  thresholds and balance on Horizon (`validate_escrow`,
-  `src/swap_escrow.rs`); the maker checks the bitcoin lock pays the agreed
+  counterparty, capped at 64 KiB, and a chassis moves its own funds only
+  on its owner's word: Accept on an offer, Quote on a request, or, for a
+  taker that asked for a quote, the confirmation of its own request, whose
+  terms the quote must match exactly. For an offer the taker rebuilds the
+  escrow's three transactions and compares them byte for byte, then checks
+  its signers, thresholds and balance on Horizon (`validate_escrow`,
+  `src/swap_escrow.rs`); for a quote it rebuilds all four transactions and
+  checks the fees, time limit and signatures before signing
+  (`check_quote`), then checks the escrow it created
+  (`validate_quote_escrow`); the maker checks the bitcoin lock pays the agreed
   amount to the agreed script before redeeming. The wallet API that
   drives swaps answers only POSTs from the wallet page's own origin.
 - **Non-loopback listening needs an explicit override.** At startup

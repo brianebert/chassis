@@ -9,19 +9,44 @@ swaps; this says how they work. Keep it in step with the code: when
 Function names are given instead of line numbers, so this stays findable
 as the files move.
 
+
+## Contents
+
+- [The idea](#the-idea)
+- [The two locks](#the-two-locks)
+- [Timing](#timing)
+- [Messages](#messages-chassisswap1)
+- [The saved record](#the-saved-record) and [States](#states)
+- How a swap starts: [direct offer](#how-a-direct-offer-starts) or
+  [request and quote](#how-a-request-and-quote-starts)
+- [After the bitcoin is locked](#after-the-bitcoin-is-locked) (both ways)
+- [The wallet page](#the-wallet-page-wallethtml) and
+  [Chain access](#chain-access-bitcoin_rpcrs)
+- [Design notes and history](#design-notes-and-history): two-way swaps,
+  the quote design and its testnet spike
+- [Known gaps](#known-gaps)
+
 ## The idea
 
 Two chassis trade USDC on Stellar for bitcoin with no one in between. The
 **maker** has USDC and wants bitcoin; the **taker** has bitcoin and wants
-USDC. Only that direction exists.
+USDC. Those roles are fixed, but either side can start a swap:
+
+- **Direct offer:** the maker creates and funds the escrow, then offers it
+  to a taker, whose owner accepts or declines.
+- **Request and quote:** the taker asks; the maker pre-signs one Stellar
+  transaction that creates the escrow; the taker's chassis submits it and
+  locks its bitcoin.
 
 The trade is an atomic swap: two locks, one on each chain, opened by the
 same secret. The maker picks a random 32-byte secret and locks the USDC
 to its sha256 hash. The taker locks the bitcoin to the same hash. To take
 the bitcoin, the maker has to publish the secret on the bitcoin chain, and
 once it's public the taker uses it to take the USDC. Each lock also has a
-time after which its owner can take the money back, so if either side
-stops, both get their own money back.
+time after which its owner can take the money back. **If both sides run
+this code, every failure path returns each side's own money.** A maker
+running modified code can still harm a taker that stays offline from the
+maker's redeem until `reclaim_after` (see [Known gaps](#known-gaps)).
 
 | Piece | File | What it does |
 |---|---|---|
@@ -35,8 +60,9 @@ stops, both get their own money back.
 
 ### Stellar: the escrow account (`swap_escrow.rs`)
 
-`create_escrow` runs on the maker when it makes an offer. It does two
-Stellar transactions:
+`create_escrow` runs on the maker when it makes a direct offer. It does two
+Stellar transactions (a quoted escrow is made in one, see
+[The quote's transactions](#the-quotes-transactions)):
 
 1. **Create and fund.** A fresh account E is created from a random key with
    5 XLM (enough reserve for one trustline and four signers, plus fees),
@@ -109,10 +135,19 @@ OP_CHECKSIG
   secret, which is accepted only if it hashes to the swap's hash. A refund
   has three, so it yields nothing.
 
+
 ## Timing
 
-`W` is the swap window, counted from the offer. The maker picks it for
-each offer (`window_secs` on `swap/offer`); without one it uses
+`W` is the swap window. When it starts depends on how the swap started:
+
+- **Direct offer:** when the maker makes the offer. `swap_offer` sets
+  `reclaim_after` = now + W just before it funds the escrow.
+- **Quote:** when the taker submits the quote and so creates the escrow,
+  not when the maker signed it. Both sides set `reclaim_after` from the
+  escrow's creation time on Horizon (`sequence_time`) plus W.
+
+The maker picks W for each offer (`window_secs` on `swap/offer`; a
+request carries the taker's); without one it uses
 `BOTTOM_UP_SWAP_WINDOW_SECS`, default 6 hours. `swap_window_limits` keeps
 it between 6 hours (`SWAP_WINDOW_FLOOR_PUBLIC`; 300 seconds,
 `SWAP_WINDOW_MIN`, on regtest) and 48 hours (`SWAP_WINDOW_MAX`), on both
@@ -121,7 +156,7 @@ those limits (`swap_window_choices`).
 
 | Time | Set by | Meaning |
 |---|---|---|
-| `reclaim_after` = offer + W | the maker, in the escrow | Reclaim and close become valid |
+| `reclaim_after` = start + W | the maker, in the escrow | Reclaim and close become valid |
 | `refund_after` = `reclaim_after` − W/3 | the taker, in the bitcoin script | The taker's refund becomes valid |
 | `refund_after` − W/6 | the maker's own rule | After this the maker won't redeem |
 
@@ -219,7 +254,7 @@ is kept out of everyone else's way:
   informed, so the note keeps describing the swap's own progress, and the
   failure goes to the log.
 
-## What the taker checks (`validate_escrow`)
+## What the taker checks in a direct offer (`validate_escrow`)
 
 When the offer arrives, `offer_timing_problem` refuses it (the maker sees
 the refusal in its note) if:
@@ -260,7 +295,8 @@ validation verdict and a human `note`. On the maker it also holds
 `taker_paid`, `taker_declined` (set by `Declined`, for the page) and the
 secret, which `public_view` strips before anything reaches the page.
 
-The swap id is 16 random bytes in hex, chosen by the maker. A lock
+The swap id is 16 random bytes in hex, chosen by whoever starts the swap:
+the maker for a direct offer, the taker for a request. A lock
 (`swaps_lock`) makes sure only one thing changes swap records at a time.
 
 ## States
@@ -289,7 +325,7 @@ and get its XLM back. An offered escrow's close is valid only after
 `reclaim_after`; a quoted escrow's close has no time bound, so it lands as
 soon as the taker's claim has used the escrow's turn.
 
-## How a swap runs
+## How a direct offer starts
 
 ### Making the offer (`swap_offer`, maker)
 
@@ -321,6 +357,99 @@ save the verdict. The page shows it under Needs you.
 5. Pay `btc_sats` to the script's P2WSH address from the wallet
    (`bitcoin_pay_to_script`), record the lock as `locked`, and send
    `Locked` with the signature.
+
+### Declining (`swap_decline`, taker)
+
+Mark the swap `declined` and send `Declined`. The maker's USDC stays in
+the escrow until `reclaim_after`; nothing can release it sooner.
+
+## How a request and quote starts
+
+With a request, the taker asks first and the escrow comes into being only
+when the taker submits the maker's quote. The design behind it, and the
+testnet spike that proved it, are under
+[Design notes and history](#the-quote-design-and-its-spike).
+
+1. **Request** (`swap_request`, taker): the owner enters the maker's swap
+   id, the sats to give and the USDC wanted, and confirms; the chassis
+   sends `Request`. That confirmation is the owner's agreement, so a quote
+   matching it is taken without asking again.
+2. **Quote** (`swap_quote`, maker): the request shows under Needs you; the
+   owner clicks Quote. The chassis makes the secret, signs the quote
+   (`make_quote`) and sends it at once (any delivery backoff to that peer
+   is reset first), because it is good for 30 seconds. `quoted`.
+3. **Take** (`take_quote`, taker, a task started the moment the quote
+   arrives): check it (`check_quote`, below), add the taker's signature and
+   submit it (`submit_quote`), which creates, funds and seals the escrow
+   and pays the escrow fee in one transaction; check the escrow on Horizon
+   (`validate_quote_escrow`); set `reclaim_after` to the escrow's creation
+   time (its `sequence_time`) plus W; lock the bitcoin (`lock_bitcoin`, the
+   same as Accept), → `locked`, send `Locked`. A quote that fails the check
+   is refused (→ `declined`, `Declined` sent); one that can't be submitted
+   or whose escrow doesn't check out → `expired`.
+4. **Maker, `quoted`**: when the escrow appears on Horizon, set
+   `reclaim_after` from its creation time the same way → `offered`; from
+   there the swap runs as any other (see
+   [After the bitcoin is locked](#after-the-bitcoin-is-locked)). If it
+   hasn't appeared 60 seconds after the quote's time limit → `lapsed`. A `Locked` that arrives while still
+   `quoted` is recorded as usual.
+5. Requests not quoted, and quotes not received, within 15 minutes →
+   `expired`.
+
+**What the taker checks** (`check_quote`), before signing anything: the
+fees are within the most it accepts (0.1 XLM escrow fee, 1% swap fee), the
+time limit is within the next 90 seconds, the maker's and the escrow's
+signatures verify, and, taking only the free values from the quote (the
+escrow account, the sequence numbers, the time limit, the last ledger and
+the fees), it rebuilds all four transactions with the same builder the
+maker uses (`quote_transactions`) and requires the quote's to be exactly
+those. Its signature on the quote also pays the escrow fee, so nothing
+else may be in it. Unit tests (`quote_check_tests`) refuse a fee too high,
+a time limit too far off, a claim paying a stroop less, a reclaim valid
+before W, a creation escrowing less (re-signed by the maker), a bad
+signature and the wrong amount.
+
+**Competing quotes: at most one per round creates an escrow.** A maker
+may have several quotes out at once. Every quote it signs from the same
+Stellar sequence number shares the quote's sequence number, so of quotes
+made before any is taken, at most one can land; the others fail harmlessly
+at Stellar. The maker's next quote starts from its new sequence number.
+
+**First live run** (4950 asking 4949 for 1 USDC for 20,000 sats, regtest
+through the mini and Stellar testnet): the request arrived, the quote went
+out with 0.1 XLM and 0.01 USDC of fees, 4950 checked it, created the
+escrow and locked its bitcoin within seconds, 4949 saw the escrow and moved
+to `offered`, and both sides set the same `reclaim_after` from the
+escrow's creation time.
+
+**Live runs of the edge cases** (4949 maker, 4950 taker):
+- **Competing quotes.** Two requests quoted at once got the same sequence
+  number; one escrow was created and its bitcoin locked, the other quote
+  never landed (taker `expired`, maker `lapsed`). Two requests from one
+  chassis stand in for two takers: on Stellar the contest is the same.
+  The first run exposed that the taker held the swaps lock while locking
+  one quote's bitcoin, so the second quote waited out its time limit
+  (`tx_too_late`) instead of racing; the taker now submits and checks a
+  quote without the lock and takes it only to record the result and lock
+  the bitcoin.
+- **A submit that times out.** With the race real, Horizon held the losing
+  submission until the taker's HTTP timeout instead of refusing it. Such a
+  quote could still land before its limit, so after a failed submit the
+  taker waits until the limit has passed and then looks for the escrow on
+  Horizon: there, it carries on (checks it and locks); not there, it gives
+  up (`expired`). Notes show Stellar's result codes, not Horizon's JSON
+  (`stellar_failure`).
+- **A lapsed quote.** The taker was offline when the quote was sent. The
+  maker marked it `lapsed` 60 seconds after its limit, with nothing on
+  Stellar. When the taker came back, the quote reached it and it refused
+  it ("the quote's time limit passed ... seconds ago", `declined`).
+
+## After the bitcoin is locked
+
+Once an accepted offer or a taken quote has locked the bitcoin, both run
+the same way: the maker redeems, delivers the taker's claim, and closes
+the escrow; the taker claims if the maker didn't, or refunds if the maker
+never redeems.
 
 ### The maker delivers the claim
 
@@ -433,11 +562,6 @@ replacement.
 **Taker, `incoming`**: expire the offer once it's too late to accept
 safely.
 
-### Declining (`swap_decline`, taker)
-
-Mark the swap `declined` and send `Declined`. The maker's USDC stays in
-the escrow until `reclaim_after`; nothing can release it sooner.
-
 ## The wallet page (`wallet.html`)
 
 The Swaps card polls `swap/list` every 5 seconds and redraws from it.
@@ -445,8 +569,9 @@ The Swaps card polls `swap/list` every 5 seconds and redraws from it.
   line and whether the Finished fold is open live outside the redraw.
   A refresh is skipped while an input has focus.
 - **Sections:**
-  - *Needs you* holds only `incoming`. The taker's `locked` used to sit
-    there too, but since the maker delivers the claim there is nothing for
+  - *Needs you* holds `incoming` (an offer: Accept or Decline) and
+    `request_in` (a request: Quote or Decline). The taker's `locked` used
+    to sit there too, but since the maker delivers the claim there is nothing for
     the owner to do. It now gets a quiet note: the maker hands the USDC
     over, and keeping the chassis on until `reclaim_after` is a backup.
   - Other unfinished swaps come next.
@@ -510,129 +635,45 @@ past), `getblockhash` and `getblock` (scanning for the lock's spender),
 confirmations), `estimatesmartfee`, and `sendrawtransaction` (redeem and
 refund).
 
-## Two-way swaps (options, not built)
+## Design notes and history
 
-Today only the USDC holder can start a swap. Making swaps two-way means a
-bitcoin holder can start one too. The constraint: the side that makes the
-secret must hold the lock that expires last, because revealing the secret
-(by taking the other side's coins) has to leave the other side time to use
-it. Here the USDC side makes the secret, its escrow lasts W, and the bitcoin
-lock expires at 2W/3. `validate_escrow`, the W/6 redeem cutoff, the `lost`
-handling and claim delivery all assume that arrangement.
+Background for the flows above: options considered, and the experiments
+behind the quote design. The current behavior is described in the
+sections above; where these notes differ, those win.
 
-**Option A, preferred: a request step in front of today's swap.** Who
-*proposes* a swap is separated from who *holds the secret*; the USDC side
-always holds it.
+### Two-way swaps: what was built and what wasn't
 
-1. The bitcoin holder's chassis sends a new `Request` message (amounts,
-   network, a request id) and saves the request.
-2. The USDC holder's card shows it under Needs you; the owner accepts.
-3. The USDC holder's chassis runs `swap_offer` as now, with the request id
-   in the `Offer`.
-4. The bitcoin holder's chassis accepts on its own, since its owner agreed
-   to these terms in the request, but only if the id matches a pending
-   request, the amounts and network are identical, `validate_escrow` passes
-   and there is time left by the usual Accept rule. Otherwise the offer
-   waits for a manual decision.
-5. From there the swap runs exactly as today.
+The roles stay fixed: the USDC side always makes the secret and holds the
+lock that expires last, because revealing the secret (by taking the other
+side's coins) has to leave the other side time to use it. Here the USDC
+side makes the secret, its escrow lasts W, and the bitcoin lock expires at
+2W/3. `validate_escrow`, the W/6 redeem cutoff, the `lost` handling and
+claim delivery all assume that arrangement. What changed is who can
+*start* a swap.
 
-Cost: one message, a request record, the auto-accept check, a request row
-on the card, a direction choice on the offer form, docs. The locks, timing,
-checks and recovery paths are untouched. Trade-off: the USDC side still
-commits first. Today that gives the bitcoin side a free option (sit on a
-funded escrow, lock only if the price still suits it); auto-accept removes
-most of it for requests.
+**Built: the bitcoin holder can start one, with a request and quote**
+([above](#how-a-request-and-quote-starts)). This began as "Option A", a
+request step in front of a normal offer: the bitcoin holder sends
+`Request`, the USDC holder runs `swap_offer` with the request's id, and the
+bitcoin holder's chassis accepts on its own if the terms match. The quote
+replaced that last part: instead of escrowing first and offering, the
+maker pre-signs the escrow's creation and the taker submits it, so the
+maker's USDC is committed only when the taker takes it, and a decline
+costs the maker nothing.
 
-**Option B: the bitcoin side holds the secret.** It locks bitcoin first with
-the longest timeout; the USDC holder escrows with a shorter one; the bitcoin
-holder claims the USDC, revealing the secret on Stellar; the USDC holder
-reads it from Horizon and redeems. This mirrors the whole protocol: a
-different escrow, reading the secret out of a Stellar transaction's
-signatures, reversed timing, new bitcoin-side checks and every recovery path
-rebuilt. About as much work as the original swaps plus a full new round of
-live tests, and its only gain is that the starting side locks first.
+**Not built: the bitcoin side holds the secret** ("Option B"). It would
+lock bitcoin first with the longest timeout; the USDC holder escrows with a
+shorter one; the bitcoin holder claims the USDC, revealing the secret on
+Stellar; the USDC holder reads it from Horizon and redeems. This mirrors
+the whole protocol: a different escrow, reading the secret out of a Stellar
+transaction's signatures, reversed timing, new bitcoin-side checks and every
+recovery path rebuilt. About as much work as the original swaps plus a full
+new round of live tests, and its only gain is that the starting side locks
+first.
 
-## Quotes: the escrow as one pre-signed transaction
+### The quote design and its spike
 
-A swap can start in two ways. With an **offer** (above), the maker creates
-and seals the escrow first and sends it. With a **quote**, the taker asks
-first and the escrow comes into being only when the taker submits it:
-
-1. **Request** (`swap_request`, taker): the owner enters the maker's swap
-   id, the sats to give and the USDC wanted, and confirms; the chassis
-   sends `Request`. That confirmation is the owner's agreement, so a quote
-   matching it is taken without asking again.
-2. **Quote** (`swap_quote`, maker): the request shows under Needs you; the
-   owner clicks Quote. The chassis makes the secret, signs the quote
-   (`make_quote`) and sends it at once (any delivery backoff to that peer
-   is reset first), because it is good for 30 seconds. `quoted`.
-3. **Take** (`take_quote`, taker, a task started the moment the quote
-   arrives): check it (`check_quote`, below), add the taker's signature and
-   submit it (`submit_quote`), which creates, funds and seals the escrow
-   and pays the escrow fee in one transaction; check the escrow on Horizon
-   (`validate_quote_escrow`); set `reclaim_after` to the escrow's creation
-   time (its `sequence_time`) plus W; lock the bitcoin (`lock_bitcoin`, the
-   same as Accept), → `locked`, send `Locked`. A quote that fails the check
-   is refused (→ `declined`, `Declined` sent); one that can't be submitted
-   or whose escrow doesn't check out → `expired`.
-4. **Maker, `quoted`**: when the escrow appears on Horizon, set
-   `reclaim_after` from its creation time the same way → `offered`; from
-   there the swap runs as any other. If it hasn't appeared 60 seconds after
-   the quote's time limit → `lapsed`. A `Locked` that arrives while still
-   `quoted` is recorded as usual.
-5. Requests not quoted, and quotes not received, within 15 minutes →
-   `expired`.
-
-**What the taker checks** (`check_quote`), before signing anything: the
-fees are within the most it accepts (0.1 XLM escrow fee, 1% swap fee), the
-time limit is within the next 90 seconds, the maker's and the escrow's
-signatures verify, and, taking only the free values from the quote (the
-escrow account, the sequence numbers, the time limit, the last ledger and
-the fees), it rebuilds all four transactions with the same builder the
-maker uses (`quote_transactions`) and requires the quote's to be exactly
-those. Its signature on the quote also pays the escrow fee, so nothing
-else may be in it. Unit tests (`quote_check_tests`) refuse a fee too high,
-a time limit too far off, a claim paying a stroop less, a reclaim valid
-before W, a creation escrowing less (re-signed by the maker), a bad
-signature and the wrong amount.
-
-**First live run** (4950 asking 4949 for 1 USDC for 20,000 sats, regtest
-through the mini and Stellar testnet): the request arrived, the quote went
-out with 0.1 XLM and 0.01 USDC of fees, 4950 checked it, created the
-escrow and locked its bitcoin within seconds, 4949 saw the escrow and moved
-to `offered`, and both sides set the same `reclaim_after` from the
-escrow's creation time.
-
-**One maker, one fill per round.** Every quote a maker signs from the same
-Stellar sequence number shares the quote's sequence number, so of quotes
-made before any is taken, at most one can land; the others fail harmlessly
-at Stellar. The maker's next quote starts from its new sequence number.
-
-**Live runs of the edge cases** (4949 maker, 4950 taker):
-- **Competing quotes.** Two requests quoted at once got the same sequence
-  number; one escrow was created and its bitcoin locked, the other quote
-  never landed (taker `expired`, maker `lapsed`). Two requests from one
-  chassis stand in for two takers: on Stellar the contest is the same.
-  The first run exposed that the taker held the swaps lock while locking
-  one quote's bitcoin, so the second quote waited out its time limit
-  (`tx_too_late`) instead of racing; the taker now submits and checks a
-  quote without the lock and takes it only to record the result and lock
-  the bitcoin.
-- **A submit that times out.** With the race real, Horizon held the losing
-  submission until the taker's HTTP timeout instead of refusing it. Such a
-  quote could still land before its limit, so after a failed submit the
-  taker waits until the limit has passed and then looks for the escrow on
-  Horizon: there, it carries on (checks it and locks); not there, it gives
-  up (`expired`). Notes show Stellar's result codes, not Horizon's JSON
-  (`stellar_failure`).
-- **A lapsed quote.** The taker was offline when the quote was sent. The
-  maker marked it `lapsed` 60 seconds after its limit, with nothing on
-  Stellar. When the taker came back, the quote reached it and it refused
-  it ("the quote's time limit passed ... seconds ago", `declined`).
-
-The rest of this section is the design and the spike that proved it.
-
-### Why
+#### Why
 
 With an offer the maker creates and seals the escrow before the taker has said
 anything, so the USDC is committed while the taker decides, stays locked
@@ -655,7 +696,7 @@ fresh Friendbot accounts. The encoder in `wallet.rs` gained the
 `min_seq_age`, `min_ledger`, `max_ledger`); a transaction that sets none
 of them encodes, and hashes, exactly as before.
 
-### The transactions
+#### The quote's transactions
 
 The maker reads its own sequence number `m` and the latest ledger `L`, picks
 `last = L + k` (the offer's life in ledgers, about 5 seconds each) and an
@@ -672,7 +713,7 @@ The maker signs the offer as itself and as E (E's key is used only for
 this signature and then thrown away). The thresholds are set in the last
 operation, so the earlier ones still need only E's own signature.
 
-### Why each condition is there
+#### Why each condition is there
 
 - **`max_ledger` and the bump target.** A new account starts at sequence
   (creation ledger << 32), which the maker can't know, and the reclaim and
@@ -703,7 +744,7 @@ operation, so the earlier ones still need only E's own signature.
   pre-authorized transaction: it must be invalid, never failing, until it
   can succeed.
 
-### What the spike showed
+#### What the spike showed
 
 All live on testnet, W = 60 s, `k` = 30 ledgers:
 
@@ -718,7 +759,7 @@ All live on testnet, W = 60 s, `k` = 30 ledgers:
 The output cut off Stellar's error text for the refused cases, so their
 exact result codes weren't recorded.
 
-### Quotes: fees, time limit, competing takers
+#### Quotes: fees, time limit, competing takers
 
 Two more tests, `xdr_quote_spike` and `xdr_quote_checks_spike`, turn the
 offer into a short-lived **quote** (`sign_quote` and `quote_for` in the
@@ -796,7 +837,7 @@ a quote on one shared sequence number, and the first to submit fills it.
 The fees can follow who asked for liquidity: a USDC holder's bid can set
 the swap fee to 0, or pay the seller through its price.
 
-### What it would change, and what it wouldn't
+#### What it would change, and what it wouldn't
 
 - **Better:** the maker's USDC is committed only when the taker submits,
   a decline costs the maker nothing, the taker's free option shrinks to the
@@ -814,14 +855,14 @@ the swap fee to 0, or pay the seller through its price.
   stay short.
 - **Two-way swaps:** with the taker submitting the escrow, a bitcoin
   holder that asks for an offer and gets an XDR back is effectively
-  starting the swap, which covers much of [Option A](#two-way-swaps-options-not-built)'s
-  request step.
+  starting the swap, which is how requests were built (see
+  [Two-way swaps](#two-way-swaps-what-was-built-and-what-wasnt)).
 
-Built as described in the steps at the top of this section: `make_quote`
-replaces `create_escrow` for quoted swaps, `Quote` carries the creation
-transaction, the taker checks and submits it before checking the escrow on
-Horizon, `reclaim_after` comes from E's `sequence_time`, and a quote never
-submitted lapses.
+Built as described in [How a request and quote starts](#how-a-request-and-quote-starts):
+`make_quote` replaces `create_escrow` for quoted swaps, `Quote` carries the
+creation transaction, the taker checks and submits it before checking the
+escrow on Horizon, `reclaim_after` comes from E's `sequence_time`, and a
+quote never submitted lapses.
 
 ## Known gaps
 

@@ -2,7 +2,7 @@
 
 The chassis wallet holds bitcoin as well as Stellar USDC, and two chassis
 can swap one for the other directly, over iroh, with no exchange in
-between. Both run on test networks only. For the wallet itself (its
+between. Bitcoin and Stellar both use test networks only. For the wallet itself (its
 words, where its key is stored, paying apps) see
 [PAYMENTS.md](PAYMENTS.md#the-chassis-wallet).
 
@@ -51,7 +51,7 @@ How swaps are implemented, for anyone changing the code, is in
 |---|---|
 | `BOTTOM_UP_BITCOIN_NETWORK` | `signet` (default), `testnet4` or `regtest` |
 | `BOTTOM_UP_BITCOIN_ESPLORA_URL` | Your own Esplora server instead of the public one |
-| `BOTTOM_UP_BITCOIN_RPC_URL` | A bitcoind's JSON-RPC URL, e.g. `http://127.0.0.1:18443` (regtest's default port). Used instead of Esplora when set; required for regtest and for swaps |
+| `BOTTOM_UP_BITCOIN_RPC_URL` | A bitcoind's JSON-RPC URL, e.g. `http://127.0.0.1:18443` (regtest's default port). Used instead of Esplora when set. Regtest needs it; swaps need either this or `BOTTOM_UP_BITCOIN_RPC_PEER` |
 | `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A file holding `user:password` for that bitcoind. bitcoind's own `.cookie` file works as is. The credential never goes in a plist or a command line |
 | `BOTTOM_UP_BITCOIN_RPC_PEER` | The endpoint id of a chassis that serves its bitcoind. Used instead of a URL; set one or the other |
 | `BOTTOM_UP_BITCOIN_RPC_SERVE` | Serve this chassis's bitcoind to other chassis over iroh: `any`, or a comma-separated list of endpoint ids. Unset serves nobody |
@@ -96,8 +96,8 @@ the bitcoin lock is a bitcoind query.
 
 Either side can start a swap:
 
-- **An offer:** the maker escrows its USDC first and offers it to a taker,
-  whose owner accepts or declines. Described just below.
+- **A direct offer:** the maker escrows its USDC first and offers it to a
+  taker, whose owner accepts or declines. Described just below.
 - **A quote:** the taker asks a maker for a quote; the maker's owner quotes
   or declines; the taker's chassis creates the escrow from the quote and
   locks its bitcoin without asking again. See [Quotes](#quotes).
@@ -121,7 +121,7 @@ Settlement is two hash time locks on one secret:
   claim and the reclaim use the same sequence number, so only one of them
   can ever apply.
 
-How a swap runs:
+How a direct offer runs:
 
 1. The maker asks the taker's chassis for its Stellar account, creates
    and funds the escrow, and sends the offer.
@@ -133,6 +133,10 @@ How a swap runs:
    offer with that verdict.
 3. The taker's owner clicks Accept. The taker locks the bitcoin and sends
    the maker its signature over the transaction that pays it the USDC.
+
+Once either an accepted offer or a taken quote has locked the bitcoin,
+both continue the same way:
+
 4. After one confirmation the maker redeems the bitcoin, which publishes
    the secret on the bitcoin chain.
 5. In the same step the maker adds the secret to the taker's signed claim
@@ -142,7 +146,8 @@ How a swap runs:
 6. The maker closes the escrow and gets its reserve XLM back: a quoted
    escrow as soon as the claim lands, an offered one after `reclaim_after`.
 
-After Accept everything runs by itself, every 10 seconds, from each
+From there (after Accept, or as soon as the taker's chassis takes a
+quote) everything runs by itself, every 10 seconds, from each
 swap's saved record (`swaps/<id>.json` in the wallet's directory, in
 `DATA_DIR`), across restarts. Messages travel on the iroh protocol
 `chassis/swap/1`, are accepted only from the swap's own counterparty, and
@@ -153,8 +158,9 @@ has been checked on bitcoin or on Horizon.
 
 The Swaps card on the wallet page lists:
 
-- **Needs you:** offers waiting for Accept or Decline. Accept appears only
-  when the escrow check passed, and asks for a second click to confirm.
+- **Needs you:** offers waiting for Accept or Decline, and quote requests
+  waiting for Quote or Decline. Accept appears only when the escrow check
+  passed, and asks for a second click to confirm.
 - **In progress:** every other unfinished swap.
 - **Finished:** completed swaps, folded away.
 
@@ -165,22 +171,31 @@ reads "declined by the taker" until its USDC comes back. An unfinished swap also
 [timing](#timing) below, as a time and how far off it is. For example:
 
 - an offer must be accepted by `reclaim_after` - 2W/3, or it lapses;
+- a request must be quoted within 15 minutes, and a quote taken within
+  its time limit;
 - a locked bitcoin refunds after `refund_after`;
 - an offered escrow closes after `reclaim_after` (a quoted one closes as soon as the USDC is claimed).
 
 **Make an offer** takes the taker chassis's swap id, the USDC and the sats.
 It shows the resulting rate as you type, and asks for a second click
 before escrowing. Under **Advanced** the maker can pick the swap window:
-this chassis's default, 6, 12 or 24 hours, within the network's limits. **Take an offer** shows this chassis's swap id, to give
-to a maker.
+this chassis's default, 6, 12 or 24 hours, within the network's limits.
+
+**Take an offer** shows this chassis's swap id, to give to a maker that
+will send a direct offer. It also holds the **Ask for a quote** form: the
+maker's swap id, the sats you give and the USDC you want (see
+[Quotes](#quotes)).
 
 ### Timing
 
-With W the swap window, counted from the offer:
+With W the swap window. W starts when the escrow is created: for a direct
+offer, when the maker makes the offer (it funds the escrow straight away);
+for a quote, when the taker's chassis submits the quote, which creates the
+escrow, not when the maker signed it.
 
 | Time | What it allows |
 |---|---|
-| `reclaim_after` = offer + W | The maker can take the USDC back |
+| `reclaim_after` = escrow created + W | The maker can take the USDC back |
 | `refund_after` = `reclaim_after` - W/3 | The taker can take the bitcoin back |
 | before `refund_after` - W/6 | The only time the maker will redeem |
 
@@ -246,11 +261,14 @@ A bitcoin holder asks; the escrow exists only once it takes the quote.
 escrow is created and kept whatever happens next, and a swap fee of 1% of
 the USDC, which the claim pays the maker out of the escrow, so only if the
 swap completes: the taker receives 99% of the escrowed USDC. A taker needs
-a Stellar account with a USDC trustline and the XLM for the escrow fee, and
-a maker quotes no one else.
+a Stellar account with a USDC trustline and the XLM for the escrow fee.
 
-The window W counts from when the escrow is created, not from the quote, so
-time spent asking doesn't shorten it. Nothing reaches Stellar if the quote
+A maker may have several competing quotes out at once, but at most one
+quote from a sequence-number round can create an escrow; the others fail
+harmlessly on Stellar and lapse.
+
+As with any swap, W counts from when the escrow is created, so time spent
+asking and quoting doesn't shorten it. Nothing reaches Stellar if the quote
 isn't taken; it just lapses. Requests not quoted within 15 minutes expire.
 
 ### Other limits
@@ -281,12 +299,33 @@ uses 403, a missing wallet or route uses 404, and the wrong method uses 405.
 |---|---|---|
 | `bitcoin` | `{}` | `{network, address, address_index, confirmed_sats, pending_sats, spendable_sats, recent: [{txid, net_sats, confirmed_at}], explorer_tx, faucet}` |
 | `bitcoin/send` | `{address, sats, fee_rate?}` (`fee_rate` in sat/vB; estimated when omitted) | `{txid, fee_sats, explorer_tx}` |
-| `swap/list` | `{}` | `{endpoint_id, window_secs, window_choices, swaps: [...]}`: `window_secs` is this chassis's default window and `window_choices` the windows the offer form lists. Each swap is its saved record without its secret: `id`, `role` (`maker` or `taker`), `peer`, `state`, amounts (`btc_sats`, `usdc_stroops`), the times (`created_at`, `updated_at`, `window`, `reclaim_after`, `refund_after`), the bitcoin `lock`, `confirmations`, transaction ids, the maker's `taker_paid` and `taker_declined`, a quoted swap's `quote` (its time limit `max_time` and fees `escrow_fee_xlm`, `swap_fee`), the taker's `validation` verdict, a human `note`, and `finished` |
+| `swap/list` | `{}` | `{endpoint_id, window_secs, window_choices, swaps: [...]}`; see [The swap list](#the-swap-list) |
 | `swap/offer` | `{peer, btc_sats, usdc, window_secs?}`: the taker chassis's endpoint id, the bitcoin wanted in sats, the USDC offered, and the swap window in seconds (this chassis's default when omitted; refused outside the network's limits) | The new swap, or `{pending: true}` if it takes over 20 seconds (it keeps running; `swap/list` shows the result) |
 | `swap/accept` | `{id}` | The swap after locking the bitcoin, or `{pending: true}` as above |
 | `swap/request` | `{peer, btc_sats, usdc, window_secs?}`: the maker chassis's endpoint id, the bitcoin given in sats, the USDC wanted, and the window | The new swap (`requested`); a matching quote is then taken automatically |
 | `swap/quote` | `{id}` | The swap after quoting (`quoted`), or `{pending: true}` as above |
 | `swap/decline` | `{id}` | The declined swap: an offer (taker) or a request (maker) |
+
+### The swap list
+
+`swap/list` returns:
+
+- `endpoint_id`: this chassis's swap id, to give to the other side.
+- `window_secs`: this chassis's default window; `window_choices`: the
+  windows the offer form lists.
+- `swaps`: each swap's saved record without its secret:
+
+| Group | Fields |
+|---|---|
+| Identity | `id`, `role` (`maker` or `taker`), `peer` |
+| Amounts | `btc_sats`, `usdc_stroops` |
+| Timing | `created_at`, `updated_at`, `window`, `reclaim_after`, `refund_after` |
+| Chain state | the bitcoin `lock`, `confirmations`, transaction ids (Stellar and bitcoin), the maker's `taker_paid` |
+| Quote | a quoted swap's `quote`: its time limit `max_time` and fees `escrow_fee_xlm`, `swap_fee` |
+| Checks and answers | the taker's `validation` verdict, the maker's `taker_declined` |
+| Presentation | `state`, a human `note`, and `finished` |
+
+### States
 
 Maker states are `request_in` (a request waiting for you), `quoted`,
 `lapsed` (the quote wasn't taken), `offered` (which lasts until the maker
