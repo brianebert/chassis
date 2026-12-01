@@ -283,7 +283,7 @@ function takeBlock(endpointId, status, card) {
   const copy = el('button', { onclick: async () => { try { await navigator.clipboard.writeText(endpointId); copy.textContent = 'Copied'; } catch (e) { fail(status, e); } } }, 'Copy');
   const peer = input("The maker chassis's swap id");
   const btc = input('Bitcoin you give, in sats', 'number');
-  const usdc = input('USDC you get', 'number');
+  const usdc = input('USDC escrowed (you get 99%)', 'number');
   const price = el('p', { class: 'muted' });
   let armed = false;
   const ask = el('button', { onclick: async () => {
@@ -292,8 +292,10 @@ function takeBlock(endpointId, status, card) {
     }
     if (!armed) {
       armed = true;
-      ask.textContent = 'Confirm: ' + sats(btc.value) + ' for ' + usdc.value + ' USDC, fees ' + QUOTE_ESCROW_FEE_XLM + ' XLM + ' +
-        (Number(usdc.value) * QUOTE_SWAP_FEE).toLocaleString([], { maximumFractionDigits: 7 }) + ' USDC';
+      const fee = Number(usdc.value) * QUOTE_SWAP_FEE;
+      const fmt = (n) => n.toLocaleString([], { maximumFractionDigits: 7 });
+      ask.textContent = 'Confirm: ' + sats(btc.value) + ' for ' + usdc.value + ' USDC escrowed; you receive ' + fmt(Number(usdc.value) - fee) +
+        ' USDC (1% swap fee ' + fmt(fee) + ' USDC), escrow fee ' + QUOTE_ESCROW_FEE_XLM + ' XLM';
       return;
     }
     ask.disabled = true; status.textContent = 'Asking for a quote...';

@@ -44,7 +44,9 @@ to its sha256 hash. The taker locks the bitcoin to the same hash. To take
 the bitcoin, the maker has to publish the secret on the bitcoin chain, and
 once it's public the taker uses it to take the USDC. Each lock also has a
 time after which its owner can take the money back. **If both sides run
-this code, every failure path returns each side's own money.** A maker
+this code, each side's funds remain recoverable on every failure path.**
+One crash window can leave a bitcoin lock that has to be found and
+refunded by hand (see [Known gaps](#known-gaps)). A maker
 running modified code can still harm a taker that stays offline from the
 maker's redeem until `reclaim_after` (see [Known gaps](#known-gaps)).
 
@@ -309,8 +311,8 @@ the maker for a direct offer, the taker for a request. A lock
 | `lapsed` | maker | The quote's time ran out unused; nothing was escrowed | yes |
 | `offered` | maker | Escrow sealed and offered; waiting for the taker's bitcoin | |
 | `incoming` | taker | An offer waiting for the owner | |
-| `declined` | taker | The owner said no | yes |
-| `expired` | taker | Too late to accept safely | yes |
+| `declined` | either | The owner said no: a taker declined an offer (or refused a quote), or a maker declined a request | yes |
+| `expired` | either | Ran out of time: a taker's offer was too late to accept safely, its request got no quote, or its quote couldn't be taken; a maker's request went unanswered | yes |
 | `locked` | taker | Bitcoin locked; waiting for the maker's redeem | |
 | `btc_redeemed` | maker | The maker has the bitcoin; waits for its redeem to confirm and for the escrow to close (a quoted escrow as soon as its USDC is claimed, an offered one after `reclaim_after`) | |
 | `reclaiming` | maker | No usable bitcoin came; taking the USDC back | |
@@ -371,7 +373,8 @@ testnet spike that proved it, are under
 [Design notes and history](#the-quote-design-and-its-spike).
 
 1. **Request** (`swap_request`, taker): the owner enters the maker's swap
-   id, the sats to give and the USDC wanted, and confirms; the chassis
+   id, the sats to give and the USDC to escrow (gross: the taker receives
+   it less the 1% swap fee), and confirms; the chassis
    sends `Request`. That confirmation is the owner's agreement, so a quote
    matching it is taken without asking again.
 2. **Quote** (`swap_quote`, maker): the request shows under Needs you; the

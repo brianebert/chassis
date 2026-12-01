@@ -164,10 +164,16 @@ The Swaps card on the wallet page lists:
 - **In progress:** every other unfinished swap.
 - **Finished:** completed swaps, folded away.
 
-Each swap shows its state, your role, the other chassis's id (first 8
-characters), the amounts, the rate in USDC per bitcoin, its window and
-confirmations, and the latest note. A maker's offer that the taker declined
-reads "declined by the taker" until its USDC comes back. An unfinished swap also shows its next deadline from the
+Each swap shows:
+
+- its state and your role;
+- the other chassis's id (first 8 characters);
+- the amounts and the rate in USDC per bitcoin;
+- its window and confirmations;
+- the latest note. A maker's offer that the taker declined reads
+  "declined by the taker" until its USDC comes back.
+
+An unfinished swap also shows its next deadline from the
 [timing](#timing) below, as a time and how far off it is. For example:
 
 - an offer must be accepted by `reclaim_after` - 2W/3, or it lapses;
@@ -176,19 +182,25 @@ reads "declined by the taker" until its USDC comes back. An unfinished swap also
 - a locked bitcoin refunds after `refund_after`;
 - an offered escrow closes after `reclaim_after` (a quoted one closes as soon as the USDC is claimed).
 
-**Make an offer** takes the taker chassis's swap id, the USDC and the sats.
-It shows the resulting rate as you type, and asks for a second click
-before escrowing. Under **Advanced** the maker can pick the swap window:
-this chassis's default, 6, 12 or 24 hours, within the network's limits.
+**Make an offer:**
 
-**Take an offer** shows this chassis's swap id, to give to a maker that
-will send a direct offer. It also holds the **Ask for a quote** form: the
-maker's swap id, the sats you give and the USDC you want (see
-[Quotes](#quotes)).
+- takes the taker chassis's swap id, the USDC and the sats;
+- shows the resulting rate as you type;
+- asks for a second click before escrowing;
+- under **Advanced**, lets the maker pick the swap window: this chassis's
+  default, 6, 12 or 24 hours, within the network's limits.
+
+**Take an offer:**
+
+- shows this chassis's swap id, to give to a maker that will send a
+  direct offer;
+- holds the **Ask for a quote** form: the maker's swap id, the sats you
+  give and the USDC escrowed (you receive 99% of it; see [Quotes](#quotes)).
+  The confirm button shows both fees and what you'll receive.
 
 ### Timing
 
-With W the swap window. W starts when the escrow is created: for a direct
+Let W be the swap window. W starts when the escrow is created: for a direct
 offer, when the maker makes the offer (it funds the escrow straight away);
 for a quote, when the taker's chassis submits the quote, which creates the
 escrow, not when the maker signed it.
@@ -203,8 +215,16 @@ So the maker sends its redeem at least W/6 before any refund becomes
 possible, and the taker then has at least W/2 (3 hours by default) to
 claim the USDC before the maker could reclaim it.
 
-**The maker chooses W for each offer**, from 6 to 48 hours (300 seconds to
-48 hours on regtest). The taker refuses a window outside those limits. A
+**Who chooses W:**
+
+- **Direct offer:** the maker picks W for each offer (Advanced on the
+  offer form, or `window_secs` on `swap/offer`).
+- **Quote request:** the taker supplies W in its request. The wallet page
+  uses the taker chassis's default (`BOTTOM_UP_SWAP_WINDOW_SECS`); API
+  clients may set `window_secs` on `swap/request`.
+
+Either way W must be from 6 to 48 hours (300 seconds to 48 hours on
+regtest), and the other side refuses a window outside those limits. A
 longer window protects a taker that goes offline, but holds the maker's
 USDC longer after a decline, and holds the taker's bitcoin for up to 2W/3
 if the maker never redeems.
@@ -244,7 +264,8 @@ USDC, and both only lose time.
 A bitcoin holder asks; the escrow exists only once it takes the quote.
 
 1. **Ask.** Under Take an offer, enter the maker chassis's swap id, the
-   sats you give and the USDC you want, and confirm. Confirming is your
+   sats you give and the USDC to escrow (you receive 99% of it), and
+   confirm. Confirming is your
    agreement to those terms and the fees.
 2. **Quote.** The request shows under the maker's Needs you. Quote signs,
    in advance, a single Stellar transaction that creates the escrow,
@@ -256,6 +277,10 @@ A bitcoin holder asks; the escrow exists only once it takes the quote.
    it would build for the agreed terms. It then submits it, which creates
    the escrow, checks the escrow on Horizon, and locks the bitcoin. From
    there the swap runs as any other.
+
+**The USDC amount is gross.** In a request, `usdc` (the form's USDC
+field) is what the maker escrows; the taker receives `usdc` minus the 1%
+swap fee. Asking for 100 USDC escrows 100 and pays the taker 99.
 
 **Fees:** an escrow fee of 0.1 XLM, paid by the taker to the maker when the
 escrow is created and kept whatever happens next, and a swap fee of 1% of
@@ -302,7 +327,7 @@ uses 403, a missing wallet or route uses 404, and the wrong method uses 405.
 | `swap/list` | `{}` | `{endpoint_id, window_secs, window_choices, swaps: [...]}`; see [The swap list](#the-swap-list) |
 | `swap/offer` | `{peer, btc_sats, usdc, window_secs?}`: the taker chassis's endpoint id, the bitcoin wanted in sats, the USDC offered, and the swap window in seconds (this chassis's default when omitted; refused outside the network's limits) | The new swap, or `{pending: true}` if it takes over 20 seconds (it keeps running; `swap/list` shows the result) |
 | `swap/accept` | `{id}` | The swap after locking the bitcoin, or `{pending: true}` as above |
-| `swap/request` | `{peer, btc_sats, usdc, window_secs?}`: the maker chassis's endpoint id, the bitcoin given in sats, the USDC wanted, and the window | The new swap (`requested`); a matching quote is then taken automatically |
+| `swap/request` | `{peer, btc_sats, usdc, window_secs?}`: the maker chassis's endpoint id, the bitcoin given in sats, the USDC escrowed (gross: the taker receives `usdc` minus the 1% swap fee), and the window (this chassis's default when omitted) | The new swap (`requested`); a matching quote is then taken automatically |
 | `swap/quote` | `{id}` | The swap after quoting (`quoted`), or `{pending: true}` as above |
 | `swap/decline` | `{id}` | The declined swap: an offer (taker) or a request (maker) |
 
