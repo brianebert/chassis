@@ -6,7 +6,8 @@ chassis's own client code. If you only need the routes, skip to
 [The API](#the-api). If you're new, start with the
 [README's quickstart](README.md#quickstart-your-first-app), then read
 the framing here: the API alone won't tell you why it's shaped the way
-it is. Payments and the chassis wallet are in [PAYMENTS.md](PAYMENTS.md).
+it is. Storing an app's data is in [APP-DATA.md](APP-DATA.md); payments
+and the chassis wallet are in [PAYMENTS.md](PAYMENTS.md).
 
 ## Terms
 
@@ -114,46 +115,45 @@ another namespace with `documentsUrl` works from any origin.
 In these, `sender`, `text` and `roomName` stand for values your app
 supplies (a display name, a message, a room name).
 
-**One shared feed on your own document** (a guestbook, a comment thread,
-a single chat room) needs no setup step and no credential in the request:
+Where an app keeps its data, and the patterns for it, are in
+[APP-DATA.md](APP-DATA.md). The short version:
+
+- **Data the owner writes** (content, settings, prices) goes in the app's
+  own document. Only chassis holding its write ticket can write it; on
+  every other chassis it is read-only.
+- **Data visitors write** (a guestbook, comments, chat, votes) goes in a
+  separate document, minted once on the owner's chassis, with a
+  `{namespace, ticket}` pointer to it in the app's own document. Each
+  chassis joins it from the pointer, then writes with
+  `documentsUrl(namespace, ...)`.
+- **One key per item** (`msg/<time>-<random>`), never a shared value two
+  writers update: there is no compare-and-swap.
+
+Writing one entry, in whichever document you can write:
 
 ```js
-// write one entry
 const body = JSON.stringify({sender, ts: Date.now(), text});
-const blob = await fetchJson(apiUrl('blob'), {method: 'POST', body});
+const blob = await fetchJson(url('blob'), {method: 'POST', body});
 const key = `msg/${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-await fetchJson(apiUrl(`doc/${key}`), {
+await fetchJson(url(`doc/${key}`), {
   method: 'POST',
   headers: {'Content-Type': 'application/json'},
   body: JSON.stringify({hash: blob.hash, size: blob.size}),
 });
 
 // read entries back - poll this on an interval for something "live"
-const entries = await fetchJson(apiUrl('doc?prefix=msg/&inline=1'));
+const entries = await fetchJson(url('doc?prefix=msg/&inline=1'));
 // each entry: {key, hash, size, content} - content is the stored
 // bytes as text, present because inline=1 and the blob is small
 ```
 
-**Several independent rooms/threads** instead of one shared feed: mint a
-separate document per room and keep a `{namespace, ticket}` pointer to it
-under your own document's `topics/<name>` key, then address that room's
-own document explicitly by namespace for its own entries:
-
-```js
-const params = new URLSearchParams({name: roomName, listed: '0'});
-const {namespace, write_ticket} = await fetchJson(apiUrl(`doc?${params}`), {method: 'POST'});
-const pointerBlob = await fetchJson(apiUrl('blob'), {
-  method: 'POST', body: JSON.stringify({namespace, ticket: write_ticket}),
-});
-await fetchJson(apiUrl(`doc/topics/${encodeURIComponent(roomName)}`), {
-  method: 'POST', headers: {'Content-Type': 'application/json'},
-  body: JSON.stringify({hash: pointerBlob.hash, size: pointerBlob.size}),
-});
-
-// the room's own entries: the feed pattern above, with
-// documentsUrl(namespace, ...) in place of apiUrl(...)
-const roomEntries = await fetchJson(documentsUrl(namespace, 'doc?prefix=msg/&inline=1'));
-```
+Here `url` is `apiUrl` for the app's own document or
+`(p) => documentsUrl(namespace, p)` for another. Minting a document is
+`POST /doc`, a chassis-level route: build it as
+`` new URL(`${pathPrefix()}/doc?...`, window.location.origin) ``, not with
+`apiUrl`, which would ask for `/<app name>/doc` when the app is reached by
+name. [APP-DATA.md](APP-DATA.md#a-document-visitors-can-write) has the
+full mint-or-join pattern.
 
 **Charging for something:** see [PAYMENTS.md](PAYMENTS.md).
 

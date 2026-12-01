@@ -5,7 +5,10 @@ client/server web service. If you're asked to build or modify a program
 that *runs on* chassis - a site it serves, a script that talks to its
 HTTP API - read `API.md` before writing any client code against it. It
 covers the architecture, ready-made patterns, known gotchas, and the full
-route table.
+route table. If the program stores data (posts, votes, chat,
+settings, anything visitors write), also read `APP-DATA.md`: where data
+goes depends on which chassis can write it, and the wrong choice works for
+the owner and fails for everyone else.
 
 If you're working on chassis itself (this codebase, the Rust binary),
 read `README.md` for the layout and `HARDENING.md` for the trust model

@@ -182,8 +182,10 @@ The root ticket is only read the first time a `DATA_DIR` starts.
 ## Writing apps
 
 [API.md](API.md) is the reference: the terms, the model, how to build
-URLs, ready-made patterns (a shared feed, separate rooms) and the full
-route table. [PAYMENTS.md](PAYMENTS.md) covers charging for something and
+URLs and the full route table. [APP-DATA.md](APP-DATA.md) covers storing
+an app's data: what goes in the app's own document, what goes in a
+document visitors can write, and how to design keys.
+[PAYMENTS.md](PAYMENTS.md) covers charging for something and
 the chassis's own wallet. [SWAPS.md](SWAPS.md) covers the wallet's bitcoin
 and swapping BTC for USDC with another chassis. An app is ordinary HTML,
 CSS and JavaScript that calls its own chassis's HTTP API.
@@ -196,6 +198,7 @@ CSS and JavaScript that calls its own chassis's HTTP API.
 | `vendor/` | Patched copies of iroh-docs, iroh-gossip and netdev. [`vendor/README-patch.md`](vendor/README-patch.md) explains each patch. |
 | `install-chassis.sh`, `release/` | The macOS installer and release build. |
 | [`API.md`](API.md) | App developer reference. |
+| [`APP-DATA.md`](APP-DATA.md) | Storing an app's data in documents: where it goes, keys, sharing, trust. |
 | [`PAYMENTS.md`](PAYMENTS.md) | Payments and the chassis wallet. |
 | [`SWAPS.md`](SWAPS.md) | The wallet's bitcoin, and BTC/USDC swaps between chassis. |
 | [`HARDENING.md`](HARDENING.md) | Trust model and open security issues. |
