@@ -9,7 +9,9 @@ for any other app data.
 
 ```html
 <script src="fauxql.js"></script>
-<script>
+<!-- type="module" so await works at the top level; a plain <script>
+     needs the calls inside an async function instead. -->
+<script type="module">
   // The app's own document (see API.md's URLs section for apiUrl).
   const db = new FauxQL.Database(apiUrl);
 
@@ -29,6 +31,26 @@ when chassis is upgraded. `query`
 returns an array of row objects for `SELECT`, and `{changes}` for
 everything else. Always pass values as `?` parameters rather than
 building them into the SQL text.
+
+**Module format.** In a browser, `fauxql.js` is a classic script that
+defines the global `FauxQL`. In Node it is CommonJS
+(`module.exports`); there is no ES module export. In Node 18 or later
+(which has `fetch`), against a chassis on this machine:
+
+```js
+const FauxQL = require('./fauxql.js');
+
+const namespace = '<namespace of the database document>';
+const db = new FauxQL.Database(
+  (path) => `http://127.0.0.1:4919/documents/${namespace}/${path}`);
+
+(async () => {
+  console.log(await db.query('SELECT COUNT(*) AS n FROM posts'));
+})();
+```
+
+From an ES module, load it with `createRequire` from `node:module`. Pass
+`{fetch}` as the second argument to `Database` to use another HTTP client.
 
 ## Which document
 

@@ -188,11 +188,25 @@ document visitors can write, and how to design keys.
 [PAYMENTS.md](PAYMENTS.md) covers charging for something and
 the chassis's own wallet. [SWAPS.md](SWAPS.md) covers the wallet's bitcoin
 and swapping BTC for USDC with another chassis. An app is ordinary HTML,
-CSS and JavaScript that calls its own chassis's HTTP API. To install one
-you wrote, use **Import app from files** on the landing page: pick
-`index.html` and its other files (by convention `<app>.css` and
-`<app>.js`), and they become an app under Imported, ready to publish.
-Uploading again under the same name replaces an unpublished app's files.
+CSS and JavaScript that calls its own chassis's HTTP API.
+
+To install one you wrote, use **Import app from files** on the landing
+page: pick `index.html` and its other files (by convention `<app>.css`
+and `<app>.js`), and they become an app under Imported, ready to publish.
+The page exists only on a chassis with per-app origins on
+(`BOTTOM_UP_APP_ORIGINS=1`), which the installer and the `.pkg` set. A
+chassis built from source without it can install an app the way the
+[quickstart](#quickstart-your-first-app) does, with `POST /doc` and
+`/collection`.
+
+Uploading again under the same name updates that app:
+
+- it keeps its namespace and every other entry in its document (its
+  data, its chat document, its prices);
+- the files you upload replace its whole file set, so a file you leave
+  out is gone from the app;
+- only an unpublished app this chassis can write is updated. A published
+  app, a read-only import, or a document that isn't an app is refused.
 
 ## Repository layout
 

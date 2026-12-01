@@ -26,9 +26,10 @@ For agents writing app code, and for anyone who wants the short version:
 4. **One key per item, never one shared value.** There is no
    compare-and-swap: two writers to the same key keep only the later one.
    Append unique keys and compute totals by listing.
-5. **Everything in a document is readable by anyone who can read it.** A
-   published app is readable by the whole network. No secrets, and no
-   private data, unless a pointer's write ticket is meant to be shared.
+5. **Documents control access by ticket; they don't encrypt.** Never put
+   secrets in them. Store private data only if everyone holding the
+   document's read or write ticket may see it. For a published app, that's
+   everyone: its document is readable by the whole network.
 6. **Trust nothing you read from a shared document.** Anyone holding its
    ticket can write anything. Validate on read; names in entries are
    self-asserted.
@@ -134,8 +135,9 @@ const there = (ns) => (path) => documentsUrl(ns, path); // another document
 ## A document visitors can write
 
 Mint the document once, from a chassis that can write the app's own
-document (the owner's), and store a pointer to it there. Every chassis
-that serves the app then joins it from the pointer before using it:
+document (the owner's), and store a pointer to it there. A page then joins
+it from the pointer once per page load, before first using it, and reuses
+the result for every later read and poll:
 
 ```js
 // POST /doc is a chassis-level route, not an app route: build it from the
@@ -145,13 +147,25 @@ function chassisUrl(path) {
 }
 
 // Returns the namespace of the shared document named by pointerKey,
-// minting it if this chassis is allowed to and it doesn't exist yet.
-async function sharedDoc(pointerKey) {
+// minting it if this chassis is allowed to and it doesn't exist yet. The
+// result is kept for the page's lifetime, so each document is joined once
+// per page load: joins count against POST /doc's 30-a-minute limit.
+const sharedDocs = new Map();
+function sharedDoc(pointerKey) {
+  if (!sharedDocs.has(pointerKey)) {
+    const joining = joinOrMint(pointerKey);
+    joining.catch(() => sharedDocs.delete(pointerKey)); // let a later call retry
+    sharedDocs.set(pointerKey, joining);
+  }
+  return sharedDocs.get(pointerKey);
+}
+
+async function joinOrMint(pointerKey) {
   const [pointer] = await fetchJson(apiUrl(`doc?prefix=${encodeURIComponent(pointerKey)}&inline=1`));
   const saved = pointer && safeParse(pointer.content);
   if (saved?.namespace && saved?.ticket) {
-    // Join every time: the chassis serving this page may never have joined
-    // it. Joining an already-joined document is cheap.
+    // Join on first use in this page: the chassis serving it may never have
+    // joined this document. Joining an already-joined one is cheap.
     const params = new URLSearchParams({name: pointerKey, ticket: saved.ticket, listed: '0'});
     await fetchJson(chassisUrl(`doc?${params}`), {method: 'POST'});
     return saved.namespace;
@@ -176,11 +190,14 @@ const recent = await list(there(ns), 'entry/', '&last=50');
 - **Open the app once on the owner's chassis** after adding a feature like
   this, so the pointer exists before others visit. A visitor's chassis
   can't create it.
-- **Apps made with create-app already have one.** Each gets a private chat
-  document at import, recorded under `chat.private-topic` as
+- **Apps made with create-app already have one:** the app's own chat
+  document, made at import and recorded under `chat.private-topic` as
   `{namespace, secret}`; a chassis joins it with `POST /doc?secret=<hex>`.
-  `chat-widget.js` uses it. An app can keep its own non-chat data there under
-  its own prefix, or mint its own documents as above.
+  `chat-widget.js` uses it. "Private" in the key's name means the topic
+  belongs to this app, not that it's confidential: the secret sits in the
+  app's document, so anyone who can read the app can join and write it. An
+  app can keep its own non-chat data there under its own prefix, or mint
+  its own documents as above.
 - **Several groups:** call `sharedDoc` with a key per group,
   `topics/<name>`, and list `topics/` to find them.
 
@@ -278,7 +295,8 @@ Before shipping a feature that stores data:
 - [ ] Reads validate and escape what they get.
 - [ ] Minting goes through the chassis-level `/doc`, built from
       `pathPrefix()`; every other call uses `apiUrl` or `documentsUrl`.
-- [ ] The shared document is joined from its pointer before each use.
+- [ ] Each shared document is joined once per page load, before its first
+      use, and that result is reused for later reads and polls.
 - [ ] The app was opened once on the owner's chassis to create its shared
       documents.
 - [ ] Tested from a second chassis that has only a read-only copy of the

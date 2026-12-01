@@ -112,8 +112,8 @@ another namespace with `documentsUrl` works from any origin.
 
 ## Ready-made patterns
 
-In these, `sender`, `text` and `roomName` stand for values your app
-supplies (a display name, a message, a room name).
+In these, `sender` and `text` stand for values your app
+supplies (a display name and a message).
 
 Where an app keeps its data, and the patterns for it, are in
 [APP-DATA.md](APP-DATA.md). The short version:

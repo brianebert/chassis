@@ -22,7 +22,7 @@
 <h2>Import app from files</h2>
 <p class="hint">Pick your app's files: <code>index.html</code>, and by convention <code>app_name.css</code> and <code>app_name.js</code>. Images and other files can come too. They become an app on this chassis, listed under Imported apps; publish it from there when you're ready.</p>
 <p class="hint">Refer to the other files from <code>index.html</code> by plain relative names (<code>app_name.js</code>, not <code>/app_name.js</code>), so the app works wherever it's served from.</p>
-<p class="hint">Uploading again under the same name replaces that app's files.</p>
+<p class="hint">Uploading again under the same name updates that app: it keeps its namespace and its data, but the files you upload replace all of its files, so include every file it needs. Only an unpublished app this chassis can write is updated; published apps and read-only imports are refused.</p>
 <p class="hint">For tables and SQL, add <code>&lt;script src="fauxql.js"&gt;&lt;/script&gt;</code> to <code>index.html</code>: every chassis serves fauxql to its apps, so you don't need to upload it. See <code>FAUXQL.md</code> and <code>APP-DATA.md</code> in the chassis repository for how to use it and where an app's data should live.</p>
 
 <form id="uploadForm">
