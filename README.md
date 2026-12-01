@@ -188,7 +188,11 @@ document visitors can write, and how to design keys.
 [PAYMENTS.md](PAYMENTS.md) covers charging for something and
 the chassis's own wallet. [SWAPS.md](SWAPS.md) covers the wallet's bitcoin
 and swapping BTC for USDC with another chassis. An app is ordinary HTML,
-CSS and JavaScript that calls its own chassis's HTTP API.
+CSS and JavaScript that calls its own chassis's HTTP API. To install one
+you wrote, use **Import app from files** on the landing page: pick
+`index.html` and its other files (by convention `<app>.css` and
+`<app>.js`), and they become an app under Imported, ready to publish.
+Uploading again under the same name replaces an unpublished app's files.
 
 ## Repository layout
 

@@ -190,8 +190,8 @@ label (`nobody.news` becomes `nobody-news`). Browsers resolve
   app's page goes to that app's origin. Fetching another namespace's
   `/documents/<ns>/...` data from your own origin keeps working.
 - **Admin routes are landing-page only.** POSTs to `/apps`,
-  `/apps/<name>/delete`, `/imports/<ns>/delete` and `/create-app/...`
-  are refused from app origins. Any POST carrying a non-local `Origin`
+  `/apps/<name>/delete`, `/imports/<ns>/delete`, `/upload-app` and
+  `/create-app/...` are refused from app origins. Any POST carrying a non-local `Origin`
   is refused.
 
 ## Known gotchas
@@ -266,6 +266,8 @@ also answer on app origins:
 | POST | `/apps` | `{namespace, name?, description?}`. Publishes (or re-publishes, e.g. to edit `description`) an already-imported namespace into the root document's registry, where every chassis finds it | `{name, namespace, description?}` |
 | POST | `/apps/<name>/delete` | - | `{name, deleted}`. Removes the registry entry. Only this chassis's own entry can be removed (the same author rule as `doc/<key>/delete`). Chassis that already hold the app keep it, demoted to Imported |
 | POST | `/imports/<namespace>/delete` | - | `{namespace, forgotten}`. Forgets a not-yet-published namespace on *this chassis only*; no author rule, since it can't affect any other chassis |
+| GET/HEAD | `/upload-app` | - | The Import app from files page (HTML). Only on the bare loopback origin with per-app origins on; 404 elsewhere, including through a proxy |
+| POST | `/upload-app` | `{name, files: [{path, content_base64}]}`. `index.html` is required; at most 50 files, plain names (letters, digits, `.`, `-`, `_`; no leading dot), and the request at most 8 MiB. A new name becomes a new app in Imported, with `topics.watch` and a private chat topic as for create-app. An existing Imported app this chassis can write is updated in place. Refused: a read-only import, a document that isn't an app, a published app, and a name another chassis published | `{name, namespace, updated, files, collection}`, or `{error}` with 400 |
 | GET/HEAD | `/create-app` | - | The [Create app](#create-app) chat UI (HTML) |
 | GET/HEAD | `/create-app/whitelist-status` | - | `{mode, endpoint_id, whitelisted}`; see [Create app](#create-app) |
 | GET/HEAD | `/create-app/<id>/status` | - | `{status, preview_url, namespace, name, error, ...}`. `status` is one of `verifying_payment`, `launching`, `ready` (preview up), `publishing`, `published`, `budget_exhausted`, `stopped`, `failed`. 404 for an unknown id |
