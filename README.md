@@ -52,6 +52,15 @@ tar -xzf /tmp/chassis-macos.tar.gz -C /tmp
 The installer runs chassis under `launchd` on port 4919. Open
 [http://localhost:4919/](http://localhost:4919/) to see the apps.
 
+It asks which money network the wallet, payments and swaps use:
+`testnet` (Stellar testnet and bitcoin signet, free test money) or
+`mainnet` (real money). `--testnet` or `--mainnet` answers in advance;
+with no terminal to ask in, as from the `.pkg`, it uses testnet. Updates
+never change it. To switch later, change `BOTTOM_UP_STELLAR_NETWORK` in
+the job's plist (`~/Library/LaunchAgents/engineering.chassis.sidecar-<port>.plist`)
+and restart the job; swaps started on the other network pause until you
+switch back.
+
 Release binaries (v8 on) are signed with a Developer ID certificate
 (Team ID `8LZB8WN288`) and notarized by Apple. Check one with
 `codesign -dv --verbose=2 bottom_up`. `install-chassis.sh --update`

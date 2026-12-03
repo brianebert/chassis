@@ -17,7 +17,7 @@
 # the intended policy (e.g. a read-only default, with write granted
 # separately) - deliberately kept simple for now.
 #
-# Usage: ./install-chassis.sh [--headless] [port]
+# Usage: ./install-chassis.sh [--headless] [--testnet | --mainnet] [port]
 #   port - defaults to 4919 (unused locally; matches the gateway's own
 #          internal port for consistency - no actual conflict since this
 #          runs on a different machine).
@@ -50,6 +50,16 @@
 #     only with `sudo defaults write
 #     /Library/Preferences/SystemConfiguration/autodiskmount
 #     AutomountDisksWithoutUserLogin -bool true` (unencrypted volumes).
+#
+#   --testnet | --mainnet
+#     The money network for the wallet, payments and swaps: Stellar and
+#     bitcoin test networks (fake money), or mainnet (real money). Without
+#     either, the installer asks when it can (a terminal is attached) and
+#     otherwise uses testnet, as the .pkg does. Written to the job as
+#     BOTTOM_UP_STELLAR_NETWORK; bitcoin follows it. Updates never change
+#     it. To switch later, change BOTTOM_UP_STELLAR_NETWORK in the job's
+#     plist and restart the job; swaps started on the other network pause
+#     until you switch back.
 #
 #   ./install-chassis.sh --check-update
 #     Compares a combined hash of the installed binary AND the installer
@@ -396,9 +406,12 @@ esac
 
 HEADLESS=""
 PORT="4919"
+NETWORK=""
 for arg in "$@"; do
   case "$arg" in
     --headless) HEADLESS=1 ;;
+    --testnet) NETWORK=testnet ;;
+    --mainnet) NETWORK=mainnet ;;
     -*) echo "error: unknown option $arg" >&2; exit 1 ;;
     *) PORT="$arg" ;;
   esac
@@ -543,6 +556,35 @@ if [ -e "$PLIST" ] && [ -z "$ADOPT" ]; then
   exit 1
 fi
 
+# The money network, asked last so nothing above can still refuse the
+# install after the question is answered. A login agent switched to
+# headless keeps the network it had.
+if [ -z "$NETWORK" ] && [ -n "$ADOPT" ]; then
+  NETWORK="$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:BOTTOM_UP_STELLAR_NETWORK" "$PLIST" 2>/dev/null || true)"
+fi
+if [ -z "$NETWORK" ] && [ -z "$FROM_PKG" ] && { : </dev/tty; } 2>/dev/null; then
+  echo "Which money network should this chassis's wallet, payments and swaps use?"
+  echo "  testnet - Stellar testnet and bitcoin signet: free test money, for trying things out"
+  echo "  mainnet - Stellar and bitcoin mainnet: real money"
+  while [ -z "$NETWORK" ]; do
+    printf "Network [testnet/mainnet] (testnet): "
+    read -r answer </dev/tty || answer=""
+    case "$answer" in
+      ""|t|testnet) NETWORK=testnet ;;
+      m|mainnet) NETWORK=mainnet ;;
+      *) echo "  please answer testnet or mainnet" ;;
+    esac
+  done
+fi
+NETWORK="${NETWORK:-testnet}"
+if [ "$NETWORK" = mainnet ]; then
+  echo "mainnet: this chassis's wallet will hold real money. Keep only spending money in it;"
+  echo "savings belong in a hardware or other hardened wallet."
+else
+  echo "testnet: test money only."
+fi
+echo
+
 # Must land in DATA_DIR itself (read_iroh_services_key in src/main.rs reads
 # <DATA_DIR>/iroh_api_key.txt) and before the binary's first start, since
 # bind_endpoint_with_services only checks for this file once, at bind time.
@@ -633,6 +675,8 @@ exec "$bin"'
         <string>1</string>
         <key>BOTTOM_UP_APP_ORIGINS</key>
         <string>1</string>
+        <key>BOTTOM_UP_STELLAR_NETWORK</key>
+        <string>$NETWORK</string>
         <key>BOTTOM_UP_WALLET_KEY_STORE</key>
         <string>file</string>
         <key>BOTTOM_UP_VOICE</key>
@@ -657,7 +701,7 @@ PLIST_EOF
   rm -f "$DAEMON_TMP"
   sudo launchctl bootstrap system "$DAEMON_PLIST"
   echo
-  echo "started: $LABEL on port $PORT, headless (DATA_DIR=$DATA_DIR, log=$LOG_FILE)"
+  echo "started: $LABEL on port $PORT, headless, $NETWORK (DATA_DIR=$DATA_DIR, log=$LOG_FILE)"
   echo "startup and volume-wait messages: $WAIT_LOG"
   echo "check status:  sudo launchctl print system/$LABEL"
   echo "stop for real: sudo launchctl bootout system/$LABEL"
@@ -704,6 +748,8 @@ cat > "$PLIST" <<PLIST_EOF
         <string>1</string>
         <key>BOTTOM_UP_APP_ORIGINS</key>
         <string>1</string>
+        <key>BOTTOM_UP_STELLAR_NETWORK</key>
+        <string>$NETWORK</string>
     </dict>
     <key>RunAtLoad</key>
     <false/>
@@ -726,7 +772,7 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 launchctl kickstart "gui/$UID_NUM/$LABEL"
 
 echo
-echo "started: $LABEL on port $PORT (DATA_DIR=$DATA_DIR, log=$LOG_FILE)"
+echo "started: $LABEL on port $PORT, $NETWORK (DATA_DIR=$DATA_DIR, log=$LOG_FILE)"
 echo "check status:  launchctl print gui/$UID_NUM/$LABEL"
 echo "stop for real: launchctl bootout gui/$UID_NUM/$LABEL"
 echo "restart it:    launchctl kickstart -k gui/$UID_NUM/$LABEL"
