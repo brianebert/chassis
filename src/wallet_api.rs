@@ -46,7 +46,7 @@ pub(crate) async fn handle_app_wallet_request(
             json_body(serde_json::json!({
                 "available": true,
                 "wallet_origin": wallet_origin_url(&local.port),
-                "networks": ["stellar-testnet"],
+                "networks": [stellar().key],
             })),
         );
     }
@@ -202,7 +202,12 @@ pub(crate) async fn wallet_api(
     match route {
         "status" => {
             if !wallet_exists(config) {
-                return Ok(serde_json::json!({ "exists": false, "network": "stellar-testnet" }));
+                return Ok(serde_json::json!({
+                    "exists": false,
+                    "network": stellar().key,
+                    "network_label": stellar().label,
+                    "test_money": stellar().test_money,
+                }));
             }
             let account_id = wallet_account_id(&load_wallet_seed(config).await?);
             let account = stellar_account_settled(&http, &account_id, WALLET_STATUS_SETTLE).await;
@@ -218,13 +223,15 @@ pub(crate) async fn wallet_api(
                 .collect();
             Ok(serde_json::json!({
                 "exists": true,
-                "network": "stellar-testnet",
+                "network": stellar().key,
+                "network_label": stellar().label,
+                "test_money": stellar().test_money,
                 "account_id": account_id,
                 "funded": if horizon_error.is_some() { serde_json::Value::Null } else { ledger.is_some().into() },
                 "horizon_error": horizon_error,
                 "xlm_balance": ledger.and_then(xlm_balance),
                 "usdc_balance": ledger.and_then(usdc_balance),
-                "usdc_issuer": STELLAR_TESTNET.usdc_issuer,
+                "usdc_issuer": stellar().usdc_issuer,
                 "usdc_faucet": USDC_FAUCET_URL,
                 "usdc_topup": WALLET_TOPUP_USDC,
                 "connected_apps": connected,

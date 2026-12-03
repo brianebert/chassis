@@ -155,7 +155,10 @@ Useful settings, all environment variables:
 | `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` | Allow a non-loopback `BOTTOM_UP_LISTEN`. Only behind a reverse proxy or firewall: the chassis has no caller authentication. |
 | `BOTTOM_UP_ROOT_TICKET` | Ticket for the root document to join. Needed only the first time a `DATA_DIR` starts; `install-chassis.sh` has the public network's. Without it, the chassis runs on its own. |
 | `BOTTOM_UP_APP_ORIGINS=1` | Serve each app from its own `<name>.localhost` origin. Recommended for local installs. |
-| `BOTTOM_UP_BITCOIN_NETWORK` | Bitcoin test network: `signet` (default), `testnet4` or `regtest`. |
+| `BOTTOM_UP_STELLAR_NETWORK` | `testnet` (default) or `mainnet`: the Stellar network for the wallet, payments and swaps. Mainnet is real money. |
+| `BOTTOM_UP_STELLAR_HORIZON_URL` | Another Horizon server for the same network. Default: SDF's. |
+| `BOTTOM_UP_CREATE_APP_STELLAR_DESTINATION` | Where create-app sessions are paid, instead of the built-in address for the network. |
+| `BOTTOM_UP_BITCOIN_NETWORK` | `mainnet`, `signet`, `testnet4` or `regtest`. Must match the Stellar network: mainnet with mainnet, a test network with testnet. Unset, it follows Stellar: `mainnet` or `signet`. |
 | `BOTTOM_UP_BITCOIN_ESPLORA_URL` | Custom Esplora server for the bitcoin wallet. |
 | `BOTTOM_UP_BITCOIN_RPC_URL`, `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A bitcoind JSON-RPC endpoint and its `user:password` file. Required for regtest and swaps. |
 | `BOTTOM_UP_BITCOIN_RPC_PEER`, `BOTTOM_UP_BITCOIN_RPC_SERVE` | Use another chassis's bitcoind over iroh, or serve this one's to other chassis. See [SWAPS.md](SWAPS.md#bitcoind-over-iroh). |

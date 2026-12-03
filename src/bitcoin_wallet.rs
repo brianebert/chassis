@@ -1,12 +1,13 @@
 use super::*;
 
 // ---------------------------------------------------------------------
-// Bitcoin in the chassis wallet (on-chain, test networks only)
+// Bitcoin in the chassis wallet (on-chain)
 // ---------------------------------------------------------------------
 //
 // The same wallet seed the Stellar account comes from (src/wallet.rs: a
 // BIP-39 seed, sealed on disk) also gives a standard BIP-86 Taproot wallet:
-// m/86'/1'/0'/0/* to receive, m/86'/1'/0'/1/* for change. Any BIP-86 wallet
+// m/86'/c'/0'/0/* to receive, m/86'/c'/0'/1/* for change, where the coin
+// type c is 0 on mainnet and 1 on the test networks. Any BIP-86 wallet
 // (Sparrow, for one) shows the same addresses from the same words and
 // passphrase, so the recovery words still cover everything.
 //
@@ -21,8 +22,10 @@ use super::*;
 // The wallet held in memory has only public keys. Signing derives the
 // private keys from the seed for that one transaction and drops them.
 //
-// Test networks only, like the Stellar side: signet (default), testnet4 or
-// regtest via BOTTOM_UP_BITCOIN_NETWORK. Mainnet is a separate decision.
+// BOTTOM_UP_BITCOIN_NETWORK picks mainnet, signet, testnet4 or regtest. It
+// must match the Stellar network (src/stellar_network.rs): mainnet with
+// mainnet, a test network with testnet. Left unset, it follows Stellar:
+// mainnet on a mainnet chassis, signet otherwise.
 
 use std::str::FromStr;
 
@@ -58,8 +61,24 @@ pub(crate) struct BitcoinNetwork {
     /// pointing at the wrong daemon.
     rpc_chain: &'static str,
     pub(crate) explorer_tx: &'static str,
+    /// Empty where coins aren't free.
     pub(crate) faucet: &'static str,
+    /// BIP-44 coin type in derivation paths: 0 on mainnet, 1 on the test
+    /// networks.
+    pub(crate) coin_type: u32,
+    pub(crate) test_money: bool,
 }
+
+const MAINNET: BitcoinNetwork = BitcoinNetwork {
+    network: Network::Bitcoin,
+    name: "mainnet",
+    esplora: "https://blockstream.info/api",
+    rpc_chain: "main",
+    explorer_tx: "https://mempool.space/tx/",
+    faucet: "",
+    coin_type: 0,
+    test_money: false,
+};
 
 const SIGNET: BitcoinNetwork = BitcoinNetwork {
     network: Network::Signet,
@@ -70,6 +89,8 @@ const SIGNET: BitcoinNetwork = BitcoinNetwork {
     rpc_chain: "signet",
     explorer_tx: "https://blockstream.info/signet/tx/",
     faucet: "https://signetfaucet.com/",
+    coin_type: 1,
+    test_money: true,
 };
 const TESTNET4: BitcoinNetwork = BitcoinNetwork {
     network: Network::Testnet4,
@@ -78,6 +99,8 @@ const TESTNET4: BitcoinNetwork = BitcoinNetwork {
     rpc_chain: "testnet4",
     explorer_tx: "https://mempool.space/testnet4/tx/",
     faucet: "https://mempool.space/testnet4/faucet",
+    coin_type: 1,
+    test_money: true,
 };
 const REGTEST: BitcoinNetwork = BitcoinNetwork {
     network: Network::Regtest,
@@ -86,15 +109,33 @@ const REGTEST: BitcoinNetwork = BitcoinNetwork {
     rpc_chain: "regtest",
     explorer_tx: "",
     faucet: "",
+    coin_type: 1,
+    test_money: true,
 };
 
 pub(crate) fn bitcoin_network() -> Result<BitcoinNetwork> {
-    match std::env::var(BITCOIN_NETWORK_ENV).ok().as_deref().map(str::trim) {
-        None | Some("") | Some("signet") => Ok(SIGNET),
-        Some("testnet4") => Ok(TESTNET4),
-        Some("regtest") => Ok(REGTEST),
-        Some(other) => anyhow::bail!("{BITCOIN_NETWORK_ENV}={other:?}: this chassis supports signet, testnet4 or regtest (test money only)"),
+    bitcoin_network_for(std::env::var(BITCOIN_NETWORK_ENV).ok().as_deref(), stellar())
+}
+
+/// The bitcoin network for a BOTTOM_UP_BITCOIN_NETWORK value, which must
+/// agree with the Stellar network about whether money is real.
+fn bitcoin_network_for(value: Option<&str>, stellar: &StellarNetworkConfig) -> Result<BitcoinNetwork> {
+    let net = match value.map(str::trim) {
+        None | Some("") => if stellar.test_money { SIGNET } else { MAINNET },
+        Some("mainnet") => MAINNET,
+        Some("signet") => SIGNET,
+        Some("testnet4") => TESTNET4,
+        Some("regtest") => REGTEST,
+        Some(other) => anyhow::bail!("{BITCOIN_NETWORK_ENV}={other:?}: use mainnet, signet, testnet4 or regtest"),
+    };
+    if net.test_money != stellar.test_money {
+        anyhow::bail!(
+            "{BITCOIN_NETWORK_ENV} is {} but {STELLAR_NETWORK_ENV} is {}: use mainnet for both, or test networks for both",
+            net.name,
+            stellar.name
+        );
     }
+    Ok(net)
 }
 
 fn esplora_url(net: &BitcoinNetwork) -> String {
@@ -168,7 +209,7 @@ fn descriptors_with_keys(
     let secp = Secp256k1::new();
     let master = Xpriv::new_master(net.network, seed).context("deriving the bitcoin master key")?;
     let describe = |branch: u32| {
-        format!("tr({master}/86'/1'/0'/{branch}/*)")
+        format!("tr({master}/86'/{}'/0'/{branch}/*)", net.coin_type)
             .into_wallet_descriptor(&secp, net.network.into())
             .map_err(|error| anyhow::anyhow!("bitcoin descriptor: {error}"))
     };
@@ -409,6 +450,7 @@ pub(crate) async fn bitcoin_status(seed: &wallet::Seed) -> Result<serde_json::Va
         "recent": recent,
         "explorer_tx": net.explorer_tx,
         "faucet": net.faucet,
+        "test_money": net.test_money,
     }))
 }
 
@@ -498,16 +540,26 @@ mod tests {
 
     // BIP-86's own test vector: this mnemonic, no passphrase, mainnet coin
     // type, gives bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr
-    // at m/86'/0'/0'/0/0. Checked here with the mainnet path, which this
-    // module never uses for money, to prove the derivation is the standard one.
+    // at m/86'/0'/0'/0/0. Checked through the wallet's own descriptors on
+    // mainnet, so a mainnet wallet shows the same addresses as Sparrow.
     #[test]
     fn bip86_test_vector() {
         let seed = abandon_about_seed();
-        let secp = Secp256k1::new();
-        let master = Xpriv::new_master(Network::Bitcoin, &seed).unwrap();
-        let (descriptor, _) = format!("tr({master}/86'/0'/0'/0/*)").into_wallet_descriptor(&secp, Network::Bitcoin.into()).unwrap();
-        let address = descriptor.at_derivation_index(0).unwrap().address(Network::Bitcoin).unwrap();
+        let [(receive, _), _] = descriptors_with_keys(&seed, &MAINNET).unwrap();
+        let address = receive.at_derivation_index(0).unwrap().address(Network::Bitcoin).unwrap();
         assert_eq!(address.to_string(), "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr");
+    }
+
+    #[test]
+    fn bitcoin_network_must_match_stellar() {
+        let pick = |value, stellar| bitcoin_network_for(value, stellar).map(|net| net.name);
+        assert_eq!(pick(None, &STELLAR_TESTNET).unwrap(), "signet");
+        assert_eq!(pick(None, &STELLAR_MAINNET).unwrap(), "mainnet");
+        assert_eq!(pick(Some("regtest"), &STELLAR_TESTNET).unwrap(), "regtest");
+        assert_eq!(pick(Some("mainnet"), &STELLAR_MAINNET).unwrap(), "mainnet");
+        assert!(pick(Some("mainnet"), &STELLAR_TESTNET).is_err());
+        assert!(pick(Some("signet"), &STELLAR_MAINNET).is_err());
+        assert!(pick(Some("bitcoin"), &STELLAR_MAINNET).is_err());
     }
 
     #[test]

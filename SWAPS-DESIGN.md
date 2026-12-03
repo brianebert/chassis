@@ -119,7 +119,8 @@ OP_CHECKSIG
 ```
 
 - **Keys.** Each swap uses its own ECDSA key on each side, `swap_key`,
-  derived from the wallet's seed at `m/7700'/1'/<index>'`. The index is the
+  derived from the wallet's seed at `m/7700'/<coin>'/<index>'`, where
+  `<coin>` is 0 on mainnet and 1 on the test networks. The index is the
   first 31 bits of `sha256("chassis-swap:<swap id>")`. So the recovery words
   plus the swap id are always enough to re-derive it.
 - **Time.** `refund_after` is an absolute Unix time, checked against the

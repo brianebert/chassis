@@ -2,7 +2,9 @@
 
 The chassis wallet holds bitcoin as well as Stellar USDC, and two chassis
 can swap one for the other directly, over iroh, with no exchange in
-between. Bitcoin and Stellar both use test networks only. For the wallet itself (its
+between. Both sides use test networks by default; with
+`BOTTOM_UP_STELLAR_NETWORK=mainnet` both use mainnet, with real money.
+For the wallet itself (its
 words, where its key is stored, paying apps) see
 [PAYMENTS.md](PAYMENTS.md#the-chassis-wallet).
 
@@ -28,8 +30,18 @@ How swaps are implemented, for anyone changing the code, is in
   shows the same addresses from the same words, so the words still cover
   everything. The wallet in memory holds only public keys; signing derives
   the private key for one transaction and drops it.
-- **Networks:** signet (the default), testnet4 or regtest, chosen with
-  `BOTTOM_UP_BITCOIN_NETWORK`. No mainnet.
+- **Networks:** mainnet, signet, testnet4 or regtest, chosen with
+  `BOTTOM_UP_BITCOIN_NETWORK`. It must match the Stellar network: mainnet
+  with mainnet, a test network with Stellar testnet; chassis refuses a
+  mix. Unset, it follows Stellar: mainnet on a mainnet chassis, otherwise
+  signet. Mainnet derives at `m/86'/0'/…` (coin type 0), the test
+  networks at `m/86'/1'/…`, as other BIP-86 wallets do.
+- **Swaps on mainnet** need a mainnet bitcoind, here or over iroh, like
+  any network but signet and testnet4's Esplora. Swap messages carry the
+  bitcoin network, so a mainnet chassis never swaps with a test one.
+- **Changing networks:** change the settings and restart. Swaps started
+  on the other network pause, with a note saying so, and resume when the
+  chassis runs on their network again; nothing is lost either way.
 - **How it sees the chain:** through an Esplora server (Blockstream's for
   signet, mempool.space's for testnet4), through your own bitcoind when
   `BOTTOM_UP_BITCOIN_RPC_URL` is set, or through another chassis's bitcoind
@@ -49,7 +61,7 @@ How swaps are implemented, for anyone changing the code, is in
 
 | Variable | Meaning |
 |---|---|
-| `BOTTOM_UP_BITCOIN_NETWORK` | `signet` (default), `testnet4` or `regtest` |
+| `BOTTOM_UP_BITCOIN_NETWORK` | `mainnet`, `signet`, `testnet4` or `regtest`; unset, `mainnet` on a mainnet chassis and `signet` otherwise |
 | `BOTTOM_UP_BITCOIN_ESPLORA_URL` | Your own Esplora server instead of the public one |
 | `BOTTOM_UP_BITCOIN_RPC_URL` | A bitcoind's JSON-RPC URL, e.g. `http://127.0.0.1:18443` (regtest's default port). Used instead of Esplora when set. Regtest needs it; swaps need either this or `BOTTOM_UP_BITCOIN_RPC_PEER` |
 | `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A file holding `user:password` for that bitcoind. bitcoind's own `.cookie` file works as is. The credential never goes in a plist or a command line |
@@ -309,7 +321,9 @@ isn't taken; it just lapses. Requests not quoted within 15 minutes expire.
 - **Tested on regtest and Stellar testnet only.** All four outcomes were
   run live: a completed swap, a bitcoin refund, a USDC reclaim, and the
   escrow closing after a completed swap. Signet and testnet4 should work
-  with a bitcoind for them, but haven't been tried.
+  with a bitcoind for them, but haven't been tried. Mainnet uses the same
+  code with mainnet's passphrase, USDC issuer and coin type; try it first
+  with small amounts.
 
 ## Routes
 

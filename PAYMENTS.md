@@ -39,20 +39,24 @@ different, separately identified app, not an impersonation.
 
 ## Paying from an external wallet
 
-Payments are USDC on Stellar testnet only. Without the chassis wallet,
+Payments are USDC on the chassis's Stellar network: testnet by default,
+or mainnet with `BOTTOM_UP_STELLAR_NETWORK=mainnet`, where the money is
+real. Without the chassis wallet,
 the payer's page pays with the payer's own Stellar wallet (Freighter, or
 any wallet that can sign without submitting) and hands chassis the
-signed transaction. `GET /payment/networks` gives the USDC issuer and
-the Horizon URL. The price and destination come from
+signed transaction. `GET /payment/networks` gives the network, the
+passphrase to sign for, the USDC issuer and the Horizon URL; a
+transaction signed for the other network fails. The price and destination come from
 `pricing/<item-id>`, which the page can read like any doc entry.
 
 (EVM testnets were supported until they were dropped: an EVM wallet
 submits the transaction itself, so the only proof chassis could get was
 a public transaction hash, which anyone could redeem.)
 
-**Stellar (testnet).** Build a transaction from the payer's account
-with a `payment` (or `path_payment_strict_receive`) of at least the
-price in USDC (Circle's testnet issuer) to `destination.stellar`. Have
+**Stellar.** Build a transaction from the payer's account, for the
+network `/payment/networks` names, with a `payment` (or
+`path_payment_strict_receive`) of at least the price in USDC (Circle's
+issuer on that network) to `destination.stellar`. Have
 the wallet sign it but **don't submit it**, then:
 
 ```js
@@ -72,7 +76,7 @@ copy of the price has drifted from `pricing/<item-id>` gets a clear
 error instead of a confusing underpayment.
 
 It returns a receipt:
-`{verified: true, chain: "stellar", network: "stellar-testnet", destination, asset: "USDC", amount_usd, tx_hash, receipt, receipt_message, receipt_signer}`.
+`{verified: true, chain: "stellar", network: "stellar-testnet" or "stellar-mainnet", destination, asset: "USDC", amount_usd, tx_hash, receipt, receipt_message, receipt_signer}`.
 `receipt` is a hex ed25519 signature over `receipt_message`
 (`payment-receipt|stellar:<tx_hash>|<unix nanos>`) by `receipt_signer`,
 the chassis's endpoint id, which is its ed25519 public key. Anyone can check
@@ -114,11 +118,17 @@ as `payment/verify/stellar`, so the receipt is identical.
 - **How it pays:** from its own USDC when that covers the price,
   otherwise with XLM converted on Stellar's exchange, so the destination
   receives exactly the priced USDC either way.
-- **USDC:** every new wallet is funded by Friendbot and trusts Circle's
-  testnet USDC (`GBBD47IF…LLFLA5`). The wallet page's "Get 10 test USDC"
-  button swaps the wallet's own XLM for 10 USDC on the exchange, asking
-  Friendbot for more XLM first when it runs low. It also links
-  [Circle's faucet](https://faucet.circle.com/), which needs a captcha.
+- **Funding on testnet:** every new wallet is funded by Friendbot and
+  trusts Circle's testnet USDC (`GBBD47IF…LLFLA5`). The wallet page's
+  "Get 10 test USDC" button swaps the wallet's own XLM for 10 USDC on the
+  exchange, asking Friendbot for more XLM first when it runs low. It also
+  links [Circle's faucet](https://faucet.circle.com/), which needs a
+  captcha.
+- **Funding on mainnet:** there's no Friendbot and no top-up. The owner
+  opens the account by sending it at least 2 XLM from another wallet or
+  an exchange, then "Add USDC" adds the trustline for Circle's USDC
+  (`GA5ZSEJY…K4KZVN`) and USDC can be sent to it. A mainnet wallet is a
+  hot wallet: keep only spending money in it.
 - **Keys:** a 24-word BIP-39 phrase plus an optional BIP-39 passphrase,
   on SEP-0005's path, so the same words and passphrase open the same
   account in Freighter.
@@ -129,8 +139,8 @@ as `payment/verify/stellar`, so the receipt is identical.
 
 `payment-widget.js` already does all of this and offers the wallet first
 when available. `/create-app` offers it first too, through
-`/create-app/pay/wallet`. The wallet is Stellar testnet only, and never
-active behind a reverse proxy.
+`/create-app/pay/wallet`. The wallet uses the chassis's Stellar network,
+and is never active behind a reverse proxy.
 
 ## Routes
 
@@ -138,10 +148,10 @@ On the chassis's bare origin:
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET/HEAD | `/payment/networks` | The network payments use (Stellar testnet), with its USDC issuer and Horizon URL (also answers on app origins) |
+| GET/HEAD | `/payment/networks` | The network payments use (`stellar-testnet` or `stellar-mainnet`), with its passphrase, USDC issuer and Horizon URL (also answers on app origins) |
 | GET/HEAD | `/create-app/payment-options` | `{price_usd, networks, chassis_wallet}`: how a [create-app](API.md#create-app) session can be paid for |
 | POST | `/create-app/pay/stellar` | Body `{xdr}`, as `payment/verify/stellar` but paying for a session. Starts the session at once and stops it if the payment fails. Returns `{session_id}` |
-| POST | `/create-app/pay/wallet` | Ask the chassis wallet to pay for one `/create-app` session ($1 USDC, Stellar testnet). Bare loopback origin only, and its `Origin` must be that origin. Returns `{request_id, approve_url}` |
+| POST | `/create-app/pay/wallet` | Ask the chassis wallet to pay for one `/create-app` session ($1 USDC, on the chassis's network, to its built-in address unless `BOTTOM_UP_CREATE_APP_STELLAR_DESTINATION` names another). Bare loopback origin only, and its `Origin` must be that origin. Returns `{request_id, approve_url}` |
 | POST | `/create-app/pay/wallet/<id>` | That request's state, as `wallet/requests/<id>`; once `paid`, also `session_id`. The first poll that sees it paid starts the sandbox, so one payment starts one session |
 
 Namespace-scoped, mounted like the routes in

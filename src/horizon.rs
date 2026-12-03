@@ -34,7 +34,7 @@ pub(crate) async fn stellar_account_settled(
 
 pub(crate) async fn stellar_account_once(http: &reqwest::Client, account_id: &str) -> Result<Option<serde_json::Value>> {
     let response = http
-        .get(format!("{}/accounts/{account_id}", STELLAR_TESTNET.horizon_base))
+        .get(format!("{}/accounts/{account_id}", horizon_base()))
         .send()
         .await
         .context("loading the wallet account from Horizon")?;
@@ -59,13 +59,13 @@ pub(crate) fn xlm_balance(account: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `None`: the account has no trustline to Circle's testnet USDC, so it
+/// `None`: the account has no trustline to Circle's USDC, so it
 /// can't hold any.
 pub(crate) fn usdc_balance(account: &serde_json::Value) -> Option<String> {
     account["balances"]
         .as_array()?
         .iter()
-        .find(|b| b["asset_code"] == "USDC" && b["asset_issuer"] == STELLAR_TESTNET.usdc_issuer)?["balance"]
+        .find(|b| b["asset_code"] == "USDC" && b["asset_issuer"] == stellar().usdc_issuer)?["balance"]
         .as_str()
         .map(str::to_string)
 }
@@ -73,7 +73,7 @@ pub(crate) fn usdc_balance(account: &serde_json::Value) -> Option<String> {
 pub(crate) fn wallet_usdc_asset() -> wallet::StellarAsset {
     wallet::StellarAsset::Credit4 {
         code: "USDC".to_string(),
-        issuer: STELLAR_TESTNET.usdc_issuer.to_string(),
+        issuer: stellar().usdc_issuer.to_string(),
     }
 }
 
@@ -82,6 +82,12 @@ pub(crate) fn wallet_usdc_asset() -> wallet::StellarAsset {
 pub(crate) async fn fund_wallet_if_new(http: &reqwest::Client, account_id: &str) -> Result<()> {
     if stellar_account(http, account_id).await?.is_some() {
         return Ok(());
+    }
+    if !stellar().test_money {
+        anyhow::bail!(
+            "{account_id} doesn't exist on {} yet: send it at least 2 XLM from another wallet or an exchange to open it",
+            stellar().label
+        );
     }
     call_friendbot(http, account_id).await?;
     stellar_account_settled(http, account_id, WALLET_ACCOUNT_SETTLE)
@@ -93,6 +99,7 @@ pub(crate) async fn fund_wallet_if_new(http: &reqwest::Client, account_id: &str)
 /// Testnet only: 10,000 XLM from Friendbot - creating the account if it
 /// doesn't exist yet, or as a plain payment if it does.
 pub(crate) async fn call_friendbot(http: &reqwest::Client, account_id: &str) -> Result<()> {
+    require_test_money("Friendbot")?;
     let response = http
         .get(format!("{FRIENDBOT_URL}{account_id}"))
         .timeout(FRIENDBOT_TIMEOUT)
@@ -141,12 +148,12 @@ impl WalletAccount {
             memo_text: None,
             operation,
         }
-        .sign_to_envelope_base64(&self.secret, wallet::STELLAR_TESTNET_PASSPHRASE)
+        .sign_to_envelope_base64(&self.secret, stellar().passphrase)
     }
 }
 
-/// Adds the trustline that lets the wallet hold Circle's testnet USDC (and
-/// so receive it from Circle's faucet). True if it was just added, false if
+/// Adds the trustline that lets the wallet hold Circle's USDC (and, on
+/// testnet, receive it from Circle's faucet). True if it was just added, false if
 /// the account already had it.
 pub(crate) async fn ensure_usdc_trustline(http: &reqwest::Client, seed: &wallet::Seed) -> Result<bool> {
     let _guard = wallet_lock().lock().await;
@@ -159,7 +166,7 @@ pub(crate) async fn ensure_usdc_trustline(http: &reqwest::Client, seed: &wallet:
         limit_stroops: i64::MAX,
     })?;
     let hash = submit_stellar_transaction(http, &xdr).await?;
-    println!("chassis wallet {} now trusts USDC ({}): {hash}", account.account_id, STELLAR_TESTNET.usdc_issuer);
+    println!("chassis wallet {} now trusts USDC ({}): {hash}", account.account_id, stellar().usdc_issuer);
     Ok(true)
 }
 
@@ -191,6 +198,7 @@ pub(crate) async fn prepare_wallet_account(http: &reqwest::Client, seed: &wallet
 /// payment to itself), asking Friendbot for more XLM first if it's running
 /// low.
 pub(crate) async fn top_up_usdc(http: &reqwest::Client, seed: &wallet::Seed, amount_usd: f64) -> Result<String> {
+    require_test_money("The test USDC top-up")?;
     let _guard = wallet_lock().lock().await;
     let quote = quote_xlm_for_usdc(http, amount_usd).await?;
     let send_max = quote * WALLET_SLIPPAGE;
@@ -217,12 +225,12 @@ pub(crate) async fn top_up_usdc(http: &reqwest::Client, seed: &wallet::Seed, amo
 pub(crate) async fn quote_xlm_for_usdc(http: &reqwest::Client, amount_usd: f64) -> Result<f64> {
     let amount = format!("{:.7}", wallet::to_stroops(amount_usd)? as f64 / 10_000_000.0);
     let paths: serde_json::Value = http
-        .get(format!("{}/paths/strict-receive", STELLAR_TESTNET.horizon_base))
+        .get(format!("{}/paths/strict-receive", horizon_base()))
         .query(&[
             ("source_assets", "native"),
             ("destination_asset_type", "credit_alphanum4"),
             ("destination_asset_code", "USDC"),
-            ("destination_asset_issuer", STELLAR_TESTNET.usdc_issuer),
+            ("destination_asset_issuer", stellar().usdc_issuer),
             ("destination_amount", amount.as_str()),
         ])
         .send()
@@ -289,7 +297,7 @@ pub(crate) async fn pay_from_wallet(
     let hash = verify_stellar_payment(
         &request.destination,
         "USDC",
-        STELLAR_TESTNET.usdc_issuer,
+        stellar().usdc_issuer,
         request.amount_usd,
         &xdr,
     )

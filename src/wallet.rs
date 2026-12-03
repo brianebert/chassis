@@ -26,6 +26,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha512};
 
 pub const STELLAR_TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
+pub const STELLAR_MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
 const HARDENED: u32 = 0x8000_0000;
 
 /// The 64-byte BIP-39 seed - everything chassis stores about a wallet.

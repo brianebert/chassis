@@ -47,7 +47,7 @@ pub(crate) const SWAP_ALPN: &[u8] = b"chassis/swap/1";
 pub(crate) const SWAP_WINDOW_ENV: &str = "BOTTOM_UP_SWAP_WINDOW_SECS";
 const SWAP_WINDOW_DEFAULT: u64 = 6 * 3600;
 const SWAP_WINDOW_MIN: u64 = 300;
-/// The shortest window either side accepts on signet and testnet4. Bitcoin
+/// The shortest window either side accepts on mainnet, signet and testnet4. Bitcoin
 /// judges the refund's time lock by median time past, which runs about an
 /// hour behind the clock with 10-minute blocks, so the taker's refund
 /// becomes valid about an hour after `refund_after`. A maker running
@@ -1294,11 +1294,25 @@ async fn step_swaps(config: &'static WalletConfig, active: &[String]) {
             return;
         }
     };
+    let current_network = current_network_name();
     for id in active {
         let _guard = swaps_lock().lock().await;
         let Ok(mut swap) = load_swap(config, id) else { continue };
         let before = serde_json::to_string(&swap).unwrap_or_default();
-        if let Err(error) = step(&seed, &mut swap).await {
+        // A swap started on another network (the chassis's networks were
+        // changed since) is left alone: every chain lookup would be on the
+        // wrong network, where its escrow and lock don't exist. It resumes
+        // when the chassis runs on its network again.
+        let result = if swap.btc_network != current_network {
+            Err(anyhow::anyhow!(
+                "paused: this swap is on bitcoin {}, and this chassis now runs on {}. Switch back to finish it",
+                swap.btc_network,
+                if current_network.is_empty() { "no bitcoin network" } else { current_network.as_str() }
+            ))
+        } else {
+            step(&seed, &mut swap).await
+        };
+        if let Err(error) = result {
             let message = format!("{error:#}");
             if swap.note != message {
                 eprintln!("chassis swap {id}: {message}");

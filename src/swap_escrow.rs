@@ -128,7 +128,7 @@ pub(crate) async fn create_escrow(
     hash: [u8; 32],
     reclaim_after: u64,
 ) -> Result<EscrowOffer> {
-    let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
+    let passphrase = stellar().passphrase;
     let taker_public = wallet::decode_stellar_account_id(taker_account)?;
     let _guard = wallet_lock().lock().await;
     let maker = WalletAccount::load(http, seed).await?;
@@ -258,7 +258,7 @@ async fn check_sealed_escrow(
     usdc_stroops: i64,
     hash: [u8; 32],
 ) -> Result<()> {
-    let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
+    let passphrase = stellar().passphrase;
     let taker_public = wallet::decode_stellar_account_id(taker_account)?;
     let reclaim = StellarMultiTx::decode_envelope_base64(&offer.reclaim_tx).context("reclaim transaction")?;
     let close = StellarMultiTx::decode_envelope_base64(&offer.close_tx).context("close transaction")?;
@@ -309,7 +309,7 @@ pub(crate) async fn redeem_escrow(http: &reqwest::Client, seed: &wallet::Seed, o
     let buyer = StellarMultiTx::decode_envelope_base64(&offer.buyer_tx)?;
     let secret = wallet::stellar_secret(seed, 0);
     let xdr = buyer.envelope_base64(
-        wallet::STELLAR_TESTNET_PASSPHRASE,
+        stellar().passphrase,
         &[StellarSignature::Ed25519(&secret), StellarSignature::HashXPreimage(preimage)],
     )?;
     submit_stellar_transaction(http, &xdr).await
@@ -324,7 +324,7 @@ pub(crate) async fn redeem_escrow(http: &reqwest::Client, seed: &wallet::Seed, o
 pub(crate) fn taker_claim_signature(seed: &wallet::Seed, offer: &EscrowOffer) -> Result<String> {
     let buyer = StellarMultiTx::decode_envelope_base64(&offer.buyer_tx)?;
     let secret = wallet::stellar_secret(seed, 0);
-    Ok(hex::encode(buyer.ed25519_signature(wallet::STELLAR_TESTNET_PASSPHRASE, &secret)?))
+    Ok(hex::encode(buyer.ed25519_signature(stellar().passphrase, &secret)?))
 }
 
 /// Maker side: whether `signature_hex` is the taker's signature over the
@@ -337,7 +337,7 @@ pub(crate) fn claim_signature_valid(offer: &EscrowOffer, taker_account: &str, si
     ) else {
         return false;
     };
-    buyer.ed25519_signature_valid(wallet::STELLAR_TESTNET_PASSPHRASE, &public, &signature)
+    buyer.ed25519_signature_valid(stellar().passphrase, &public, &signature)
 }
 
 /// Maker side: submits the buyer transaction for the taker, with the
@@ -354,7 +354,7 @@ pub(crate) async fn claim_for_taker(
     let public = wallet::decode_stellar_account_id(taker_account)?;
     let signature: [u8; 64] = hex::decode(signature_hex)?.try_into().map_err(|_| anyhow::anyhow!("the taker's claim signature isn't 64 bytes"))?;
     let xdr = buyer.envelope_base64(
-        wallet::STELLAR_TESTNET_PASSPHRASE,
+        stellar().passphrase,
         &[StellarSignature::Ed25519Made { public: &public, signature: &signature }, StellarSignature::HashXPreimage(preimage)],
     )?;
     submit_stellar_transaction(http, &xdr).await
@@ -381,7 +381,7 @@ pub(crate) enum EscrowOutcome {
 /// (signatures aren't part of a Stellar transaction hash), so this answers
 /// even after the escrow account is gone.
 pub(crate) async fn escrow_outcome(http: &reqwest::Client, offer: &EscrowOffer) -> Result<EscrowOutcome> {
-    let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
+    let passphrase = stellar().passphrase;
     let buyer = hex::encode(StellarMultiTx::decode_envelope_base64(&offer.buyer_tx)?.hash(passphrase)?);
     let reclaim = hex::encode(StellarMultiTx::decode_envelope_base64(&offer.reclaim_tx)?.hash(passphrase)?);
     if stellar_transaction_succeeded(http, &buyer).await? {
@@ -395,7 +395,7 @@ pub(crate) async fn escrow_outcome(http: &reqwest::Client, offer: &EscrowOffer) 
 
 async fn stellar_transaction_succeeded(http: &reqwest::Client, hash: &str) -> Result<bool> {
     let response = http
-        .get(format!("{}/transactions/{hash}", STELLAR_TESTNET.horizon_base))
+        .get(format!("{}/transactions/{hash}", horizon_base()))
         .send()
         .await
         .context("looking up an escrow transaction on Horizon")?;
@@ -494,7 +494,7 @@ fn quote_transactions(
     min_seq: i64,
     offer_seq: i64,
 ) -> Result<QuoteTransactions> {
-    let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
+    let passphrase = stellar().passphrase;
     let usdc = wallet_usdc_asset();
     let maker_account = wallet::stellar_account_id(&maker);
     let taker_account = wallet::stellar_account_id(&taker);
@@ -568,7 +568,7 @@ pub(crate) fn stellar_failure(error: &anyhow::Error) -> String {
 
 async fn latest_ledger(http: &reqwest::Client) -> Result<i64> {
     let ledgers: serde_json::Value = http
-        .get(format!("{}/ledgers?order=desc&limit=1", STELLAR_TESTNET.horizon_base))
+        .get(format!("{}/ledgers?order=desc&limit=1", horizon_base()))
         .send()
         .await
         .context("asking Horizon for the latest ledger")?
@@ -590,7 +590,7 @@ pub(crate) async fn make_quote(
     hash: [u8; 32],
     window: u64,
 ) -> Result<(EscrowOffer, QuoteInfo)> {
-    let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
+    let passphrase = stellar().passphrase;
     let taker_public = wallet::decode_stellar_account_id(taker_account)?;
     let escrow_fee_xlm = ESCROW_FEE_XLM_STROOPS;
     if escrow_fee_xlm < maker_network_fees() {
@@ -654,7 +654,7 @@ pub(crate) fn check_quote(
     window: u64,
     now: u64,
 ) -> Result<()> {
-    let passphrase = wallet::STELLAR_TESTNET_PASSPHRASE;
+    let passphrase = stellar().passphrase;
     let maker = wallet::decode_stellar_account_id(maker_account)?;
     let taker = wallet::decode_stellar_account_id(taker_account)?;
     let escrow = wallet::decode_stellar_account_id(&offer.account)?;
@@ -704,7 +704,7 @@ pub(crate) async fn submit_quote(http: &reqwest::Client, seed: &wallet::Seed, of
     let escrow_sig: [u8; 64] = hex::decode(&info.escrow_signature)?.try_into().map_err(|_| anyhow::anyhow!("bad escrow signature"))?;
     let secret = wallet::stellar_secret(seed, 0);
     let xdr = creation.envelope_base64(
-        wallet::STELLAR_TESTNET_PASSPHRASE,
+        stellar().passphrase,
         &[
             StellarSignature::Ed25519Made { public: &maker, signature: &maker_sig },
             StellarSignature::Ed25519Made { public: &escrow, signature: &escrow_sig },

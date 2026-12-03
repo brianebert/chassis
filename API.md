@@ -217,7 +217,8 @@ a fresh [Tenki](https://tenki.cloud) cloud sandbox from a prebuilt
 template (the template and its agent harness are built separately, not
 in this repository). The agent works in the sandbox, shows a live
 preview, and on request imports the finished site into this chassis as a
-new document. A session costs $1 in testnet USDC. With an external Stellar
+new document. A session costs $1 in USDC on the chassis's Stellar network
+(testnet by default; see [PAYMENTS.md](PAYMENTS.md)). With an external Stellar
 wallet, the sandbox starts while chassis verifies the signed payment in the
 background and is stopped if verification fails. With the chassis wallet,
 payment is verified before the sandbox starts. A session stops at its token

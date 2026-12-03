@@ -31,18 +31,30 @@ use super::*;
 
 pub(crate) const CREATE_APP_PRICE_USD_WHOLE: u64 = 1;
 
-pub(crate) struct StellarNetworkConfig {
-    pub(crate) horizon_base: &'static str,
-    pub(crate) usdc_issuer: &'static str,
-}
-
-pub(crate) const STELLAR_TESTNET: StellarNetworkConfig = StellarNetworkConfig {
-    horizon_base: "https://horizon-testnet.stellar.org",
-    usdc_issuer: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
-};
-// Where to be paid. Deliberately a plain constant, not a secrets file -
-// these are public receiving addresses, not credentials.
+// Where create-app sessions are paid, per network. Deliberately plain
+// constants, not a secrets file - public receiving addresses, not
+// credentials. The testnet one has no mainnet account, hence two.
+// CREATE_APP_STELLAR_DESTINATION_ENV overrides either.
 pub(crate) const STELLAR_PAYMENT_DESTINATION: &str = "GCLYEKS37OTHS3LIOZOUR2SNQBZVFBP6UEAEKTX6VWD6FVIQK6YZSLV3";
+// Checked live 2026-12-03: exists on mainnet and trusts Circle's USDC.
+pub(crate) const STELLAR_MAINNET_PAYMENT_DESTINATION: &str = "GD5U3GDC7B4FSLKOSLZ5QAOTPYBSTZIQOPN7DK6X4QUKHCCILBHNDZ5J";
+pub(crate) const CREATE_APP_STELLAR_DESTINATION_ENV: &str = "BOTTOM_UP_CREATE_APP_STELLAR_DESTINATION";
+
+/// Where this chassis's create-app sessions are paid, on its network.
+pub(crate) fn create_app_destination() -> Result<&'static str> {
+    static DESTINATION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let configured = DESTINATION.get_or_init(|| {
+        std::env::var(CREATE_APP_STELLAR_DESTINATION_ENV)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    });
+    Ok(match configured {
+        Some(destination) => destination.as_str(),
+        None if stellar().test_money => STELLAR_PAYMENT_DESTINATION,
+        None => STELLAR_MAINNET_PAYMENT_DESTINATION,
+    })
+}
 
 #[derive(Serialize)]
 pub(crate) struct PaymentNetworkOption {
@@ -53,6 +65,9 @@ pub(crate) struct PaymentNetworkOption {
     // a secret, so safe to hand out here. The client needs it to build the
     // payment itself.
     pub(crate) destination: &'static str,
+    /// What the client signs for (Freighter's networkPassphrase).
+    pub(crate) passphrase: &'static str,
+    pub(crate) horizon_base: &'static str,
     pub(crate) usdc_issuer: &'static str,
     pub(crate) tokens: &'static [&'static str],
 }
@@ -67,11 +82,13 @@ pub(crate) struct PaymentOptionsResponse {
 
 pub(crate) fn handle_payment_options(chassis_wallet: bool) -> Result<Vec<u8>> {
     let networks = vec![PaymentNetworkOption {
-        key: "stellar-testnet",
+        key: stellar().key,
         chain: "stellar",
-        label: "Stellar Testnet",
-        destination: STELLAR_PAYMENT_DESTINATION,
-        usdc_issuer: STELLAR_TESTNET.usdc_issuer,
+        label: stellar().label,
+        destination: create_app_destination()?,
+        passphrase: stellar().passphrase,
+        horizon_base: horizon_base(),
+        usdc_issuer: stellar().usdc_issuer,
         tokens: &["USDC"],
     }];
     serde_json::to_vec(&PaymentOptionsResponse {
@@ -201,7 +218,7 @@ pub(crate) struct StellarPaymentRequest {
 /// Submits a signed transaction to Horizon and waits for its result.
 /// Returns the hash only if Horizon says the transaction succeeded.
 pub(crate) async fn submit_stellar_transaction(http: &reqwest::Client, xdr: &str) -> Result<String> {
-    let submit_url = format!("{}/transactions", STELLAR_TESTNET.horizon_base);
+    let submit_url = format!("{}/transactions", horizon_base());
     let response = http
         .post(&submit_url)
         .form(&[("tx", xdr)])
@@ -244,7 +261,7 @@ pub(crate) async fn verify_stellar_payment(
 
     let ops_url = format!(
         "{}/transactions/{hash}/operations",
-        STELLAR_TESTNET.horizon_base
+        horizon_base()
     );
     let ops_response: serde_json::Value = http
         .get(&ops_url)
@@ -325,6 +342,8 @@ pub(crate) async fn handle_stellar_payment(
         anyhow::bail!("this payment has already been submitted");
     }
 
+    // Before the session starts: no destination, no session.
+    let destination = create_app_destination()?;
     let session_id =
         start_create_app_session(store, endpoint, docs, gossip, presence_peers, provider)?;
 
@@ -332,9 +351,9 @@ pub(crate) async fn handle_stellar_payment(
     let session_id_for_task = session_id.clone();
     tokio::spawn(async move {
         match verify_stellar_payment(
-            STELLAR_PAYMENT_DESTINATION,
+            destination,
             "USDC",
-            STELLAR_TESTNET.usdc_issuer,
+            stellar().usdc_issuer,
             CREATE_APP_PRICE_USD_WHOLE as f64,
             &xdr,
         )
@@ -399,6 +418,10 @@ pub(crate) fn handle_create_app_wallet(
         if let Err(error) = load_tenki_config(&endpoint) {
             return json_error("400 Bad Request", format!("create-app is not configured here: {error:#}"));
         }
+        let destination = match create_app_destination() {
+            Ok(destination) => destination.to_string(),
+            Err(error) => return json_error("400 Bad Request", format!("{error:#}")),
+        };
         let id = match wallet::generate_entropy() {
             Ok(bytes) => hex::encode(&bytes[..16]),
             Err(error) => return json_error("500 Internal Server Error", format!("{error:#}")),
@@ -412,7 +435,7 @@ pub(crate) fn handle_create_app_wallet(
                 item_id: "create-app".to_string(),
                 description: Some("One app-building session in a Tenki sandbox.".to_string()),
                 amount_usd: CREATE_APP_PRICE_USD_WHOLE as f64,
-                destination: STELLAR_PAYMENT_DESTINATION.to_string(),
+                destination,
                 created: Instant::now(),
                 state: WalletRequestState::Pending,
                 create_app: true,
@@ -463,7 +486,7 @@ pub(crate) fn handle_create_app_wallet(
 // verify_stellar_payment above so the on-chain
 // verification logic is identical, proven code - only the destination and
 // USD amount are caller-supplied. The token/network/asset list stays
-// scoped to the same testnet USDC as /create-app,
+// scoped to the same USDC as /create-app, on this chassis's network,
 // not an arbitrary asset a generated app could name.
 
 #[derive(Serialize)]
@@ -473,6 +496,8 @@ pub(crate) struct GenericPaymentNetworkOption {
     pub(crate) label: &'static str,
     pub(crate) usdc_issuer: &'static str,
     pub(crate) horizon_base: &'static str,
+    /// What the client signs for (Freighter's networkPassphrase).
+    pub(crate) passphrase: &'static str,
     pub(crate) tokens: &'static [&'static str],
 }
 
@@ -487,11 +512,12 @@ pub(crate) struct GenericPaymentNetworksResponse {
 /// without hardcoding a chain, issuer, or contract address.
 pub(crate) fn handle_payment_networks() -> Result<Vec<u8>> {
     let networks = vec![GenericPaymentNetworkOption {
-        key: "stellar-testnet",
+        key: stellar().key,
         chain: "stellar",
-        label: "Stellar Testnet",
-        usdc_issuer: STELLAR_TESTNET.usdc_issuer,
-        horizon_base: STELLAR_TESTNET.horizon_base,
+        label: stellar().label,
+        usdc_issuer: stellar().usdc_issuer,
+        horizon_base: horizon_base(),
+        passphrase: stellar().passphrase,
         tokens: &["USDC"],
     }];
     serde_json::to_vec(&GenericPaymentNetworksResponse { networks })
@@ -646,7 +672,7 @@ pub(crate) async fn handle_generic_stellar_payment(
     let hash = verify_stellar_payment(
         destination,
         "USDC",
-        STELLAR_TESTNET.usdc_issuer,
+        stellar().usdc_issuer,
         pricing.amount_usd,
         &request.xdr,
     )
@@ -671,7 +697,7 @@ pub(crate) fn stellar_payment_receipt(
     Ok(PaymentReceiptResponse {
         verified: true,
         chain: "stellar",
-        network: "stellar-testnet".to_string(),
+        network: stellar().key.to_string(),
         destination: destination.to_string(),
         asset: "USDC",
         amount_usd,

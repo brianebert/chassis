@@ -31,7 +31,8 @@ use super::*;
 // approves on http://wallet.localhost:<port>/, a separate origin apps can
 // neither script nor frame; chassis builds, signs and submits the payment,
 // then runs the same verification and receipt path an external wallet's
-// payment goes through. Stellar testnet only for now. Never active behind a
+// payment goes through, on the chassis's Stellar network
+// (src/stellar_network.rs). Never active behind a
 // reverse proxy (any Forwarded/X-Forwarded-* header) or on a non-loopback
 // Host, so a public chassis can't expose its operator's funds.
 
@@ -72,7 +73,9 @@ pub(crate) fn configure_app_origins(bottom_up_dir: &Path) {
         .unwrap_or_else(|_| bottom_up_dir.to_path_buf())
         .join("wallet");
     println!(
-        "chassis wallet: enabled (Stellar testnet, key in {}) at http://wallet.localhost:<port>/",
+        "chassis wallet: enabled ({}, Horizon {}, key in {}) at http://wallet.localhost:<port>/",
+        stellar().label,
+        horizon_base(),
         match key_store {
             WalletKeyStore::Keychain => "the login Keychain",
             WalletKeyStore::File => "a file in DATA_DIR",

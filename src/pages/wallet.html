@@ -27,7 +27,7 @@
   [hidden] { display: none !important; }
 </style>
 <h1>Chassis wallet</h1>
-<p class="net">Stellar testnet and bitcoin test networks - test money only. Keys stay inside this chassis.</p>
+<p class="net" id="net">Keys stay inside this chassis.</p>
 <div id="main"><p class="muted">Loading...</p></div>
 <script>
 'use strict';
@@ -108,16 +108,25 @@ function setupCard(onReady) {
     restoreArea, status);
 }
 
+// The network line under the title, from the wallet's own status.
+function showNetwork(s) {
+  if (!s.network_label) return;
+  document.getElementById('net').textContent = s.test_money
+    ? s.network_label + ' and bitcoin test networks - test money only. Keys stay inside this chassis.'
+    : s.network_label + ' and bitcoin mainnet - real money. Keep only spending money here; savings belong in a hardware or other hardened wallet. Keys stay inside this chassis.';
+}
+
 async function walletHome() {
   let s;
   try { s = await api('status'); } catch (e) { return fail(main, e); }
+  showNetwork(s);
   if (!s.exists) return show(setupCard(walletHome));
   const status = el('p', { class: 'muted' });
   const trusted = s.usdc_balance !== null && s.usdc_balance !== undefined;
   const balance = s.horizon_error
-    ? el('span', {}, el('span', { class: 'bad' }, 'Could not reach Stellar testnet: ' + s.horizon_error + ' '),
+    ? el('span', {}, el('span', { class: 'bad' }, 'Could not reach ' + s.network_label + ': ' + s.horizon_error + ' '),
         el('button', { onclick: walletHome }, 'Retry'))
-    : !s.funded ? 'not funded yet'
+    : !s.funded ? (s.test_money ? 'not funded yet' : 'not opened yet: send at least 2 XLM to this address from another wallet or an exchange')
     : s.xlm_balance + ' XLM' + (trusted ? ', ' + s.usdc_balance + ' USDC' : '');
   const copy = el('button', { onclick: async () => {
     try { await navigator.clipboard.writeText(s.account_id); copy.textContent = 'Copied'; }
@@ -129,7 +138,7 @@ async function walletHome() {
     try { await api('topup'); walletHome(); } catch (e) { topup.disabled = false; fail(status, e); }
   } }, 'Get ' + s.usdc_topup + ' test USDC');
   const usdc = !s.funded ? ''
-    : trusted ? el('p', {}, topup)
+    : trusted ? (s.test_money ? el('p', {}, topup) : '')
     : el('p', { class: 'muted' }, 'This wallet can\'t hold USDC yet. ',
         el('button', { onclick: async () => {
           status.textContent = 'Adding the USDC trustline...';
@@ -145,7 +154,7 @@ async function walletHome() {
       el('p', { class: 'muted' }, 'Address'), el('p', { class: 'mono address' }, s.account_id), copy,
       el('p', { class: 'muted' }, 'Balance'), el('p', {}, balance),
       usdc,
-      s.funded || s.horizon_error ? '' : el('button', { onclick: async () => {
+      s.funded || s.horizon_error || !s.test_money ? '' : el('button', { onclick: async () => {
         status.textContent = 'Asking Friendbot for test XLM...';
         try { await api('fund'); walletHome(); } catch (e) { fail(status, e); }
       } }, 'Get test XLM'),
@@ -454,9 +463,10 @@ async function loadBitcoin(card) {
         (t.net_sats >= 0 ? '+' : '') + sats(t.net_sats) + ' ',
         el('span', { class: 'muted' }, t.confirmed_at ? new Date(t.confirmed_at * 1000).toLocaleString() : 'unconfirmed'), ' ',
         el('a', { href: b.explorer_tx + t.txid, target: '_blank', rel: 'noopener', class: 'mono' }, t.txid.slice(0, 12) + '…'))))
-    : el('p', { class: 'muted' }, 'No transactions yet. Test coins: ', el('a', { href: b.faucet, target: '_blank', rel: 'noopener' }, b.network + ' faucet'), '.');
+    : b.faucet ? el('p', { class: 'muted' }, 'No transactions yet. Test coins: ', el('a', { href: b.faucet, target: '_blank', rel: 'noopener' }, b.network + ' faucet'), '.')
+    : el('p', { class: 'muted' }, 'No transactions yet.');
   card.replaceChildren(
-    el('p', {}, el('strong', {}, 'Bitcoin'), ' ', el('span', { class: 'muted' }, b.network + ' - test coins only')),
+    el('p', {}, el('strong', {}, 'Bitcoin'), ' ', el('span', { class: 'muted' }, b.test_money ? b.network + ' - test coins only' : 'mainnet - real bitcoin')),
     el('p', { class: 'muted' }, 'Receive address'), el('p', { class: 'mono address' }, b.address), copy,
     el('p', { class: 'muted' }, 'Balance'),
     el('p', {}, sats(b.confirmed_sats) + (b.pending_sats ? ' (+' + sats(b.pending_sats) + ' unconfirmed)' : '')),

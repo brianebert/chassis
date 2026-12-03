@@ -47,7 +47,9 @@ pub(crate) fn swap_key(seed: &wallet::Seed, network: bdk_wallet::bitcoin::Networ
     let secp = Secp256k1::new();
     let path = [
         ChildNumber::from_hardened_idx(SWAP_KEY_PURPOSE)?,
-        ChildNumber::from_hardened_idx(1)?,
+        // Coin type, as in the wallet's own paths: 0 on mainnet, 1 on the
+        // test networks.
+        ChildNumber::from_hardened_idx(if network == bdk_wallet::bitcoin::Network::Bitcoin { 0 } else { 1 })?,
         ChildNumber::from_hardened_idx(index)?,
     ];
     let key = Xpriv::new_master(network, seed)?.derive_priv(&secp, &path).context("deriving the swap key")?;

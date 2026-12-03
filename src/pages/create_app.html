@@ -120,7 +120,8 @@ function populateTokens() {
     // extension needed.
     if (paymentOptions.chassis_wallet) {
       paymentOptions.networks.unshift({
-        key: 'chassis-wallet', chain: 'chassis-wallet', label: 'Chassis wallet (Stellar Testnet)', tokens: ['USDC'],
+        key: 'chassis-wallet', chain: 'chassis-wallet',
+        label: 'Chassis wallet (' + ((paymentOptions.networks[0] || {}).label || 'Stellar') + ')', tokens: ['USDC'],
       });
     }
     networkSelect.innerHTML = '';
@@ -211,17 +212,20 @@ async function payOnStellar(network) {
   const address = access.address;
 
   setPayStatus('Building the payment transaction...');
-  const horizonBase = 'https://horizon-testnet.stellar.org';
+  // The network, Horizon and passphrase come from this chassis
+  // (/create-app/payment-options), so the page works on testnet or mainnet.
+  const horizonBase = network.horizon_base;
+  const networkPassphrase = network.passphrase || Networks.TESTNET;
   const accountResp = await fetch(horizonBase + '/accounts/' + address);
   if (!accountResp.ok) {
-    throw new Error('could not load your Stellar testnet account - does it have a balance and a USDC trustline?');
+    throw new Error('could not load your ' + network.label + ' account - does it have a balance and a USDC trustline?');
   }
   const accountJson = await accountResp.json();
   const account = new Account(address, accountJson.sequence);
   const usdcAsset = new Asset('USDC', network.usdc_issuer);
   const tx = new TransactionBuilder(account, {
     fee: BASE_FEE,
-    networkPassphrase: Networks.TESTNET,
+    networkPassphrase,
   })
     .addOperation(Operation.payment({
       destination: network.destination,
@@ -233,7 +237,7 @@ async function payOnStellar(network) {
 
   setPayStatus('Approve the payment in Freighter...');
   const signed = await freighter.signTransaction(tx.toXDR(), {
-    networkPassphrase: Networks.TESTNET,
+    networkPassphrase,
     address,
   });
   if (signed.error) throw new Error(signed.error.message || String(signed.error));
