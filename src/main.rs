@@ -496,7 +496,7 @@ async fn serve_document_host(
         } = join;
         let mut bootstrap_addrs = merged_peer_addrs(&ticket_nodes, &presence_peers, endpoint.id());
         let known_ids: HashSet<EndpointId> = bootstrap_addrs.iter().map(|addr| addr.id).collect();
-        for addr in root_doc_presence_ids(&root_doc, endpoint.id()).await {
+        for addr in presence_ids(&store, &docs, &root_doc, endpoint.id()).await {
             if !known_ids.contains(&addr.id) {
                 bootstrap_addrs.push(addr);
             }
@@ -556,6 +556,7 @@ async fn serve_document_host(
         );
     }
     println!("presenting documents at http://{listen}/");
+    let shutdown_store = store.clone();
     serve_empty_host_until_ctrl_c(
         store,
         provider,
@@ -568,20 +569,32 @@ async fn serve_document_host(
         listen_addresses,
     )
     .await?;
-    if SELF_RESTART_REQUESTED.load(Ordering::Relaxed) {
-        // Bounded, unlike the Ctrl-C path: the stuck state this restart
-        // exists to escape may be exactly what a graceful QUIC close waits on.
-        if timeout(SELF_RESTART_SHUTDOWN_TIMEOUT, iroh_router.shutdown())
-            .await
-            .is_err()
-        {
-            eprintln!(
-                "self-restart: router shutdown did not finish within {}s, exiting anyway",
-                SELF_RESTART_SHUTDOWN_TIMEOUT.as_secs()
-            );
-        }
+    let restarting = SELF_RESTART_REQUESTED.load(Ordering::Relaxed);
+    // Commit pending blob writes first (the store batches them for up to a
+    // second), so they're safe even if the router shutdown below stalls.
+    match timeout(STORE_SHUTDOWN_TIMEOUT, shutdown_store.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("shutdown: closing the blob store failed: {error:#}"),
+        Err(_) => eprintln!(
+            "shutdown: the blob store did not close within {}s",
+            STORE_SHUTDOWN_TIMEOUT.as_secs()
+        ),
+    }
+    // Bounded: a graceful QUIC close can stall indefinitely (seen with an
+    // iroh connection task spinning in open_path_on_conn), and the stuck
+    // state a self-restart exists to escape may be exactly what it waits
+    // on. launchd force-kills about 20s after SIGTERM, so stay well under.
+    let limit = if restarting { SELF_RESTART_SHUTDOWN_TIMEOUT } else { SIGNAL_SHUTDOWN_TIMEOUT };
+    match timeout(limit, iroh_router.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("shutdown: router shutdown failed: {error:#}"),
+        Err(_) => eprintln!(
+            "shutdown: router shutdown did not finish within {}s, exiting anyway",
+            limit.as_secs()
+        ),
+    }
+    if restarting {
         anyhow::bail!("exiting non-zero so the supervisor restarts this process");
     }
-    iroh_router.shutdown().await?;
     Ok(())
 }

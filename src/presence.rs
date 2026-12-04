@@ -288,6 +288,143 @@ pub(crate) async fn root_doc_presence_ids(
     addrs
 }
 
+/// A presence ticket's text (an AppTicket or a plain DocTicket, as for
+/// `BOTTOM_UP_ROOT_TICKET`).
+fn parse_presence_ticket(bytes: &[u8]) -> Option<DocTicket> {
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    let text = AppTicket::from_str(text)
+        .ok()
+        .map(|app| app.into_doc_ticket().to_string())
+        .unwrap_or_else(|| text.to_string());
+    DocTicket::from_str(&text).ok()
+}
+
+/// The presence document the root names under `PRESENCE_TICKET_KEY`,
+/// fetching the ticket's content from `provider_ids` if it isn't here yet.
+/// `None`: the root names none (yet), and presence lives in the root.
+///
+/// Presence lives outside the root so the root can be read-only to every
+/// chassis but its publishers: every chassis has to write its heartbeat
+/// somewhere, and the presence document's write ticket is shared for
+/// exactly that (PUBLISHING-DESIGN.md).
+pub(crate) async fn open_presence_document(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    root_doc: &iroh_docs::api::Doc,
+    provider_ids: &[EndpointId],
+) -> Option<iroh_docs::api::Doc> {
+    let entry = root_doc
+        .get_one(Query::single_latest_per_key().key_exact(PRESENCE_TICKET_KEY))
+        .await
+        .ok()??;
+    if entry.content_len() == 0 {
+        return None;
+    }
+    ensure_local(store, endpoint, provider_ids, entry.content_hash()).await.ok()?;
+    let bytes = store.get_bytes(entry.content_hash()).await.ok()?;
+    let ticket = parse_presence_ticket(&bytes)?;
+    match docs.import(ticket).await {
+        Ok(doc) => Some(doc),
+        Err(error) => {
+            eprintln!("presence: couldn't join the presence document the root names: {error:#}");
+            None
+        }
+    }
+}
+
+/// Every other chassis seen in presence, for seeding a sync at startup: the
+/// root's own `presence/` entries (all there is when the root names no
+/// presence document, and what older chassis wrote) plus the presence
+/// document's, when the root names one this chassis already has. Reads only
+/// what's local; never waits on the network.
+pub(crate) async fn presence_ids(
+    store: &FsStore,
+    docs: &Docs,
+    root_doc: &iroh_docs::api::Doc,
+    self_id: EndpointId,
+) -> Vec<EndpointAddr> {
+    let mut addrs = root_doc_presence_ids(root_doc, self_id).await;
+    let Ok(Some(entry)) = root_doc
+        .get_one(Query::single_latest_per_key().key_exact(PRESENCE_TICKET_KEY))
+        .await
+    else {
+        return addrs;
+    };
+    let Ok(bytes) = store.get_bytes(entry.content_hash()).await else {
+        return addrs;
+    };
+    let Some(ticket) = parse_presence_ticket(&bytes) else {
+        return addrs;
+    };
+    if let Ok(Some(presence_doc)) = docs.open(ticket.capability.id()).await {
+        for addr in root_doc_presence_ids(&presence_doc, self_id).await {
+            if !addrs.iter().any(|known| known.id == addr.id) {
+                addrs.push(addr);
+            }
+        }
+    }
+    addrs
+}
+
+/// Merges every other chassis's heartbeat in `doc` into `presence_peers`.
+async fn merge_presence_entries(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    doc: &iroh_docs::api::Doc,
+    provider_ids: &[EndpointId],
+    self_id: EndpointId,
+    presence_peers: &SharedPresencePeers,
+) -> Result<()> {
+    let entries = doc
+        .get_many(Query::single_latest_per_key().key_prefix(PRESENCE_KEY_PREFIX))
+        .await
+        .context("listing presence entries")?;
+    tokio::pin!(entries);
+    while let Some(entry) = entries.next().await {
+        let Ok(entry) = entry else { continue };
+        let Some(id_text) = entry
+            .key()
+            .strip_prefix(PRESENCE_KEY_PREFIX.as_bytes())
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        else {
+            continue;
+        };
+        let Ok(id) = EndpointId::from_str(id_text) else {
+            continue;
+        };
+        if id == self_id {
+            continue;
+        }
+        // Content isn't fetched from a real peer for every other entry
+        // on every tick - ensure_local is a no-op once this process has
+        // seen a given id's entry once (document sync already replicates
+        // it reactively), and a not-yet-fetched entry just isn't merged
+        // in yet rather than treated as fatal.
+        if ensure_local(store, endpoint, provider_ids, entry.content_hash())
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let Ok(bytes) = store.get_bytes(entry.content_hash()).await else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_slice::<PresenceEntry>(&bytes) else {
+            continue;
+        };
+        let mut state = presence_peers.write().expect("presence peers lock poisoned");
+        // A dial against this exact heartbeat already failed and nothing
+        // newer has shown up since - stay suppressed rather than
+        // immediately re-offering the same stale belief again next tick.
+        if state.failed_at.get(&id).is_some_and(|&failed_at| parsed.last_seen_ms <= failed_at) {
+            continue;
+        }
+        state.candidates.insert(id, parsed.last_seen_ms);
+    }
+    Ok(())
+}
+
 /// Everything `main` needs to finish setting up the root document, from
 /// whichever source `join_root_document` used.
 pub(crate) struct RootJoin {
@@ -563,6 +700,11 @@ pub(crate) async fn run_presence_once(
         .start_sync(merged_peer_addrs(root_ticket_nodes, presence_peers, self_id))
         .await
         .context("bootstrapping root document sync")?;
+    // Where heartbeats go: the presence document the root names, or the
+    // root itself when it names none. Looked for again each tick until
+    // found, since the root's pointer may sync in after this starts.
+    let mut presence_doc: Option<iroh_docs::api::Doc> = None;
+    let mut last_heartbeat_error: Option<String> = None;
     let mut ticker = tokio::time::interval(PRESENCE_HEARTBEAT_INTERVAL);
     let mut empty_neighbor_ticks: u32 = 0;
     loop {
@@ -573,36 +715,15 @@ pub(crate) async fn run_presence_once(
                         "root document leave failed during sleep-aware pause: {error:?}"
                     );
                 }
+                if let Some(doc) = presence_doc.take() {
+                    if let Err(error) = doc.leave().await {
+                        eprintln!("presence document leave failed during sleep-aware pause: {error:?}");
+                    }
+                }
                 return Ok(());
             }
             _ = ticker.tick() => {}
         }
-        let entry = PresenceEntry {
-            last_seen_ms: unix_now_ms(),
-        };
-        root_doc
-            .set_bytes(
-                author,
-                format!("{PRESENCE_KEY_PREFIX}{self_id}"),
-                serde_json::to_vec(&entry).context("encoding presence entry")?,
-            )
-            .await
-            .context("writing presence heartbeat")?;
-        // Merge in the root document's *current* live gossip neighbors
-        // alongside the ticket's frozen chassis list before fetching anyone's
-        // heartbeat content below. Presence's own bootstrap can't lean on
-        // provider_ids_for_namespace's presence-augmentation the way every
-        // other on-demand fetch does (that would be circular - presence
-        // augmenting itself), so without this a peer only reachable this
-        // way (e.g. after a self-fetch+reimport restart left
-        // `root_provider_ids` effectively self-only) could never surface
-        // as a presence candidate at all, even while perfectly reachable -
-        // confirmed live 2026-09-11 against `crosstest`'s stuck message.
-        // `current_gossip_neighbors`'s ~300ms subscribe-and-drain cost is
-        // exactly why `provider_ids_for_namespace` deliberately avoids it on
-        // the hot per-request content-serving path - that tradeoff doesn't apply
-        // here, since this only runs once per `PRESENCE_HEARTBEAT_INTERVAL`
-        // (5 minutes), not per request.
         let mut heartbeat_provider_ids = root_provider_ids.clone();
         if let Ok(neighbors) = current_gossip_neighbors(gossip, root_namespace).await {
             for id in neighbors {
@@ -611,53 +732,69 @@ pub(crate) async fn run_presence_once(
                 }
             }
         }
-        let entries = root_doc
-            .get_many(Query::single_latest_per_key().key_prefix(PRESENCE_KEY_PREFIX))
-            .await
-            .context("listing presence entries")?;
-        tokio::pin!(entries);
-        while let Some(entry) = entries.next().await {
-            let Ok(entry) = entry else { continue };
-            let Some(id_text) = entry
-                .key()
-                .strip_prefix(PRESENCE_KEY_PREFIX.as_bytes())
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            else {
-                continue;
-            };
-            let Ok(id) = EndpointId::from_str(id_text) else {
-                continue;
-            };
-            if id == self_id {
-                continue;
+        if presence_doc.is_none() {
+            if let Some(doc) = open_presence_document(store, endpoint, docs, &root_doc, &heartbeat_provider_ids).await {
+                println!("presence: heartbeats go to presence document {}, named by the root", doc.id());
+                if let Err(error) = doc
+                    .start_sync(merged_peer_addrs(root_ticket_nodes, presence_peers, self_id))
+                    .await
+                {
+                    eprintln!("presence document sync failed to start: {error:?}");
+                }
+                presence_doc = Some(doc);
             }
-            // Content isn't fetched from a real peer for every other entry
-            // on every tick - ensure_local is a no-op once this process has
-            // seen a given id's entry once (root-doc sync already replicates
-            // it reactively), and a not-yet-fetched entry just isn't merged
-            // in yet rather than treated as fatal.
-            if ensure_local(store, endpoint, &heartbeat_provider_ids, entry.content_hash())
-                .await
-                .is_err()
-            {
-                continue;
-            }
-            let Ok(bytes) = store.get_bytes(entry.content_hash()).await else {
-                continue;
-            };
-            let Ok(parsed) = serde_json::from_slice::<PresenceEntry>(&bytes) else {
-                continue;
-            };
-            let mut state = presence_peers.write().expect("presence peers lock poisoned");
-            // A dial against this exact heartbeat already failed and nothing
-            // newer has shown up since - stay suppressed rather than
-            // immediately re-offering the same stale belief again next tick.
-            if state.failed_at.get(&id).is_some_and(|&failed_at| parsed.last_seen_ms <= failed_at)
-            {
-                continue;
-            }
-            state.candidates.insert(id, parsed.last_seen_ms);
         }
+        if let Some(doc) = &presence_doc {
+            if let Ok(neighbors) = current_gossip_neighbors(gossip, doc.id()).await {
+                for id in neighbors {
+                    if !heartbeat_provider_ids.contains(&id) {
+                        heartbeat_provider_ids.push(id);
+                    }
+                }
+            }
+        }
+        // A heartbeat that can't be written (a read-only root that names no
+        // presence document) is reported, once per distinct error, and the
+        // rest of the tick still runs: reading others' presence, the
+        // neighbor check and the self-restart mustn't depend on it.
+        let entry = PresenceEntry {
+            last_seen_ms: unix_now_ms(),
+        };
+        let heartbeat_doc = presence_doc.as_ref().unwrap_or(&root_doc);
+        match heartbeat_doc
+            .set_bytes(
+                author,
+                format!("{PRESENCE_KEY_PREFIX}{self_id}"),
+                serde_json::to_vec(&entry).context("encoding presence entry")?,
+            )
+            .await
+        {
+            Ok(_) => last_heartbeat_error = None,
+            Err(error) => {
+                let text = format!("{error:#}");
+                if last_heartbeat_error.as_deref() != Some(text.as_str()) {
+                    eprintln!("presence heartbeat not written to {}: {text}", heartbeat_doc.id());
+                }
+                last_heartbeat_error = Some(text);
+            }
+        }
+        // Others' heartbeats: the presence document's, and the root's own
+        // (older chassis, or a root that names no presence document). The
+        // provider list above merges the documents' current gossip
+        // neighbors with the root ticket's chassis: presence can't lean on
+        // provider_ids_for_namespace's presence-augmentation the way every
+        // other on-demand fetch does (that would be circular), so without
+        // this a peer only reachable this way could never surface as a
+        // candidate at all (confirmed live 2026-09-11 against `crosstest`'s
+        // stuck message).
+        if let Some(doc) = &presence_doc {
+            if let Err(error) =
+                merge_presence_entries(store, endpoint, doc, &heartbeat_provider_ids, self_id, presence_peers).await
+            {
+                eprintln!("presence: reading the presence document failed: {error:#}");
+            }
+        }
+        merge_presence_entries(store, endpoint, &root_doc, &heartbeat_provider_ids, self_id, presence_peers).await?;
 
         retry_suppressed_candidates(endpoint, presence_peers).await;
 
@@ -758,6 +895,11 @@ pub(crate) async fn run_presence_once(
                         .start_sync(tick_peer_addrs)
                         .await
                         .context("restarting root document sync after forced reactivation")?;
+                    if let Some(doc) = presence_doc.take() {
+                        if let Err(error) = doc.leave().await {
+                            eprintln!("presence document leave failed during forced reactivation: {error:?}");
+                        }
+                    }
                     anyhow::bail!(
                         "root document {root_namespace} forced reactivation after {empty_neighbor_ticks} consecutive empty-neighbor ticks"
                     );

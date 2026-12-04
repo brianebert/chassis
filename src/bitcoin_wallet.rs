@@ -88,7 +88,7 @@ const SIGNET: BitcoinNetwork = BitcoinNetwork {
     esplora: "https://blockstream.info/signet/api",
     rpc_chain: "signet",
     explorer_tx: "https://blockstream.info/signet/tx/",
-    faucet: "https://signetfaucet.com/",
+    faucet: "https://bitcoinsignetfaucet.com/",
     coin_type: 1,
     test_money: true,
 };

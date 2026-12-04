@@ -18,6 +18,10 @@ pub(crate) const SELF_RESTART_STATE_FILE: &str = "self_restart_count";
 pub(crate) const SELF_RESTART_BASE_ISOLATION: Duration = Duration::from_secs(10 * 60);
 pub(crate) const SELF_RESTART_MAX_ISOLATION: Duration = Duration::from_secs(6 * 60 * 60);
 pub(crate) const SELF_RESTART_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a Ctrl-C/SIGTERM shutdown waits for the iroh router.
+pub(crate) const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long any shutdown waits for the blob store to commit and close.
+pub(crate) const STORE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct RootIsolation {
     pub(crate) since: Option<Instant>,

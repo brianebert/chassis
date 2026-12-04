@@ -639,6 +639,23 @@ past), `getblockhash` and `getblock` (scanning for the lock's spender),
 confirmations), `estimatesmartfee`, and `sendrawtransaction` (redeem and
 refund).
 
+**Planned, not built (may change): a dynamic access list.** Today
+`BOTTOM_UP_BITCOIN_RPC_SERVE` is `any` or a fixed list of endpoint ids, and
+adding a chassis means restarting the serving one. The idea:
+
+- `BOTTOM_UP_BITCOIN_RPC_SERVE=doc:<namespace>` names a chassis document;
+  each allowed chassis is an entry `allow/<endpoint id>`.
+- On each incoming connection the serving chassis looks up
+  `allow/<peer id>` in its local copy, so adding or removing an entry takes
+  effect on the next connection, with no restart.
+- The list is edited with the existing document routes, so the chassis API
+  doesn't grow. Sharing the document's write ticket lets another chassis
+  manage it; read-only holders can see it but not change it.
+- Optional: a chassis asks for access by writing `request/<endpoint id>` to
+  a separate, publicly writable document, and the operator approves by
+  copying it to `allow/`.
+- `any` and fixed id lists keep working.
+
 ## Design notes and history
 
 Background for the flows above: options considered, and the experiments

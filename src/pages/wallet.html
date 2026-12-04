@@ -116,12 +116,60 @@ function showNetwork(s) {
     : s.network_label + ' and bitcoin mainnet - real money. Keep only spending money here; savings belong in a hardware or other hardened wallet. Keys stay inside this chassis.';
 }
 
+// The Stellar, bitcoin and apps cards redraw every HOME_REFRESH_MS, the
+// swap driver's own tick, so balances and connected apps stay current. A
+// card is left alone while someone is using it: typing in it, or an action
+// of its own still showing its message.
+const HOME_REFRESH_MS = 10000;
+let homeTimer = null;
+
 async function walletHome() {
   let s;
   try { s = await api('status'); } catch (e) { return fail(main, e); }
   showNetwork(s);
+  clearInterval(homeTimer);
   if (!s.exists) return show(setupCard(walletHome));
-  const status = el('p', { class: 'muted' });
+  let stellar = stellarCard(s);
+  let apps = appsCard(s);
+  const bitcoin = bitcoinCard();
+  show(stellar, bitcoin, swapsCard(), apps);
+  let shown = statusKey(s), busy = false;
+  homeTimer = setInterval(async () => {
+    if (!document.body.contains(stellar)) return clearInterval(homeTimer);
+    if (busy) return;
+    busy = true;
+    try {
+      const next = await api('status').catch(() => null);
+      if (next && document.body.contains(stellar)) {
+        if (!next.exists) { clearInterval(homeTimer); return walletHome(); }
+        if (statusKey(next) !== shown && !inUse(stellar) && !inUse(apps)) {
+          const freshStellar = stellarCard(next), freshApps = appsCard(next);
+          stellar.replaceWith(freshStellar);
+          apps.replaceWith(freshApps);
+          stellar = freshStellar; apps = freshApps; shown = statusKey(next);
+        }
+      }
+      if (document.body.contains(bitcoin) && !inUse(bitcoin)) await loadBitcoin(bitcoin);
+    } finally { busy = false; }
+  }, HOME_REFRESH_MS);
+}
+
+// What the Stellar and apps cards show, to redraw only when it changes.
+function statusKey(s) {
+  return JSON.stringify([s.funded, s.horizon_error, s.xlm_balance, s.usdc_balance, s.connected_apps]);
+}
+
+// Someone is using a card: a field in it focused or filled in, or a status line
+// (class "muted" under a .status-line) carrying an action's message.
+function inUse(card) {
+  const active = document.activeElement;
+  if (active && card.contains(active) && active.matches('input, textarea, select')) return true;
+  if ([...card.querySelectorAll('input, textarea')].some((input) => input.value)) return true;
+  return [...card.querySelectorAll('.status-line')].some((line) => line.textContent);
+}
+
+function stellarCard(s) {
+  const status = el('p', { class: 'muted status-line' });
   const trusted = s.usdc_balance !== null && s.usdc_balance !== undefined;
   const balance = s.horizon_error
     ? el('span', {}, el('span', { class: 'bad' }, 'Could not reach ' + s.network_label + ': ' + s.horizon_error + ' '),
@@ -144,24 +192,24 @@ async function walletHome() {
           status.textContent = 'Adding the USDC trustline...';
           try { await api('fund'); walletHome(); } catch (e) { fail(status, e); }
         } }, 'Add USDC'));
+  return el('div', { class: 'card' },
+    el('p', { class: 'muted' }, 'Address'), el('p', { class: 'mono address' }, s.account_id), copy,
+    el('p', { class: 'muted' }, 'Balance'), el('p', {}, balance),
+    usdc,
+    s.funded || s.horizon_error || !s.test_money ? '' : el('button', { onclick: async () => {
+      status.textContent = 'Asking Friendbot for test XLM...';
+      try { await api('fund'); walletHome(); } catch (e) { fail(status, e); }
+    } }, 'Get test XLM'),
+    status);
+}
+
+function appsCard(s) {
   const apps = s.connected_apps.length
     ? el('ul', {}, ...s.connected_apps.map((app) => el('li', {},
         app.name + ' ', el('span', { class: 'muted' }, app.origin), ' ',
         el('button', { onclick: async () => { await api('disconnect', { namespace: app.namespace }); walletHome(); } }, 'Disconnect'))))
     : el('p', { class: 'muted' }, 'No apps can request payments yet. An app asks the first time it needs to.');
-  show(
-    el('div', { class: 'card' },
-      el('p', { class: 'muted' }, 'Address'), el('p', { class: 'mono address' }, s.account_id), copy,
-      el('p', { class: 'muted' }, 'Balance'), el('p', {}, balance),
-      usdc,
-      s.funded || s.horizon_error || !s.test_money ? '' : el('button', { onclick: async () => {
-        status.textContent = 'Asking Friendbot for test XLM...';
-        try { await api('fund'); walletHome(); } catch (e) { fail(status, e); }
-      } }, 'Get test XLM'),
-      status),
-    bitcoinCard(),
-    swapsCard(),
-    el('div', { class: 'card' }, el('p', {}, el('strong', {}, 'Apps allowed to request payments')), apps));
+  return el('div', { class: 'card' }, el('p', {}, el('strong', {}, 'Apps allowed to request payments')), apps);
 }
 
 // BTC/USDC swaps with another chassis (src/swap.rs). Offers are made here;
@@ -428,7 +476,14 @@ function bitcoinCard() {
   loadBitcoin(card);
   return card;
 }
+// One lookup per card at a time: the first can take a while (a wallet scan),
+// and the 10-second refresh mustn't start another meanwhile.
 async function loadBitcoin(card) {
+  if (card.dataset.loading) return;
+  card.dataset.loading = '1';
+  try { await loadBitcoinNow(card); } finally { delete card.dataset.loading; }
+}
+async function loadBitcoinNow(card) {
   let b;
   try { b = await api('bitcoin'); }
   catch (e) {
@@ -436,7 +491,7 @@ async function loadBitcoin(card) {
     fail(where, e);
     return card.replaceChildren(el('p', {}, el('strong', {}, 'Bitcoin')), where, el('button', { onclick: () => loadBitcoin(card) }, 'Retry'));
   }
-  const status = el('p', { class: 'muted' });
+  const status = el('p', { class: 'muted status-line' });
   const copy = el('button', { onclick: async () => {
     try { await navigator.clipboard.writeText(b.address); copy.textContent = 'Copied'; } catch (e) { fail(status, e); }
   } }, 'Copy address');
@@ -478,6 +533,7 @@ async function loadBitcoin(card) {
 async function approvePage() {
   let r;
   try { r = await api('request/' + approveId); } catch (e) { decided = true; return fail(main, e); }
+  showNetwork(r);
   if (r.status !== 'pending') return finished(r);
   if (!r.wallet_exists) return show(setupCard(approvePage));
   const status = el('p', { class: 'muted' });

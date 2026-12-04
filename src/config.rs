@@ -84,6 +84,10 @@ pub(crate) const TOPICS_KEY_PREFIX: &str = "topics/";
 /// a raw secret instead of a ticket.
 pub(crate) const PRIVATE_CHAT_TOPIC_KEY: &str = "chat.private-topic";
 pub(crate) const PRESENCE_KEY_PREFIX: &str = "presence/";
+/// The root document's pointer to the presence document: a write ticket
+/// every chassis uses to write its heartbeat. Absent, presence stays in the
+/// root itself, as before. See `open_presence_document`.
+pub(crate) const PRESENCE_TICKET_KEY: &str = "presence.ticket";
 // Every tick, run_presence_once writes a fresh PresenceEntry{last_seen_ms}
 // under this chassis's own key - a new content hash every time, since the
 // timestamp always differs - and every other chassis's live-sync engine

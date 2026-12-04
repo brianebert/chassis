@@ -23,7 +23,7 @@
 <p class="hint">Pick your app's files: <code>index.html</code>, and by convention <code>app_name.css</code> and <code>app_name.js</code>. Images and other files can come too. They become an app on this chassis, listed under Imported apps; publish it from there when you're ready.</p>
 <p class="hint">Refer to the other files from <code>index.html</code> by plain relative names (<code>app_name.js</code>, not <code>/app_name.js</code>), so the app works wherever it's served from.</p>
 <p class="hint">Uploading again under the same name updates that app: it keeps its namespace and its data, but the files you upload replace all of its files, so include every file it needs. Only an unpublished app this chassis can write is updated; published apps and read-only imports are refused.</p>
-<p class="hint">For tables and SQL, add <code>&lt;script src="fauxql.js"&gt;&lt;/script&gt;</code> to <code>index.html</code>: every chassis serves fauxql to its apps, so you don't need to upload it. See <code>FAUXQL.md</code> and <code>APP-DATA.md</code> in the chassis repository for how to use it and where an app's data should live.</p>
+<p class="hint">Ready-made libraries - <code>fauxql.js</code> for tables and SQL, <code>chat-widget.js</code>, <code>payment-widget.js</code> - come from the network's root document. Load one from <code>index.html</code> with a plain relative name (<code>&lt;script src="fauxql.js"&gt;&lt;/script&gt;</code>) and leave it out of your files: this page adds the root's copy to the upload, and the app keeps that version until you upload again. A copy you include yourself wins. Chassis serves only the files an app was uploaded with. See <code>FAUXQL.md</code>, <code>PAYMENTS.md</code> and <code>APP-DATA.md</code> in the chassis repository.</p>
 
 <form id="uploadForm">
   <label for="appName">App name</label>
@@ -55,6 +55,45 @@ const statusLine = document.getElementById('status');
 const MAX_BYTES = 6 * 1024 * 1024;
 const NAME_OK = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$/;
 let blocking = true;
+// Library files this upload takes from the root document's libs/ because
+// index.html loads them and the picked files don't include them:
+// [{name, size, content_base64}].
+let added = [];
+
+// The root document's libs/ entries, by file name: {hash, url}. Read once
+// per page with the ordinary document routes; empty when the chassis has
+// no root or the root has no libs/.
+let rootLibs = null;
+async function loadRootLibs() {
+  if (rootLibs) return rootLibs;
+  rootLibs = new Map();
+  try {
+    const root = await (await fetch(pathPrefix() + '/root-namespace')).json();
+    if (!root.namespace) return rootLibs;
+    const base = pathPrefix() + '/documents/' + root.namespace;
+    const entries = await (await fetch(base + '/doc?prefix=libs/')).json();
+    for (const entry of entries) {
+      const name = entry.key.slice('libs/'.length);
+      if (NAME_OK.test(name) && entry.hash && entry.size > 0) {
+        rootLibs.set(name, { size: entry.size, url: base + '/blob/' + entry.hash + '/' + encodeURIComponent(name) });
+      }
+    }
+  } catch (_) {
+    // No libraries then; the missing-file warning still shows.
+  }
+  return rootLibs;
+}
+
+function base64Bytes(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+function sizeText(size) {
+  return size < 1024 ? size + ' bytes' : Math.round(size / 1024) + ' KB';
+}
 
 function line(text, cls) {
   const p = document.createElement('p');
@@ -70,11 +109,12 @@ async function review() {
   fileList.textContent = '';
   checks.textContent = '';
   blocking = false;
+  added = [];
   let total = 0;
   for (const f of files) {
     total += f.size;
     const li = document.createElement('li');
-    li.textContent = f.name + ' (' + (f.size < 1024 ? f.size + ' bytes' : Math.round(f.size / 1024) + ' KB') + ')';
+    li.textContent = f.name + ' (' + sizeText(f.size) + ')';
     fileList.appendChild(li);
     if (!NAME_OK.test(f.name)) {
       line(f.name + ': file names may only use letters, digits, ".", "-" and "_", and can\'t start with a dot.', 'error');
@@ -83,10 +123,6 @@ async function review() {
   }
   if (files.length && !files.some(f => f.name === 'index.html')) {
     line('An app needs an index.html.', 'error');
-    blocking = true;
-  }
-  if (total > MAX_BYTES) {
-    line('These files come to ' + Math.round(total / 1024 / 1024 * 10) / 10 + ' MB; an upload can be at most 6 MB.', 'error');
     blocking = true;
   }
   const index = files.find(f => f.name === 'index.html');
@@ -98,10 +134,40 @@ async function review() {
         line('index.html doesn\'t mention ' + f.name + ', so it may never load.', 'warn');
       }
     }
+    // Scripts and stylesheets index.html loads by a plain relative name
+    // must be in the upload: chassis serves nothing an app didn't ship.
+    const names = new Set(files.map(f => f.name));
+    const loaded = [...html.matchAll(/<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"'\/?#:]+)["']/gi)].map(m => m[1]);
+    const libs = await loadRootLibs();
+    for (const name of new Set(loaded)) {
+      if (names.has(name)) continue;
+      const lib = libs.get(name);
+      if (!lib) {
+        line('index.html loads ' + name + ', which isn\'t among these files, so it won\'t load. Add it to the upload.', 'warn');
+        continue;
+      }
+      try {
+        const response = await fetch(lib.url);
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const buffer = await response.arrayBuffer();
+        added.push({ name, size: buffer.byteLength, content_base64: base64Bytes(buffer) });
+        total += buffer.byteLength;
+        const li = document.createElement('li');
+        li.textContent = name + ' (' + sizeText(buffer.byteLength) + ') - added from the root document\'s libraries';
+        fileList.appendChild(li);
+      } catch (error) {
+        line('Couldn\'t fetch ' + name + ' from the root document\'s libraries (' + error.message + '); add it to the upload yourself.', 'error');
+        blocking = true;
+      }
+    }
     const rooted = [...html.matchAll(/(?:src|href)\s*=\s*["']\/(?!\/)([^"']*)["']/gi)].map(m => '/' + m[1]);
     if (rooted.length) {
       line('index.html refers to ' + rooted.slice(0, 3).join(', ') + (rooted.length > 3 ? ' and more' : '') + ' with a leading "/". Use a plain relative name instead, or the app may break when served through a proxy.', 'warn');
     }
+  }
+  if (total > MAX_BYTES) {
+    line('These files come to ' + Math.round(total / 1024 / 1024 * 10) / 10 + ' MB; an upload can be at most 6 MB.', 'error');
+    blocking = true;
   }
   if (!files.length) blocking = true;
   button.disabled = blocking || !nameInput.value.trim();
@@ -127,6 +193,7 @@ document.getElementById('uploadForm').addEventListener('submit', async (event) =
   statusLine.textContent = 'Uploading...';
   try {
     const files = await Promise.all([...filesInput.files].map(async f => ({ path: f.name, content_base64: await base64(f) })));
+    for (const lib of added) files.push({ path: lib.name, content_base64: lib.content_base64 });
     const response = await fetch(pathPrefix() + '/upload-app', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

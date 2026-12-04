@@ -23,11 +23,11 @@ for any other app data.
 </script>
 ```
 
-Every chassis serves `fauxql.js` to every app: a relative
-`<script src="fauxql.js">` loads chassis's own copy, on any mount, with
-nothing to upload. An app that puts its own `fauxql.js` in its files gets
-that one instead, which is how to pin a version: the built-in copy changes
-when chassis is upgraded. `query`
+An app ships `fauxql.js` in its own files, like any other script: copy
+`clients/fauxql/fauxql.js` next to its `index.html` and load it with a
+relative `<script src="fauxql.js">`, which works on any mount. Chassis
+doesn't serve a copy of its own, so the version an app uses is the one it
+shipped. (Apps made with create-app get it automatically.) `query`
 returns an array of row objects for `SELECT`, and `{changes}` for
 everything else. Always pass values as `?` parameters rather than
 building them into the SQL text.

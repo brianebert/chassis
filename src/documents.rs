@@ -349,8 +349,8 @@ pub(crate) async fn watch_namespace_directory_command(
             directory_ticket,
             key_prefix,
         ) => {}
-        result = tokio::signal::ctrl_c() => {
-            result.context("waiting for ctrl-c")?;
+        result = shutdown_signal() => {
+            result?;
             println!("shutting down namespace directory watch");
         }
     }

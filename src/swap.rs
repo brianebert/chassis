@@ -1098,6 +1098,9 @@ pub(crate) async fn swap_request(
     if peer == endpoint.id().to_string() {
         anyhow::bail!("that's this chassis");
     }
+    // Taking the quote needs bitcoind; find out now, not after the maker
+    // has quoted and the quote has lapsed.
+    bitcoind().await?;
     let seed = load_wallet_seed(config).await?;
     let taker_stellar = wallet_account_id(&seed);
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
@@ -1123,6 +1126,8 @@ pub(crate) async fn swap_request(
 /// Maker: quotes a request - signs the escrow as one transaction and sends
 /// it. Nothing is on Stellar until the taker submits it, within QUOTE_SECS.
 pub(crate) async fn swap_quote(endpoint: &Endpoint, config: &'static WalletConfig, id: &str) -> Result<serde_json::Value> {
+    // Watching for the taker's lock and redeeming it needs bitcoind.
+    bitcoind().await?;
     let net = bitcoin_network()?;
     let seed = load_wallet_seed(config).await?;
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;

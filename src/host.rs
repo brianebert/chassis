@@ -133,6 +133,26 @@ pub(crate) async fn bind_listen_addresses(
     Ok(listeners)
 }
 
+/// Waits for Ctrl-C (SIGINT) or SIGTERM. SIGTERM is how launchd, systemd
+/// and `kill` stop a process; without a handler it kills chassis on the
+/// spot, and the blob store loses whatever it hasn't committed yet (it
+/// batches writes for up to a second), leaving document entries that point
+/// at blobs that are gone. Both signals take the same graceful path.
+pub(crate) async fn shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate()).context("listening for SIGTERM")?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.context("waiting for Ctrl-C")?,
+            _ = terminate.recv() => println!("SIGTERM received; shutting down"),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.context("waiting for Ctrl-C")?;
+    Ok(())
+}
+
 pub(crate) async fn serve_empty_host_until_ctrl_c(
     store: FsStore,
     provider: SharedProviderInfo,
@@ -188,8 +208,8 @@ pub(crate) async fn serve_empty_host_until_ctrl_c(
                     }
                 });
             }
-            result = tokio::signal::ctrl_c() => {
-                result.context("waiting for Ctrl-C")?;
+            result = shutdown_signal() => {
+                result?;
                 break;
             }
             () = self_restart_notify().notified() => break,
@@ -1186,18 +1206,6 @@ pub(crate) async fn handle_empty_host_request(
                     }
                 }
             }
-            // Libraries chassis ships for every app (see FAUXQL.md): served
-            // only when the app's own files don't have one by that name, so
-            // an app that bundles its own copy keeps it.
-            if name == "fauxql.js" {
-                return write_async_http_response(
-                    &mut stream,
-                    "200 OK",
-                    "application/javascript; charset=utf-8",
-                    FAUXQL_JS.as_bytes(),
-                )
-                .await;
-            }
         }
     }
     // Every route this namespace could serve is generic and already handled
@@ -1211,10 +1219,6 @@ pub(crate) async fn handle_empty_host_request(
     )
     .await
 }
-
-/// fauxql (clients/fauxql/fauxql.js), compiled in so every app can load
-/// it as a relative `fauxql.js` without bundling it.
-pub(crate) const FAUXQL_JS: &str = include_str!("../clients/fauxql/fauxql.js");
 
 #[cfg(test)]
 mod tests {

@@ -371,6 +371,9 @@ pub(crate) async fn wallet_api(
                     value["destination"] = request_snapshot.destination.clone().into();
                     value["connected"] = connected.into();
                     value["wallet_exists"] = wallet_exists(config).into();
+                    // The approval page says which network the money is on.
+                    value["network_label"] = stellar().label.into();
+                    value["test_money"] = stellar().test_money.into();
                     value["usdc_balance"] = account.as_ref().and_then(usdc_balance).into();
                     value["pays_with"] = if pays_with_usdc { "USDC" } else { "XLM" }.into();
                     if !pays_with_usdc {

@@ -99,9 +99,9 @@
 # idempotent and cheap, see join_root_document in src/main.rs).
 #
 # Stopping it for real: `launchctl bootout` (see the printed command at the
-# end), not a bare `kill` - the binary only traps SIGINT (ctrl-c), not
-# SIGTERM, so launchd's own "stop" would otherwise just look like a crash
-# and get respawned by KeepAlive.
+# end), not a bare `kill` - KeepAlive respawns the job however it exits.
+# (SIGINT and SIGTERM both shut chassis down cleanly, committing pending
+# blob writes first.)
 
 set -euo pipefail
 

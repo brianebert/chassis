@@ -551,7 +551,7 @@ pub(crate) async fn run_apps_directory_watch_once(
         }
     };
     let known_ids: HashSet<EndpointId> = provider_addrs.iter().map(|addr| addr.id).collect();
-    for addr in root_doc_presence_ids(&doc, endpoint.id()).await {
+    for addr in presence_ids(&store, &docs, &doc, endpoint.id()).await {
         if !known_ids.contains(&addr.id) {
             provider_addrs.push(addr);
         }
