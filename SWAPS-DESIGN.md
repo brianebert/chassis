@@ -22,6 +22,7 @@ as the files move.
 - [After the bitcoin is locked](#after-the-bitcoin-is-locked) (both ways)
 - [The wallet page](#the-wallet-page-wallethtml) and
   [Chain access](#chain-access-bitcoin_rpcrs)
+- [Planned: the account-opening swap](#planned-the-account-opening-swap)
 - [Design notes and history](#design-notes-and-history): two-way swaps,
   the quote design and its testnet spike
 - [Known gaps](#known-gaps)
@@ -666,6 +667,141 @@ machine. The idea:
   a separate, publicly writable document, and the operator approves by
   copying it to `allow/`.
 - `any` and fixed id lists keep working, per network.
+
+## Planned: the account-opening swap
+
+**Not built.** A third way to start a swap, alongside the direct offer
+and request-and-quote, for one job: giving a taker who has bitcoin but no
+Stellar account a funded Stellar account. After it, the taker uses
+request-and-quote like anyone else. Stellar escrow stays the normal path
+because it's cheaper and faster; this flow exists only because a taker
+with no account can't pay the escrow fee that request-and-quote needs.
+
+**Fixed size: the taker receives 10 USDC**, in a new account holding
+2.5 XLM. Small and fixed, so neither side has much tied up if the other
+walks away, and a maker can offer it without judging each request.
+
+**Who it's for.** Only a taker whose Stellar key has no account on
+Horizon, once per key. The maker offers it only if its owner turns it on,
+with a cap on how many it has open at once.
+
+### Why the bitcoin goes first
+
+The taker has nothing on Stellar to pay an escrow fee with, so the maker
+needs another reason to believe the taker will follow through: the
+taker's bitcoin, locked and confirmed, before the maker locks anything.
+
+That only works if the **taker picks the secret**. If the maker held it,
+as in the other two flows, it could spend the taker's bitcoin and never
+create the escrow. So the roles of the hash lock reverse, as in a
+textbook atomic swap: whoever moves first holds the secret and gets the
+longer timeout.
+
+### Steps
+
+1. **Ask.** The taker asks for an account-opening swap. The maker
+   replies with the bitcoin amount to lock ([Pricing](#pricing)), its
+   bitcoin key for this swap, and the times. No transaction is signed
+   yet.
+2. **Lock bitcoin.** The taker picks a random secret and locks the
+   bitcoin under its hash, with the usual script (`htlc_script`): the
+   secret plus the maker's signature redeems, the taker refunds after
+   `refund_after`. It tells the maker the outpoint and the hash.
+3. **Escrow.** Once the lock has the agreed confirmations, the maker
+   creates and funds the escrow itself, as for a direct offer
+   (`create_escrow`), with 10.10 USDC and the extra XLM below. It sends the taker the
+   escrow and its transactions.
+4. **Claim.** The taker checks the escrow (`validate_escrow`, minus the
+   check that the taker's account exists) and submits the payout. That
+   puts the secret on the Stellar ledger: a hash signer's "signature" is
+   the secret itself.
+5. **Redeem.** The maker reads the secret from the payout transaction on
+   Horizon (new: today `preimage_from_spend` reads it from bitcoin) and
+   redeems the bitcoin.
+6. **Close.** The maker closes the escrow as soon as it's claimed, as for
+   a quote, and gets the rest of its XLM back.
+
+### The payout creates the account
+
+The payout (the buyer transaction) does, in one transaction:
+
+1. creates the taker's account from the escrow's XLM, with 2.5 XLM: 1 for
+   the account's minimum balance, 0.5 for the USDC trustline, and the rest
+   for fees and the escrow fee of the taker's first request-and-quote;
+2. adds the taker's USDC trustline (the taker signs the payout anyway);
+3. pays the taker 10 USDC, and the maker its 0.10 USDC fee (1% of what
+   was escrowed, as in the other flows).
+
+It only lands when the swap succeeds, so a failed swap gives the taker
+nothing: this is what stops it being a faucet, the reason creating the
+account inside a quote was dropped (see
+[Quotes](#quotes-fees-time-limit-competing-takers)). The escrow pays the
+transaction fees, so the taker needs no XLM to submit it. The maker funds
+the escrow with 2.5 XLM more than usual; the bitcoin covers it (below).
+
+### Pricing
+
+The taker receives exactly 10 USDC and 2.5 XLM. The bitcoin they lock
+pays for everything the maker spends to deliver that:
+
+```
+locked sats = ceil((10.10 USDC + 2.5 XLM in USD) / BTC price in USD * 1e8)
+            + redeem fee rate * 180 vbytes
+```
+
+- **10.10 USDC** is what the maker escrows: the taker's 10 plus the 1%
+  swap fee.
+- **2.5 XLM** is valued at the maker's XLM price when it quotes.
+- **The maker's redeem fee** is its bitcoin fee rate times the redeem's
+  180 vbytes (`spend_htlc`), so after redeeming the maker is left with the
+  bitcoin's value of 10.10 USDC and 2.5 XLM. The maker quotes the fee rate
+  with some headroom; if fees rise past it before the redeem, the maker
+  pays the difference, and if they fall it keeps the spare.
+- **The taker's own lock fee** is on top: it's paid to miners from the
+  taker's wallet when it locks, not part of the locked amount. The wallet
+  shows it next to the locked amount before the taker confirms.
+
+The quote states the locked amount, how it breaks down, and the prices it
+used. Prices are the maker's, as in request-and-quote; the taker sees
+them and can decline.
+
+### Timing
+
+Reversed from the other flows, because the maker redeems after the taker
+claims:
+
+| Time | Meaning |
+|---|---|
+| `reclaim_after` = escrow creation + W | The maker can reclaim the USDC |
+| `reclaim_after` − W/6 | The taker's own rule: it won't claim after this |
+| `refund_after` = `reclaim_after` + W/2 | The taker can refund the bitcoin |
+
+After the taker's last chance to claim, the maker has at least W/6 + W/2
+to read the secret and get its redeem confirmed before any refund is
+possible, which also covers median time past running an hour behind. If
+the maker never creates the escrow, the taker refunds after
+`refund_after`, losing time and miner fees. The taker's bitcoin is tied
+up longer than in the other flows: W after the maker escrows, plus W/2.
+
+### What's new and what's reused
+
+- **New:** the messages and states for this flow in `swap.rs`; the
+  reversed timing, here and in the wallet page's `swapNext`; reading the
+  secret from Stellar; a payout with the account creation; the maker's
+  setting and cap.
+- **Reused:** the bitcoin lock and its spends, `create_escrow`,
+  `validate_escrow`, closing early, and the wallet approval flow.
+
+### Costs to know
+
+- **Bitcoin miner fees are large next to $10.** The taker pays both: the
+  lock's fee from its wallet and the redeem's inside the locked amount.
+  At busy times together they can be a large share of the swap. The
+  taker sees the full cost before locking.
+- **The taker carries an absent maker's risk**: bitcoin tied up until
+  `refund_after` if the maker never escrows.
+- **The maker must stay online** after the taker claims, to redeem before
+  `refund_after`.
 
 ## Design notes and history
 
