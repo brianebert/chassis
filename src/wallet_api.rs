@@ -250,7 +250,15 @@ pub(crate) async fn wallet_api(
                     request.get("phrase").and_then(|v| v.as_str()).unwrap_or_default().to_string()
                 };
                 let seed = wallet::seed_from_phrase(&phrase, passphrase)?;
+                // New words have no history before now; restored ones go
+                // back to the date given, or to block 1.
+                let birthday = if route == "create" {
+                    Some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())
+                } else {
+                    request.get("since").and_then(|v| v.as_u64())
+                };
                 store_new_wallet(config, seed).await?;
+                save_wallet_birthday(config, birthday)?;
                 (phrase, seed)
             };
             let mut response = serde_json::json!({ "account_id": wallet_account_id(&seed) });

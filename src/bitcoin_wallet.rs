@@ -153,6 +153,69 @@ fn esplora_url(net: &BitcoinNetwork) -> String {
 
 /// Blocks fetched and applied at a time when scanning with bitcoind.
 const RPC_SYNC_CHUNK: u32 = 100;
+/// When the wallet's words were made (or, for restored words, the date the
+/// user gave), as Unix seconds, in the wallet directory. A bitcoind scan
+/// starts there instead of at block 1.
+const BITCOIN_BIRTHDAY_FILE: &str = "bitcoin-birthday";
+/// How far before the birthday the scan starts: block times can be hours
+/// off, and median time past (what the search goes by) lags behind them.
+const BITCOIN_BIRTHDAY_MARGIN_SECS: u64 = 24 * 3600;
+/// How long one request reads blocks before answering with its progress.
+const BITCOIN_REQUEST_SCAN_BUDGET: Duration = Duration::from_secs(15);
+/// The background scanner reads in slices this long, letting requests in
+/// between, and checks this often when there's nothing to scan.
+const BITCOIN_BACKGROUND_SCAN_SLICE: Duration = Duration::from_secs(10);
+const BITCOIN_BACKGROUND_SCAN_IDLE: Duration = Duration::from_secs(30);
+
+/// Records the wallet's birthday (or removes it: restored words with no
+/// date given scan from block 1).
+pub(crate) fn save_wallet_birthday(config: &WalletConfig, unix: Option<u64>) -> Result<()> {
+    let path = config.dir.join(BITCOIN_BIRTHDAY_FILE);
+    let _ = std::fs::remove_file(&path);
+    match unix {
+        Some(unix) => write_private_file(&path, unix.to_string().as_bytes()),
+        None => Ok(()),
+    }
+}
+
+fn wallet_birthday() -> Option<u64> {
+    let config = wallet_config()?;
+    std::fs::read_to_string(config.dir.join(BITCOIN_BIRTHDAY_FILE)).ok()?.trim().parse().ok()
+}
+
+/// A scan that ran out of time before reaching the tip; it carries on with
+/// the next request or the background scanner.
+#[derive(Debug)]
+pub(crate) struct StillScanning {
+    pub(crate) height: u32,
+    pub(crate) tip: u32,
+}
+
+impl std::fmt::Display for StillScanning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the bitcoin wallet is still reading the chain (block {} of {}); try again shortly", self.height, self.tip)
+    }
+}
+
+impl std::error::Error for StillScanning {}
+
+/// The lowest height whose median time past is at or after `since` (median
+/// time past never goes down, so it can be searched), or `tip` + 1.
+async fn first_height_since(rpc: &BitcoinRpc, since: u64, tip: u32) -> Result<u32> {
+    let (mut low, mut high) = (1u32, tip + 1);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let hash = rpc.block_hash(middle).await?;
+        let info = rpc.call("getblock", serde_json::json!([hash.to_string(), 1])).await?;
+        let median_time = info["mediantime"].as_u64().context("getblock has no mediantime")?;
+        if median_time >= since {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    Ok(low)
+}
 
 /// How this chassis sees the bitcoin chain.
 pub(crate) enum BitcoinBackend {
@@ -343,13 +406,16 @@ fn bitcoin_state() -> &'static tokio::sync::Mutex<Option<BitcoinState>> {
 /// Brings the in-memory wallet up to date with the chain. Esplora: a full
 /// scan the first time (finds every address ever used from these words),
 /// then just the addresses already known. bitcoind: every block since the
-/// last one applied (all of them the first time, which is fine for regtest
-/// and nothing else), then the mempool.
+/// last one applied - the first time, from the wallet's birthday if it has
+/// one, else from block 1 - then the mempool. With a `deadline`, a bitcoind
+/// scan that hasn't reached the tip by then stops with `StillScanning`; its
+/// progress is kept.
 async fn synced<'a>(
     state: &'a mut Option<BitcoinState>,
     seed: &wallet::Seed,
     net: &BitcoinNetwork,
     backend: &BitcoinBackend,
+    deadline: Option<Instant>,
 ) -> Result<&'a mut Wallet> {
     let key = (wallet_account_id(seed), net.name);
     if state.as_ref().is_none_or(|s| s.key != key) {
@@ -392,11 +458,38 @@ async fn synced<'a>(
             // lets the next request carry on instead of starting over -
             // which, once the chain took longer than one request to read
             // through a serving chassis, meant it never finished.
-            let mut from = current.rpc_tip.map_or(1, |(height, _)| height + 1);
+            let mut from = match current.rpc_tip {
+                Some((height, _)) => height + 1,
+                None => match wallet_birthday() {
+                    Some(birthday) => {
+                        let start = first_height_since(rpc, birthday.saturating_sub(BITCOIN_BIRTHDAY_MARGIN_SECS), tip).await?.max(1);
+                        println!("chassis wallet: scanning bitcoin {} from block {start}, the wallet's birthday", net.name);
+                        start
+                    }
+                    None => 1,
+                },
+            };
             while from <= tip {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Err(StillScanning { height: from - 1, tip }.into());
+                }
                 let to = (from + RPC_SYNC_CHUNK - 1).min(tip);
                 for (height, block) in rpc.blocks(from, to).await? {
-                    current.wallet.apply_block(&block, height).context("applying a block")?;
+                    let follows = match current.rpc_tip {
+                        Some((last, _)) => last + 1 == height,
+                        None => height == 1,
+                    };
+                    if follows {
+                        current.wallet.apply_block(&block, height).context("applying a block")?;
+                    } else {
+                        // The first block of a scan from the birthday: joined
+                        // to the only block the wallet has, genesis.
+                        let base = current.wallet.latest_checkpoint().block_id();
+                        current
+                            .wallet
+                            .apply_block_connected_to(&block, height, base)
+                            .map_err(|error| anyhow::anyhow!("applying block {height}: {error}"))?;
+                    }
                     current.rpc_tip = Some((height, block.block_hash()));
                 }
                 // Saved chunk by chunk, so a restart mid-scan resumes too.
@@ -419,7 +512,19 @@ pub(crate) async fn bitcoin_status(seed: &wallet::Seed) -> Result<serde_json::Va
     let net = bitcoin_network()?;
     let backend = bitcoin_backend(&net).await?;
     let mut state = bitcoin_state().lock().await;
-    let wallet = synced(&mut state, seed, &net, &backend).await?;
+    let wallet = match synced(&mut state, seed, &net, &backend, Some(Instant::now() + BITCOIN_REQUEST_SCAN_BUDGET)).await {
+        Ok(wallet) => wallet,
+        Err(error) => {
+            let Some(progress) = error.downcast_ref::<StillScanning>() else { return Err(error) };
+            return Ok(serde_json::json!({
+                "network": net.name,
+                "scanning": { "height": progress.height, "tip": progress.tip },
+                "explorer_tx": net.explorer_tx,
+                "faucet": net.faucet,
+                "test_money": net.test_money,
+            }));
+        }
+    };
     let address = wallet.next_unused_address(KeychainKind::External);
     let balance = wallet.balance();
     let mut recent: Vec<_> = wallet
@@ -479,7 +584,7 @@ pub(crate) async fn bitcoin_pay_to_script(
         None => backend.fee_rate_sat_vb().await,
     });
     let mut state = bitcoin_state().lock().await;
-    let wallet = synced(&mut state, seed, &net, &backend).await?;
+    let wallet = synced(&mut state, seed, &net, &backend, Some(Instant::now() + BITCOIN_REQUEST_SCAN_BUDGET)).await?;
     let mut psbt = {
         let mut builder = wallet.build_tx();
         builder.add_recipient(script_pubkey, Amount::from_sat(sats)).fee_rate(fee_rate);
@@ -523,12 +628,79 @@ pub(crate) async fn bitcoin_receive_script(seed: &wallet::Seed) -> Result<Script
     let net = bitcoin_network()?;
     let backend = bitcoin_backend(&net).await?;
     let mut state = bitcoin_state().lock().await;
-    let wallet = synced(&mut state, seed, &net, &backend).await?;
+    let wallet = synced(&mut state, seed, &net, &backend, Some(Instant::now() + BITCOIN_REQUEST_SCAN_BUDGET)).await?;
     let script = wallet.reveal_next_address(KeychainKind::External).address.script_pubkey();
     if let Some(current) = state.as_mut() {
         current.persist();
     }
     Ok(script)
+}
+
+/// Carries a bitcoind wallet's first scan on in the background, a slice at
+/// a time, so it finishes whether or not the wallet page is open. It holds
+/// the words' seed only while a scan is unfinished (one Keychain read per
+/// scan), and stops once the scan reaches the tip; requests keep the wallet
+/// current after that.
+pub(crate) fn spawn_bitcoin_scanner() {
+    tokio::spawn(async move {
+        let mut seed: Option<wallet::Seed> = None;
+        let mut last_error = String::new();
+        loop {
+            let busy = match scan_in_background(&mut seed).await {
+                Ok(busy) => busy,
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    if error != last_error {
+                        eprintln!("chassis wallet: background bitcoin scan: {error}");
+                        last_error = error;
+                    }
+                    false
+                }
+            };
+            if !busy {
+                seed = None;
+            }
+            // Yield between slices so a waiting request gets the wallet.
+            tokio::time::sleep(if busy { Duration::from_millis(200) } else { BITCOIN_BACKGROUND_SCAN_IDLE }).await;
+        }
+    });
+}
+
+/// One slice of the background scan; true while there is more to read.
+async fn scan_in_background(seed: &mut Option<wallet::Seed>) -> Result<bool> {
+    let Some(config) = wallet_config() else { return Ok(false) };
+    if !wallet_exists(config) || BitcoinRpc::from_settings()?.is_none() {
+        return Ok(false);
+    }
+    let net = bitcoin_network()?;
+    {
+        let state = bitcoin_state().lock().await;
+        let finished = match state.as_ref() {
+            Some(current) if current.key.1 == net.name => current.scanned,
+            // Nothing in memory yet: go by the saved state, without the seed.
+            _ => saved_state_path(net.name)
+                .and_then(|path| std::fs::read(path).ok())
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|saved| saved["scanned"] == true),
+        };
+        if finished {
+            return Ok(false);
+        }
+    }
+    let backend = bitcoin_backend(&net).await?;
+    if seed.is_none() {
+        *seed = Some(load_wallet_seed(config).await?);
+    }
+    let words = seed.as_ref().expect("just loaded");
+    let mut state = bitcoin_state().lock().await;
+    match synced(&mut state, words, &net, &backend, Some(Instant::now() + BITCOIN_BACKGROUND_SCAN_SLICE)).await {
+        Ok(_) => {
+            println!("chassis wallet: bitcoin {} scan reached the tip", net.name);
+            Ok(false)
+        }
+        Err(error) if error.downcast_ref::<StillScanning>().is_some() => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

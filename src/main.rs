@@ -435,6 +435,7 @@ async fn serve_document_host(
         println!("{line}");
     }
     spawn_swap_driver(endpoint.clone());
+    spawn_bitcoin_scanner();
     let provider_info_path = bottom_up_dir.join(PROVIDER_INFO_FILE);
     let persisted_provider_info = load_provider_info(&provider_info_path)
         .await

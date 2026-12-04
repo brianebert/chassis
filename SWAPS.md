@@ -110,12 +110,14 @@ its own network.
   network that is anyone running chassis. The calls only read the chain
   or broadcast a transaction, so the risk is load, not theft; list
   endpoint ids to limit it.
-- **Regtest only, in practice.** A wallet's first scan reads every block
-  from block 1, so on signet or testnet4 a new client would pull the whole
-  chain through the serving chassis once. After that it keeps its place
-  (see [The bitcoin wallet](#the-bitcoin-wallet)) and reads only new
-  blocks.
-- **One network per serving chassis:** the one its own bitcoind is on.
+- **A wallet's first scan starts at its birthday.** Words made on a
+  chassis record when (`bitcoin-birthday` in the wallet directory), and the
+  scan starts a day before that, so a new wallet reads a few hundred
+  blocks, not the whole chain. Restored words scan from the "first used"
+  date given when restoring, or from block 1 if none was given. The scan
+  runs in the background whether or not the wallet page is open; the page
+  shows its progress. After that the wallet keeps its place (see
+  [The bitcoin wallet](#the-bitcoin-wallet)) and reads only new blocks.
   The client checks the chain matches its `BOTTOM_UP_BITCOIN_NETWORK`.
 
 ## Swaps

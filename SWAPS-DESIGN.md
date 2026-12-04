@@ -909,14 +909,20 @@ and windows too short for median-time-past lag on public networks.
 The redeem and refund are now replaced with a higher fee until they
 confirm (Bitcoin fee bumps, above).
 
-- **A new wallet's first scan starts from block 1** with a bitcoind
-  backend, so on signet or testnet4 it reads the whole chain once. In
-  practice the bitcoind backend, and so swaps, is regtest-only for now. The
-  scan applies blocks 100 at a time (`RPC_SYNC_CHUNK`), so when it outlasts
-  a page request (30 seconds) the next request carries on from where it
-  stopped. After that the wallet keeps its place across restarts (below).
-  A start height for new wallets (the tip when the words were made) would
-  remove even the first scan; restored words would still need it.
+- **Restored words with no date scan from block 1** with a bitcoind
+  backend, reading the whole chain once (about 165,000 blocks on testnet4,
+  hours over iroh). Words made on a chassis record their birthday
+  (`bitcoin-birthday`, written by `create`; `restore` takes an optional
+  `since`), and the first scan starts at the first block whose median time
+  past is a day before it (`first_height_since`, a binary search over
+  `getblock`), joining that block to genesis
+  (`apply_block_connected_to`). Scans apply 100 blocks at a time
+  (`RPC_SYNC_CHUNK`); a request reads for at most 15 s and the page shows
+  the progress (`StillScanning`), and `spawn_bitcoin_scanner` carries an
+  unfinished first scan on in 10 s slices, holding the seed only until it
+  reaches the tip. After that the wallet keeps its place across restarts
+  (below). Measured on testnet4 through the mini: the birthday search took
+  about 40 s, then about 340 blocks to the tip.
 - **The saved wallet state grows with the chain.** BDK keeps a checkpoint
   for every block applied, so `bitcoin-<network>.json` holds one per block
   (about 2,400 on the regtest chain: 185 KB for a wallet with 4
