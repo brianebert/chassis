@@ -303,6 +303,9 @@ struct BitcoinState {
     /// bitcoind backend: the last block applied, to continue from (and to
     /// notice a reorg under it).
     rpc_tip: Option<(u32, BlockHash)>,
+    /// bitcoind backend: where the first scan starts, once the birthday
+    /// search has found it (kept so a scan cut short doesn't search again).
+    scan_from: Option<u32>,
     /// Everything the wallet has learned, kept so it can be saved
     /// (`persist`) and loaded after a restart instead of rescanned.
     changeset: ChangeSet,
@@ -330,7 +333,7 @@ impl BitcoinState {
         let mut wallet = watch_only_wallet(seed, net)?;
         // A new wallet stages its descriptors, network and genesis block.
         let changeset = wallet.take_staged().unwrap_or_default();
-        Ok(Self { key, wallet, scanned: false, rpc_tip: None, changeset })
+        Ok(Self { key, wallet, scanned: false, rpc_tip: None, scan_from: None, changeset })
     }
 
     /// The saved state for these words and this network, if there is one
@@ -361,7 +364,7 @@ impl BitcoinState {
         match loaded {
             Ok(Some(wallet)) => {
                 println!("chassis wallet: loaded the bitcoin {} wallet, last block applied {:?}", net.name, saved.rpc_tip.map(|(h, _)| h));
-                Some(Self { key: key.clone(), wallet, scanned: saved.scanned, rpc_tip: saved.rpc_tip, changeset: saved.changeset })
+                Some(Self { key: key.clone(), wallet, scanned: saved.scanned, rpc_tip: saved.rpc_tip, scan_from: None, changeset: saved.changeset })
             }
             Ok(None) => None,
             Err(error) => {
@@ -458,21 +461,30 @@ async fn synced<'a>(
             // lets the next request carry on instead of starting over -
             // which, once the chain took longer than one request to read
             // through a serving chassis, meant it never finished.
-            let mut from = match current.rpc_tip {
-                Some((height, _)) => height + 1,
-                None => match wallet_birthday() {
-                    Some(birthday) => {
-                        let start = first_height_since(rpc, birthday.saturating_sub(BITCOIN_BIRTHDAY_MARGIN_SECS), tip).await?.max(1);
-                        println!("chassis wallet: scanning bitcoin {} from block {start}, the wallet's birthday", net.name);
-                        start
-                    }
-                    None => 1,
-                },
+            let mut from = match (current.rpc_tip, current.scan_from) {
+                (Some((height, _)), _) => height + 1,
+                (None, Some(start)) => start,
+                (None, None) => {
+                    let start = match wallet_birthday() {
+                        Some(birthday) => {
+                            let start = first_height_since(rpc, birthday.saturating_sub(BITCOIN_BIRTHDAY_MARGIN_SECS), tip).await?.max(1);
+                            println!("chassis wallet: scanning bitcoin {} from block {start}, the wallet's birthday", net.name);
+                            start
+                        }
+                        None => 1,
+                    };
+                    current.scan_from = Some(start);
+                    start
+                }
             };
+            // At least one chunk per call, even past the deadline (the
+            // birthday search can use it all up), so every call progresses.
+            let mut first_chunk = true;
             while from <= tip {
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                if !first_chunk && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     return Err(StillScanning { height: from - 1, tip }.into());
                 }
+                first_chunk = false;
                 let to = (from + RPC_SYNC_CHUNK - 1).min(tip);
                 for (height, block) in rpc.blocks(from, to).await? {
                     let follows = match current.rpc_tip {
