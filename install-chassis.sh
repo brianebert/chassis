@@ -564,7 +564,7 @@ if [ -z "$NETWORK" ] && [ -n "$ADOPT" ]; then
 fi
 if [ -z "$NETWORK" ] && [ -z "$FROM_PKG" ] && { : </dev/tty; } 2>/dev/null; then
   echo "Which money network should this chassis's wallet, payments and swaps use?"
-  echo "  testnet - Stellar testnet and bitcoin signet: free test money, for trying things out"
+  echo "  testnet - Stellar testnet and bitcoin testnet4: free test money, for trying things out"
   echo "  mainnet - Stellar and bitcoin mainnet: real money"
   while [ -z "$NETWORK" ]; do
     printf "Network [testnet/mainnet] (testnet): "

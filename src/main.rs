@@ -418,7 +418,8 @@ async fn serve_document_host(
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(DOCS_ALPN, docs.clone())
         .accept(SWAP_ALPN, SwapProtocol)
-        .accept(BITCOIN_RPC_ALPN, BitcoinRpcProtocol)
+        .accept(BITCOIN_RPC_ALPN, BitcoinRpcProtocol { v1: false })
+        .accept(BITCOIN_RPC_V1_ALPN, BitcoinRpcProtocol { v1: true })
         // Registered unconditionally, same as the other three handlers -
         // harmless when telemetry isn't configured for this chassis, since
         // ClientHost's own auth (verify_rcan) rejects any dial-in that

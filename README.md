@@ -53,7 +53,7 @@ The installer runs chassis under `launchd` on port 4919. Open
 [http://localhost:4919/](http://localhost:4919/) to see the apps.
 
 It asks which money network the wallet, payments and swaps use:
-`testnet` (Stellar testnet and bitcoin signet, free test money) or
+`testnet` (Stellar testnet and bitcoin testnet4, free test money) or
 `mainnet` (real money). `--testnet` or `--mainnet` answers in advance;
 with no terminal to ask in, as from the `.pkg`, it uses testnet. Updates
 never change it. To switch later, change `BOTTOM_UP_STELLAR_NETWORK` in
@@ -167,10 +167,10 @@ Useful settings, all environment variables:
 | `BOTTOM_UP_STELLAR_NETWORK` | `testnet` (default) or `mainnet`: the Stellar network for the wallet, payments and swaps. Mainnet is real money. |
 | `BOTTOM_UP_STELLAR_HORIZON_URL` | Another Horizon server for the same network. Default: SDF's. |
 | `BOTTOM_UP_CREATE_APP_STELLAR_DESTINATION` | Where create-app sessions are paid, instead of the built-in address for the network. |
-| `BOTTOM_UP_BITCOIN_NETWORK` | `mainnet`, `signet`, `testnet4` or `regtest`. Must match the Stellar network: mainnet with mainnet, a test network with testnet. Unset, it follows Stellar: `mainnet` or `signet`. |
+| `BOTTOM_UP_BITCOIN_NETWORK` | `mainnet`, `signet`, `testnet4` or `regtest`. Must match the Stellar network: mainnet with mainnet, a test network with testnet. Unset, it follows Stellar: `mainnet` or `testnet4`. |
 | `BOTTOM_UP_BITCOIN_ESPLORA_URL` | Custom Esplora server for the bitcoin wallet. |
 | `BOTTOM_UP_BITCOIN_RPC_URL`, `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A bitcoind JSON-RPC endpoint and its `user:password` file. Required for regtest and swaps. |
-| `BOTTOM_UP_BITCOIN_RPC_PEER`, `BOTTOM_UP_BITCOIN_RPC_SERVE` | Use another chassis's bitcoind over iroh, or serve this one's to other chassis. See [SWAPS.md](SWAPS.md#bitcoind-over-iroh). |
+| `BOTTOM_UP_BITCOIN_RPC_PEER`, `BOTTOM_UP_BITCOIN_RPC_SERVE` | Use another chassis's bitcoind over iroh, or serve bitcoinds (one access list per network) to other chassis. See [SWAPS.md](SWAPS.md#bitcoind-over-iroh). |
 | `BOTTOM_UP_SWAP_WINDOW_SECS` | Default swap window, in seconds; a maker can pick another per offer. See [SWAPS.md](SWAPS.md#the-bitcoin-wallet) for these settings and their security implications. |
 
 To join the public network from a source build, a chassis needs the root

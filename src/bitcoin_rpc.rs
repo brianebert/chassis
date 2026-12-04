@@ -12,12 +12,14 @@ use super::*;
 // reqwest client; batched where a sync would otherwise make one round trip
 // per block.
 //
-// Or over iroh: BOTTOM_UP_BITCOIN_RPC_PEER names another chassis that has a
-// bitcoind and serves it (BOTTOM_UP_BITCOIN_RPC_SERVE), so a chassis with no
-// route to that bitcoind - no VPN, no open port - still gets a full backend.
-// The serving chassis keeps the credentials and forwards only the read and
-// broadcast calls below; everything else (wallet calls, stop, generate...) is
-// refused. See SWAPS.md.
+// Or over iroh: BOTTOM_UP_BITCOIN_RPC_PEER names another chassis that serves
+// a bitcoind for this chassis's network (BOTTOM_UP_BITCOIN_RPC_SERVE), so a
+// chassis with no route to that bitcoind - no VPN, no open port - still gets
+// a full backend. Each request names its network. A serving chassis can
+// serve several networks, each from its own bitcoind and each with its own
+// access list; it keeps the credentials and forwards only the read and
+// broadcast calls below; everything else (wallet calls, stop, generate...)
+// is refused. See SWAPS.md.
 
 use bdk_wallet::bitcoin::{consensus::encode::deserialize_hex, Block, BlockHash, OutPoint, Transaction, Txid};
 
@@ -25,7 +27,11 @@ pub(crate) const BITCOIN_RPC_URL_ENV: &str = "BOTTOM_UP_BITCOIN_RPC_URL";
 pub(crate) const BITCOIN_RPC_AUTH_FILE_ENV: &str = "BOTTOM_UP_BITCOIN_RPC_AUTH_FILE";
 pub(crate) const BITCOIN_RPC_PEER_ENV: &str = "BOTTOM_UP_BITCOIN_RPC_PEER";
 pub(crate) const BITCOIN_RPC_SERVE_ENV: &str = "BOTTOM_UP_BITCOIN_RPC_SERVE";
-pub(crate) const BITCOIN_RPC_ALPN: &[u8] = b"chassis/bitcoin-rpc/1";
+/// Version 2: each request names its network (`{"network", "request"}`).
+pub(crate) const BITCOIN_RPC_ALPN: &[u8] = b"chassis/bitcoin-rpc/2";
+/// Version 1, still served for chassis built before version 2: a bare
+/// JSON-RPC body, taken to be for the serving chassis's own network.
+pub(crate) const BITCOIN_RPC_V1_ALPN: &[u8] = b"chassis/bitcoin-rpc/1";
 const RPC_BATCH: usize = 50;
 /// Smaller over iroh, so one reply of whole blocks stays well under the cap.
 const RPC_IROH_BATCH: usize = 10;
@@ -57,7 +63,7 @@ pub(crate) fn set_bitcoin_rpc_endpoint(endpoint: &Endpoint) {
 #[derive(Clone)]
 enum RpcTransport {
     Http { url: String, user: String, password: String, http: reqwest::Client },
-    Iroh { peer: EndpointId },
+    Iroh { peer: EndpointId, network: &'static str },
 }
 
 #[derive(Clone)]
@@ -69,7 +75,9 @@ impl std::fmt::Debug for BitcoinRpc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.transport {
             RpcTransport::Http { url, .. } => f.debug_struct("BitcoinRpc").field("url", url).finish_non_exhaustive(),
-            RpcTransport::Iroh { peer } => f.debug_struct("BitcoinRpc").field("peer", &peer.fmt_short().to_string()).finish(),
+            RpcTransport::Iroh { peer, network } => {
+                f.debug_struct("BitcoinRpc").field("peer", &peer.fmt_short().to_string()).field("network", network).finish()
+            }
         }
     }
 }
@@ -85,24 +93,29 @@ impl BitcoinRpc {
         }
         if let Some(peer) = peer {
             let peer: EndpointId = peer.trim().parse().with_context(|| format!("{BITCOIN_RPC_PEER_ENV} isn't a chassis endpoint id"))?;
-            return Ok(Some(Self { transport: RpcTransport::Iroh { peer } }));
+            let network = bitcoin_network()?.name;
+            return Ok(Some(Self { transport: RpcTransport::Iroh { peer, network } }));
         }
         let Some(url) = url else {
             return Ok(None);
         };
-        let path = std::env::var(BITCOIN_RPC_AUTH_FILE_ENV)
-            .ok()
-            .filter(|p| !p.trim().is_empty())
-            .with_context(|| format!("{BITCOIN_RPC_URL_ENV} is set, so {BITCOIN_RPC_AUTH_FILE_ENV} must name a file holding user:password"))?;
-        let auth = std::fs::read_to_string(&path).with_context(|| format!("reading {BITCOIN_RPC_AUTH_FILE_ENV} ({path})"))?;
+        let path = std::env::var(BITCOIN_RPC_AUTH_FILE_ENV).ok().filter(|p| !p.trim().is_empty());
+        Self::http(&url, path.as_deref(), BITCOIN_RPC_URL_ENV, BITCOIN_RPC_AUTH_FILE_ENV).map(Some)
+    }
+
+    /// A direct client for `url`, with `user:password` (or bitcoind's
+    /// .cookie) read from `auth_path`; the env names are for error messages.
+    fn http(url: &str, auth_path: Option<&str>, url_env: &str, auth_env: &str) -> Result<Self> {
+        let path = auth_path.with_context(|| format!("{url_env} is set, so {auth_env} must name a file holding user:password"))?;
+        let auth = std::fs::read_to_string(path).with_context(|| format!("reading {auth_env} ({path})"))?;
         let (user, password) = auth
             .trim()
             .split_once(':')
             .with_context(|| format!("{path} must hold user:password"))?;
         let http = reqwest::Client::builder().timeout(RPC_TIMEOUT).build().context("building the bitcoind client")?;
-        Ok(Some(Self {
+        Ok(Self {
             transport: RpcTransport::Http { url: url.trim().to_string(), user: user.to_string(), password: password.to_string(), http },
-        }))
+        })
     }
 
     /// A direct bitcoind client for tests against a local node.
@@ -122,7 +135,7 @@ impl BitcoinRpc {
     async fn post(&self, body: serde_json::Value) -> Result<serde_json::Value> {
         let (url, user, password, http) = match &self.transport {
             RpcTransport::Http { url, user, password, http } => (url, user, password, http),
-            RpcTransport::Iroh { peer } => return post_over_iroh(*peer, &body).await,
+            RpcTransport::Iroh { peer, network } => return post_over_iroh(*peer, network, &body).await,
         };
         let response = http
             .post(url)
@@ -283,7 +296,7 @@ impl BitcoinRpc {
 /// One connection per request, like the swap messages: a reused connection
 /// to a serving chassis that has since restarted can sit unanswered until
 /// its idle timeout, which stalled clients for minutes in testing.
-async fn post_over_iroh(peer: EndpointId, body: &serde_json::Value) -> Result<serde_json::Value> {
+async fn post_over_iroh(peer: EndpointId, network: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
     let endpoint = RPC_ENDPOINT.get().context("the iroh endpoint isn't up yet")?;
     let exchange = async {
         let connection = endpoint
@@ -291,7 +304,8 @@ async fn post_over_iroh(peer: EndpointId, body: &serde_json::Value) -> Result<se
             .await
             .with_context(|| format!("connecting to {} for bitcoind ({BITCOIN_RPC_PEER_ENV})", peer.fmt_short()))?;
         let (mut send, mut recv) = connection.open_bi().await.context("opening a stream to the bitcoind chassis")?;
-        send.write_all(&serde_json::to_vec(body)?).await.context("sending to the bitcoind chassis")?;
+        let envelope = serde_json::json!({ "network": network, "request": body });
+        send.write_all(&serde_json::to_vec(&envelope)?).await.context("sending to the bitcoind chassis")?;
         send.finish().context("finishing the request")?;
         let bytes = recv.read_to_end(RPC_REPLY_MAX).await.context("reading the bitcoind chassis's reply")?;
         connection.close(0u32.into(), b"done");
@@ -306,61 +320,148 @@ async fn post_over_iroh(peer: EndpointId, body: &serde_json::Value) -> Result<se
         .with_context(|| format!("the bitcoind chassis {} didn't answer in {}s", peer.fmt_short(), RPC_IROH_TIMEOUT.as_secs()))?
 }
 
-/// Who this chassis serves its bitcoind to (BOTTOM_UP_BITCOIN_RPC_SERVE):
-/// unset or empty, nobody; `any`, any chassis that can reach it; otherwise a
-/// comma-separated list of endpoint ids.
+/// Who may use one served network: any chassis that can reach this one, or
+/// only the listed endpoint ids.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum RpcServePolicy {
-    Nobody,
+pub(crate) enum RpcAccess {
     Any,
     Only(Vec<EndpointId>),
 }
 
-impl RpcServePolicy {
-    pub(crate) fn parse(value: &str) -> Result<Self> {
-        let value = value.trim();
-        if value.is_empty() {
-            return Ok(Self::Nobody);
-        }
-        if value.eq_ignore_ascii_case("any") {
-            return Ok(Self::Any);
-        }
-        let ids = value
-            .split(',')
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(|id| id.parse::<EndpointId>().with_context(|| format!("{BITCOIN_RPC_SERVE_ENV}: {id} isn't an endpoint id")))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self::Only(ids))
-    }
-
+impl RpcAccess {
     fn allows(&self, peer: &EndpointId) -> bool {
         match self {
-            Self::Nobody => false,
             Self::Any => true,
             Self::Only(ids) => ids.contains(peer),
         }
     }
 }
 
-fn serve_policy() -> &'static RpcServePolicy {
-    static POLICY: OnceLock<RpcServePolicy> = OnceLock::new();
-    POLICY.get_or_init(|| {
-        let value = std::env::var(BITCOIN_RPC_SERVE_ENV).unwrap_or_default();
-        RpcServePolicy::parse(&value).unwrap_or_else(|error| {
-            eprintln!("bitcoind serving disabled: {error:#}");
-            RpcServePolicy::Nobody
+/// One line of the serve file: a network, its bitcoind, and who may use it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ServeEntry {
+    pub(crate) network: &'static str,
+    pub(crate) url: String,
+    pub(crate) auth_file: String,
+    pub(crate) access: RpcAccess,
+}
+
+/// Parses the file BOTTOM_UP_BITCOIN_RPC_SERVE names: one line per network
+/// served, `<network> <bitcoind url> <auth file> <access>`, where access is
+/// `any` or a comma-separated list of endpoint ids. `#` starts a comment.
+/// Every network needs all four, so none is served without an access list.
+pub(crate) fn parse_serve_file(text: &str) -> Result<Vec<ServeEntry>> {
+    let mut entries: Vec<ServeEntry> = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [name, url, auth_file, access] = fields[..] else {
+            anyhow::bail!(
+                "line {}: needs a network, its bitcoind URL, its auth file and an access list (any, or endpoint ids)",
+                number + 1
+            );
+        };
+        let net = bitcoin_network_named(name)
+            .with_context(|| format!("line {}: {name:?} isn't a network (mainnet, signet, testnet4 or regtest)", number + 1))?;
+        if entries.iter().any(|e| e.network == net.name) {
+            anyhow::bail!("line {}: {} is listed twice", number + 1, net.name);
+        }
+        let access = if access.eq_ignore_ascii_case("any") {
+            RpcAccess::Any
+        } else {
+            let ids = access
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| id.parse::<EndpointId>().with_context(|| format!("line {}: {id} isn't an endpoint id", number + 1)))
+                .collect::<Result<Vec<_>>>()?;
+            if ids.is_empty() {
+                anyhow::bail!("line {}: {} needs an access list: any, or endpoint ids", number + 1, net.name);
+            }
+            RpcAccess::Only(ids)
+        };
+        entries.push(ServeEntry { network: net.name, url: url.to_string(), auth_file: auth_file.to_string(), access });
+    }
+    Ok(entries)
+}
+
+struct ServedNetwork {
+    net: BitcoinNetwork,
+    access: RpcAccess,
+    rpc: BitcoinRpc,
+    /// Set once bitcoind has said it's on this network.
+    chain_checked: tokio::sync::OnceCell<()>,
+}
+
+fn build_served(path: &str) -> Result<Vec<ServedNetwork>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {BITCOIN_RPC_SERVE_ENV} ({path})"))?;
+    parse_serve_file(&text)
+        .with_context(|| format!("{BITCOIN_RPC_SERVE_ENV} ({path})"))?
+        .into_iter()
+        .map(|entry| {
+            let net = bitcoin_network_named(entry.network).expect("parsed network");
+            let what = format!("{BITCOIN_RPC_SERVE_ENV}'s {} bitcoind", net.name);
+            let rpc = BitcoinRpc::http(&entry.url, Some(&entry.auth_file), &what, &format!("{what}'s auth file"))?;
+            Ok(ServedNetwork { net, access: entry.access, rpc, chain_checked: tokio::sync::OnceCell::new() })
         })
-    })
+        .collect()
+}
+
+/// What this chassis serves, from the file BOTTOM_UP_BITCOIN_RPC_SERVE
+/// names. Reread whenever the file's modification time changes, so an edit
+/// applies to the next request; an edit that doesn't parse is logged and
+/// the last good version stays in use.
+fn served_networks() -> Arc<Vec<ServedNetwork>> {
+    struct Cache {
+        modified: Option<std::time::SystemTime>,
+        served: Arc<Vec<ServedNetwork>>,
+        last_error: Option<String>,
+    }
+    static CACHE: OnceLock<std::sync::Mutex<Cache>> = OnceLock::new();
+    let Some(path) = std::env::var(BITCOIN_RPC_SERVE_ENV).ok().filter(|p| !p.trim().is_empty()) else {
+        return Arc::new(Vec::new());
+    };
+    let path = path.trim();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Cache { modified: None, served: Arc::new(Vec::new()), last_error: None }));
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if modified.is_some() && modified == cache.modified {
+        return cache.served.clone();
+    }
+    match build_served(path) {
+        Ok(served) => {
+            cache.served = Arc::new(served);
+            cache.modified = modified;
+            cache.last_error = None;
+        }
+        Err(error) => {
+            let error = format!("{error:#}");
+            if cache.last_error.as_deref() != Some(error.as_str()) {
+                eprintln!("bitcoind serving: {error}; still serving the last good version");
+                cache.last_error = Some(error);
+            }
+        }
+    }
+    cache.served.clone()
 }
 
 /// Startup line describing what this chassis serves, if anything.
 pub(crate) fn describe_bitcoin_rpc_serving() -> Option<String> {
-    match serve_policy() {
-        RpcServePolicy::Nobody => None,
-        RpcServePolicy::Any => Some("bitcoind: served over iroh to any chassis that reaches this one".into()),
-        RpcServePolicy::Only(ids) => Some(format!("bitcoind: served over iroh to {} chassis", ids.len())),
+    let served = served_networks();
+    if served.is_empty() {
+        return None;
     }
+    let parts: Vec<String> = served
+        .iter()
+        .map(|s| match &s.access {
+            RpcAccess::Any => format!("{} to any chassis", s.net.name),
+            RpcAccess::Only(ids) => format!("{} to {} chassis", s.net.name, ids.len()),
+        })
+        .collect();
+    Some(format!("bitcoind: served over iroh: {} (from {})", parts.join(", "), std::env::var(BITCOIN_RPC_SERVE_ENV).unwrap_or_default()))
 }
 
 /// A request reduced to allowed calls only, rebuilt from method and params
@@ -400,20 +501,34 @@ fn rate_limited(peer: EndpointId) -> bool {
     *count > RPC_SERVE_PER_PEER_PER_MINUTE
 }
 
-async fn serve_rpc_request(peer: EndpointId, bytes: &[u8]) -> Result<serde_json::Value> {
-    if !serve_policy().allows(&peer) {
-        anyhow::bail!("this chassis doesn't serve bitcoind to you");
+async fn serve_rpc_request(peer: EndpointId, bytes: &[u8], v1: bool) -> Result<serde_json::Value> {
+    let envelope: serde_json::Value = serde_json::from_slice(bytes).context("not JSON")?;
+    let envelope = if v1 { serde_json::json!({ "network": bitcoin_network()?.name, "request": envelope }) } else { envelope };
+    let network = envelope.get("network").and_then(|n| n.as_str()).context("the request doesn't name a bitcoin network")?;
+    let all = served_networks();
+    let served = all
+        .iter()
+        .find(|s| s.net.name == network)
+        .with_context(|| format!("this chassis doesn't serve a bitcoin {network} bitcoind"))?;
+    if !served.access.allows(&peer) {
+        anyhow::bail!("this chassis doesn't serve bitcoin {network} to you");
     }
     if rate_limited(peer) {
         anyhow::bail!("too many requests; try again in a minute");
     }
-    let rpc = match BitcoinRpc::from_settings()? {
-        Some(rpc @ BitcoinRpc { transport: RpcTransport::Http { .. } }) => rpc,
-        Some(_) => anyhow::bail!("this chassis reaches bitcoind through another chassis, so it doesn't serve one"),
-        None => anyhow::bail!("this chassis has no bitcoind ({BITCOIN_RPC_URL_ENV})"),
-    };
-    let body: serde_json::Value = serde_json::from_slice(bytes).context("not JSON")?;
-    let request = sanitize_rpc_request(&body)?;
+    let request = sanitize_rpc_request(envelope.get("request").context("the request has no JSON-RPC body")?)?;
+    let rpc = &served.rpc;
+    // Catches a URL pointing at the wrong daemon; retried until it passes.
+    served
+        .chain_checked
+        .get_or_try_init(|| async {
+            let chain = rpc.chain().await.with_context(|| format!("reaching this chassis's {network} bitcoind"))?;
+            if chain != served.net.rpc_chain {
+                anyhow::bail!("this chassis's {network} bitcoind is on {chain}");
+            }
+            anyhow::Ok(())
+        })
+        .await?;
     static SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
     let _slot = SLOTS.get_or_init(|| tokio::sync::Semaphore::new(RPC_SERVE_CONCURRENCY)).acquire().await?;
     let reply = rpc.post(request).await?;
@@ -423,18 +538,23 @@ async fn serve_rpc_request(peer: EndpointId, bytes: &[u8]) -> Result<serde_json:
     Ok(reply)
 }
 
+/// `v1`: the connection came in on BITCOIN_RPC_V1_ALPN.
 #[derive(Debug, Clone)]
-pub(crate) struct BitcoinRpcProtocol;
+pub(crate) struct BitcoinRpcProtocol {
+    pub(crate) v1: bool,
+}
 
 impl iroh::protocol::ProtocolHandler for BitcoinRpcProtocol {
     async fn accept(&self, connection: iroh::endpoint::Connection) -> Result<(), iroh::protocol::AcceptError> {
         // A refused peer still gets an answer (serve_rpc_request checks the
-        // policy first), so it sees why rather than a dropped connection.
+        // network and access list first), so it sees why rather than a
+        // dropped connection.
         let peer = connection.remote_id();
+        let v1 = self.v1;
         while let Ok((mut send, mut recv)) = connection.accept_bi().await {
             tokio::spawn(async move {
                 let reply = match recv.read_to_end(RPC_REQUEST_MAX).await {
-                    Ok(bytes) => serve_rpc_request(peer, &bytes).await,
+                    Ok(bytes) => serve_rpc_request(peer, &bytes, v1).await,
                     Err(error) => Err(anyhow::anyhow!("reading the request: {error}")),
                 };
                 let reply = reply.unwrap_or_else(|error| serde_json::json!({ "chassis_error": format!("{error:#}") }));
@@ -465,13 +585,27 @@ mod rpc_serve_tests {
     }
 
     #[test]
-    fn serve_policy_parses() {
-        assert_eq!(RpcServePolicy::parse("").unwrap(), RpcServePolicy::Nobody);
-        assert_eq!(RpcServePolicy::parse(" ANY ").unwrap(), RpcServePolicy::Any);
-        let id = iroh::SecretKey::generate().public();
-        let parsed = RpcServePolicy::parse(&format!("{id}, ")).unwrap();
-        assert!(parsed.allows(&id));
-        assert!(!parsed.allows(&iroh::SecretKey::generate().public()));
-        assert!(RpcServePolicy::parse("not-an-id").is_err());
+    fn serve_file_parses() {
+        let a = iroh::SecretKey::generate().public();
+        let b = iroh::SecretKey::generate().public();
+        assert!(parse_serve_file("").unwrap().is_empty());
+        assert!(parse_serve_file("# nothing served\n\n").unwrap().is_empty());
+        let text = format!(
+            "# network url auth access\nregtest http://127.0.0.1:18440 /r.auth ANY\n  testnet4  http://127.0.0.1:18542  /t.auth  {a},{b}  # two chassis\n"
+        );
+        let entries = parse_serve_file(&text).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], ServeEntry { network: "regtest", url: "http://127.0.0.1:18440".into(), auth_file: "/r.auth".into(), access: RpcAccess::Any });
+        assert_eq!(entries[1].network, "testnet4");
+        assert!(entries[1].access.allows(&a) && entries[1].access.allows(&b));
+        assert!(!entries[1].access.allows(&iroh::SecretKey::generate().public()));
+        // Every network needs its bitcoind, auth file and access list.
+        assert!(parse_serve_file("regtest http://127.0.0.1:18440 /r.auth").is_err());
+        assert!(parse_serve_file("regtest http://127.0.0.1:18440 /r.auth ,").is_err());
+        assert!(parse_serve_file("regtest any").is_err());
+        assert!(parse_serve_file("regtest u /a any extra").is_err());
+        assert!(parse_serve_file("regtest u /a any\nregtest u /a any").is_err());
+        assert!(parse_serve_file("pubnet u /a any").is_err());
+        assert!(parse_serve_file("regtest u /a not-an-id").is_err());
     }
 }

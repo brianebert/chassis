@@ -25,7 +25,7 @@ use super::*;
 // BOTTOM_UP_BITCOIN_NETWORK picks mainnet, signet, testnet4 or regtest. It
 // must match the Stellar network (src/stellar_network.rs): mainnet with
 // mainnet, a test network with testnet. Left unset, it follows Stellar:
-// mainnet on a mainnet chassis, signet otherwise.
+// mainnet on a mainnet chassis, testnet4 otherwise.
 
 use std::str::FromStr;
 
@@ -59,7 +59,7 @@ pub(crate) struct BitcoinNetwork {
     esplora: &'static str,
     /// bitcoind's name for the chain (getblockchaininfo), to catch a URL
     /// pointing at the wrong daemon.
-    rpc_chain: &'static str,
+    pub(crate) rpc_chain: &'static str,
     pub(crate) explorer_tx: &'static str,
     /// Empty where coins aren't free.
     pub(crate) faucet: &'static str,
@@ -113,6 +113,12 @@ const REGTEST: BitcoinNetwork = BitcoinNetwork {
     test_money: true,
 };
 
+/// A network by its BOTTOM_UP_BITCOIN_NETWORK name, whatever this chassis's
+/// own network is (a chassis can serve bitcoinds for other networks).
+pub(crate) fn bitcoin_network_named(name: &str) -> Option<BitcoinNetwork> {
+    [MAINNET, SIGNET, TESTNET4, REGTEST].into_iter().find(|net| net.name == name.trim())
+}
+
 pub(crate) fn bitcoin_network() -> Result<BitcoinNetwork> {
     bitcoin_network_for(std::env::var(BITCOIN_NETWORK_ENV).ok().as_deref(), stellar())
 }
@@ -121,7 +127,7 @@ pub(crate) fn bitcoin_network() -> Result<BitcoinNetwork> {
 /// agree with the Stellar network about whether money is real.
 fn bitcoin_network_for(value: Option<&str>, stellar: &StellarNetworkConfig) -> Result<BitcoinNetwork> {
     let net = match value.map(str::trim) {
-        None | Some("") => if stellar.test_money { SIGNET } else { MAINNET },
+        None | Some("") => if stellar.test_money { TESTNET4 } else { MAINNET },
         Some("mainnet") => MAINNET,
         Some("signet") => SIGNET,
         Some("testnet4") => TESTNET4,
@@ -553,7 +559,7 @@ mod tests {
     #[test]
     fn bitcoin_network_must_match_stellar() {
         let pick = |value, stellar| bitcoin_network_for(value, stellar).map(|net| net.name);
-        assert_eq!(pick(None, &STELLAR_TESTNET).unwrap(), "signet");
+        assert_eq!(pick(None, &STELLAR_TESTNET).unwrap(), "testnet4");
         assert_eq!(pick(None, &STELLAR_MAINNET).unwrap(), "mainnet");
         assert_eq!(pick(Some("regtest"), &STELLAR_TESTNET).unwrap(), "regtest");
         assert_eq!(pick(Some("mainnet"), &STELLAR_MAINNET).unwrap(), "mainnet");

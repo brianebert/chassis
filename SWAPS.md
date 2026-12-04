@@ -34,7 +34,7 @@ How swaps are implemented, for anyone changing the code, is in
   `BOTTOM_UP_BITCOIN_NETWORK`. It must match the Stellar network: mainnet
   with mainnet, a test network with Stellar testnet; chassis refuses a
   mix. Unset, it follows Stellar: mainnet on a mainnet chassis, otherwise
-  signet. Mainnet derives at `m/86'/0'/…` (coin type 0), the test
+  testnet4. Mainnet derives at `m/86'/0'/…` (coin type 0), the test
   networks at `m/86'/1'/…`, as other BIP-86 wallets do.
 - **Swaps on mainnet** need a mainnet bitcoind, here or over iroh, like
   any network but signet and testnet4's Esplora. Swap messages carry the
@@ -61,23 +61,43 @@ How swaps are implemented, for anyone changing the code, is in
 
 | Variable | Meaning |
 |---|---|
-| `BOTTOM_UP_BITCOIN_NETWORK` | `mainnet`, `signet`, `testnet4` or `regtest`; unset, `mainnet` on a mainnet chassis and `signet` otherwise |
+| `BOTTOM_UP_BITCOIN_NETWORK` | `mainnet`, `signet`, `testnet4` or `regtest`; unset, `mainnet` on a mainnet chassis and `testnet4` otherwise |
 | `BOTTOM_UP_BITCOIN_ESPLORA_URL` | Your own Esplora server instead of the public one |
 | `BOTTOM_UP_BITCOIN_RPC_URL` | A bitcoind's JSON-RPC URL, e.g. `http://127.0.0.1:18443` (regtest's default port). Used instead of Esplora when set. Regtest needs it; swaps need either this or `BOTTOM_UP_BITCOIN_RPC_PEER` |
 | `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A file holding `user:password` for that bitcoind. bitcoind's own `.cookie` file works as is. The credential never goes in a plist or a command line |
 | `BOTTOM_UP_BITCOIN_RPC_PEER` | The endpoint id of a chassis that serves its bitcoind. Used instead of a URL; set one or the other |
-| `BOTTOM_UP_BITCOIN_RPC_SERVE` | Serve this chassis's bitcoind to other chassis over iroh: `any`, or a comma-separated list of endpoint ids. Unset serves nobody |
+| `BOTTOM_UP_BITCOIN_RPC_SERVE` | A file listing the bitcoinds this chassis serves to other chassis over iroh, each network with its own access list (see below). Reread when it changes. Unset serves nobody |
 | `BOTTOM_UP_SWAP_WINDOW_SECS` | This chassis's default swap window W (below). Default 21600 (6 hours), kept between 6 hours (300 seconds on regtest) and 48 hours. A maker can pick another window for each offer |
 
 ### bitcoind over iroh
 
-A chassis with a bitcoind can lend it to chassis that can't reach it
-directly (no VPN, no open port). The serving chassis sets
-`BOTTOM_UP_BITCOIN_RPC_URL`, `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` and
-`BOTTOM_UP_BITCOIN_RPC_SERVE`; each client sets
-`BOTTOM_UP_BITCOIN_NETWORK` to the same network and
-`BOTTOM_UP_BITCOIN_RPC_PEER` to the server's endpoint id. Calls travel on
-the iroh protocol `chassis/bitcoin-rpc/1`, one connection per request.
+A chassis with bitcoinds can lend them to chassis that can't reach them
+directly (no VPN, no open port). One serving chassis can serve several
+networks, whatever its own network is. `BOTTOM_UP_BITCOIN_RPC_SERVE` names
+a file with one line per network served: the network, its bitcoind's URL,
+that bitcoind's auth file (`user:password`, or its `.cookie`), and who may
+use it, `any` or a comma-separated list of endpoint ids. `#` starts a
+comment. A line missing any of the four is an error, so no network is
+served without an access list:
+
+```
+# network  bitcoind URL            auth file                access
+regtest    http://127.0.0.1:18443  /path/regtest-rpc.auth   any
+testnet4   http://127.0.0.1:48332  /path/testnet4-rpc.auth  <endpoint id>,<endpoint id>
+```
+
+The file is checked on each request and reread when its modification time
+changes, so adding or removing a chassis takes effect on the next request,
+with no restart. An edit that doesn't parse (or names an unreadable auth
+file) is logged, and the last good version stays in use.
+
+Each client sets `BOTTOM_UP_BITCOIN_RPC_PEER` to the server's endpoint id;
+its requests name its own `BOTTOM_UP_BITCOIN_NETWORK`. Calls travel on the
+iroh protocol `chassis/bitcoin-rpc/2`, one connection per request. The
+serving chassis checks that each bitcoind is on the network it's listed
+for before forwarding to it. It still answers `chassis/bitcoin-rpc/1`
+(from older chassis, whose requests don't name a network) as requests for
+its own network.
 
 - **The credentials stay on the serving chassis.** It forwards only
   `getblockchaininfo`, `getblockhash`, `getblock`, `getrawtransaction`,

@@ -623,15 +623,25 @@ loaded the saved state and caught up on the blocks since.
 
 - **HTTP:** `BOTTOM_UP_BITCOIN_RPC_URL` with `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE`
   (`user:password`, or bitcoind's `.cookie`). Batches of 50 calls.
-- **Iroh:** `BOTTOM_UP_BITCOIN_RPC_PEER` names a chassis that serves its
-  bitcoind (`BOTTOM_UP_BITCOIN_RPC_SERVE`). The same JSON-RPC bodies go over
-  `chassis/bitcoin-rpc/1`, one connection per request, in batches of 10 so a
-  reply of whole blocks stays small. The serving chassis checks its access
-  rule and a per-client rate limit, rebuilds each call from its method and
-  params, refuses anything outside seven read and broadcast methods, and
-  forwards the rest with its own credentials (`serve_rpc_request`). An
-  earlier version reused one connection, and a client stalled for minutes
-  after the serving chassis restarted, so each request now dials afresh.
+- **Iroh:** `BOTTOM_UP_BITCOIN_RPC_PEER` names a chassis that serves a
+  bitcoind for the client's network. Requests go over
+  `chassis/bitcoin-rpc/2` as `{"network", "request"}`, the request being the
+  same JSON-RPC body, one connection per request, in batches of 10 so a
+  reply of whole blocks stays small. A serving chassis can serve several
+  networks: `BOTTOM_UP_BITCOIN_RPC_SERVE` names a file
+  (`parse_serve_file`) with one line per network, giving its bitcoind's
+  URL, auth file and access list (`any` or endpoint ids, never left out).
+  `served_networks` rereads it when its modification time changes, keeping
+  the last good version if an edit doesn't parse, so access changes need
+  no restart. `serve_rpc_request` finds the named network, checks its access
+  list and a per-client rate limit, checks once that the bitcoind reports
+  that chain, rebuilds each call from its method and params, refuses
+  anything outside seven read and broadcast methods, and forwards the rest
+  with that bitcoind's credentials. Version 1 (`chassis/bitcoin-rpc/1`, a
+  bare body) is still answered, as a request for the serving chassis's own
+  network, so chassis built before version 2 keep working. An earlier
+  version reused one connection, and a client stalled for minutes after the
+  serving chassis restarted, so each request now dials afresh.
 
 The calls swaps make: `getblockchaininfo` (tip height and median time
 past), `getblockhash` and `getblock` (scanning for the lock's spender),
@@ -639,12 +649,13 @@ past), `getblockhash` and `getblock` (scanning for the lock's spender),
 confirmations), `estimatesmartfee`, and `sendrawtransaction` (redeem and
 refund).
 
-**Planned, not built (may change): a dynamic access list.** Today
-`BOTTOM_UP_BITCOIN_RPC_SERVE` is `any` or a fixed list of endpoint ids, and
-adding a chassis means restarting the serving one. The idea:
+**Planned, not built (may change): a document-based access list.** Today
+each served network's access list is a line in the serve file, reread when
+the file changes; editing it means being on the serving chassis's
+machine. The idea:
 
-- `BOTTOM_UP_BITCOIN_RPC_SERVE=doc:<namespace>` names a chassis document;
-  each allowed chassis is an entry `allow/<endpoint id>`.
+- A network's access list can be `doc:<namespace>`, naming a chassis
+  document; each allowed chassis is an entry `allow/<endpoint id>`.
 - On each incoming connection the serving chassis looks up
   `allow/<peer id>` in its local copy, so adding or removing an entry takes
   effect on the next connection, with no restart.
@@ -654,7 +665,7 @@ adding a chassis means restarting the serving one. The idea:
 - Optional: a chassis asks for access by writing `request/<endpoint id>` to
   a separate, publicly writable document, and the operator approves by
   copying it to `allow/`.
-- `any` and fixed id lists keep working.
+- `any` and fixed id lists keep working, per network.
 
 ## Design notes and history
 
