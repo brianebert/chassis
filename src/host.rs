@@ -1166,7 +1166,7 @@ pub(crate) async fn handle_empty_host_request(
     }
     if method == "GET" || method == "HEAD" {
         if document_path == "/" || document_path == "/index.html" {
-            let response = match resolve_app_hash(&docs, route_namespace).await {
+            let response = match resolve_served_app_hash(&docs, &provider, route_namespace).await {
                 Ok(app_hash) => {
                     app_collection_entry(&store, &endpoint, &provider_ids, app_hash, "index.html")
                         .await
@@ -1196,7 +1196,7 @@ pub(crate) async fn handle_empty_host_request(
         // below rather than failing immediately.
         if let Some(name) = document_path.strip_prefix('/') {
             if !name.is_empty() && !name.contains('/') {
-                if let Ok(app_hash) = resolve_app_hash(&docs, route_namespace).await {
+                if let Ok(app_hash) = resolve_served_app_hash(&docs, &provider, route_namespace).await {
                     if let Ok((status, content_type, body)) =
                         app_collection_entry(&store, &endpoint, &provider_ids, app_hash, name)
                             .await

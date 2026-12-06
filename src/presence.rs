@@ -462,9 +462,69 @@ pub(crate) struct RootJoin {
 /// never actually finished importing) degrades to "no root document
 /// configured" - logged, not a hard error - the same graceful fallback as
 /// a chassis that never had either source set.
+/// Roots that have been replaced, and the read ticket of the root that
+/// replaces each: a chassis whose root is one of these joins the new one
+/// instead, whether the old one comes from `BOTTOM_UP_ROOT_TICKET` (as
+/// installed launchd jobs have it) or from `ROOT_NAMESPACE_FILE`. Filled in
+/// by the release that moves the fleet to a publishers-only root
+/// (PUBLISHING-DESIGN.md, "Moving to the new root").
+pub(crate) const ROOT_SUCCESSORS: &[(&str, &str)] = &[];
+
+/// `<old root namespace>=<new root ticket>`: one more successor, for
+/// rehearsing a move between throwaway roots. It grants nothing
+/// `BOTTOM_UP_ROOT_TICKET` doesn't already.
+pub(crate) const ROOT_SUCCESSOR_ENV: &str = "BOTTOM_UP_ROOT_SUCCESSOR";
+
+fn ticket_namespace(text: &str) -> Option<iroh_docs::NamespaceId> {
+    let text = text.trim();
+    let ticket = AppTicket::from_str(text)
+        .ok()
+        .map(|app| app.into_doc_ticket())
+        .or_else(|| DocTicket::from_str(text).ok())?;
+    Some(ticket.capability.id())
+}
+
+/// The successor of root `namespace`, if it has been replaced.
+pub(crate) fn root_successor(namespace: iroh_docs::NamespaceId) -> Option<String> {
+    let text = namespace.to_string();
+    if let Ok(value) = std::env::var(ROOT_SUCCESSOR_ENV) {
+        if let Some((old, new)) = value.split_once('=') {
+            if old.trim() == text {
+                return Some(new.trim().to_string());
+            }
+        }
+    }
+    ROOT_SUCCESSORS
+        .iter()
+        .find(|(old, _)| *old == text)
+        .map(|(_, new)| new.to_string())
+}
+
+/// The ticket to join the root with: `BOTTOM_UP_ROOT_TICKET`, or the
+/// successor of the root it (or the saved namespace) names. `None`: rejoin
+/// the saved root as it is.
+async fn root_ticket_to_join(namespace_file: &Path) -> Option<String> {
+    let configured = std::env::var(ROOT_TICKET_ENV).ok();
+    let current = match &configured {
+        Some(text) => ticket_namespace(text),
+        None => tokio::fs::read_to_string(namespace_file)
+            .await
+            .ok()
+            .and_then(|saved| iroh_docs::NamespaceId::from_str(saved.trim()).ok()),
+    };
+    if let Some(successor) = current.and_then(root_successor) {
+        println!(
+            "root document {} has been replaced; joining its successor",
+            current.map(|namespace| namespace.to_string()).unwrap_or_default()
+        );
+        return Some(successor);
+    }
+    configured
+}
+
 pub(crate) async fn join_root_document(bottom_up_dir: &Path, docs: &Docs) -> Result<Option<RootJoin>> {
     let namespace_file = bottom_up_dir.join(ROOT_NAMESPACE_FILE);
-    if let Ok(raw_root_ticket_text) = std::env::var(ROOT_TICKET_ENV) {
+    if let Some(raw_root_ticket_text) = root_ticket_to_join(&namespace_file).await {
         // BOTTOM_UP_ROOT_TICKET may be either kind, same as the `/doc?ticket=`
         // route already normalizes (see handle_doc_request): a self-describing
         // AppTicket - what GET /documents/<ns>/ticket actually emits today -

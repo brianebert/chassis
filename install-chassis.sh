@@ -212,6 +212,18 @@ ensure_plist_env() {
       changed=1
     fi
   done
+  # A job still joined to a replaced public root moves to the current one
+  # (PUBLISHING-DESIGN.md, "Moving to the new root"). Only an exact old
+  # public ticket is swapped: a job pointed at any other root keeps it.
+  local current_root replaced
+  current_root="$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:BOTTOM_UP_ROOT_TICKET" "$plist" 2>/dev/null || true)"
+  for replaced in "${REPLACED_ROOT_TICKETS[@]+"${REPLACED_ROOT_TICKETS[@]}"}"; do
+    if [ -n "$current_root" ] && [ "$current_root" = "$replaced" ]; then
+      as_owner "$plist" /usr/libexec/PlistBuddy -c "Set :EnvironmentVariables:BOTTOM_UP_ROOT_TICKET $ROOT_TICKET" "$plist"
+      echo "  moved $(basename "$plist") to the current root document" >&2
+      changed=1
+    fi
+  done
   if [ -n "$changed" ]; then
     echo "$plist"
   fi
@@ -436,6 +448,11 @@ echo
 # ticket if this ever stops working.
 ROOT_NAMESPACE="28f7400ea6105f5cb1dc0e3d61709e546d8a7bb7565c239edab9f01fb595eeeb"
 ROOT_TICKET="appaaaaaic25razkmn7j5j5s37fgottehwjefjpfgk5xjkfc6ngkha45sux4aa4wvqq4zkussyhpsbxmsnhwq6lupmjnhc7vurt35ttqlims4j7qiyhaazgq5duobztulzpmvzhm4rxgz2ha3thnvzhgnlfoj4c45lto4ys44tfnrqxsltjojxwqlltozrs4y3pnuxqcaakbifadp6qaiaqacroaac37uacaeaau6aaak75aaqbachw5qc5x7iaeaiavqn6aan72abacafmdpuadp6qai"
+# Public root tickets this release has replaced: --update swaps a job's
+# BOTTOM_UP_ROOT_TICKET from any of these to ROOT_TICKET. Empty until the
+# release that moves to the publishers-only root (PUBLISHING-DESIGN.md),
+# which also lists the old namespace in src/presence.rs's ROOT_SUCCESSORS.
+REPLACED_ROOT_TICKETS=()
 
 # Without this, a brand-new node can never actually reach the fleet at all:
 # every existing sidecar binds exclusively through an authenticated relay

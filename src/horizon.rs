@@ -135,6 +135,10 @@ impl WalletAccount {
     }
 
     pub(crate) fn sign(&self, operation: wallet::StellarOperation) -> Result<String> {
+        self.sign_with_memo(operation, None)
+    }
+
+    pub(crate) fn sign_with_memo(&self, operation: wallet::StellarOperation, memo_hash: Option<[u8; 32]>) -> Result<String> {
         let sequence: i64 = self.ledger["sequence"]
             .as_str()
             .and_then(|s| s.parse().ok())
@@ -146,6 +150,7 @@ impl WalletAccount {
             sequence: sequence + 1,
             max_time,
             memo_text: None,
+            memo_hash,
             operation,
         }
         .sign_to_envelope_base64(&self.secret, stellar().passphrase)
@@ -293,7 +298,7 @@ pub(crate) async fn pay_from_wallet(
             dest_amount_stroops: amount_stroops,
         }
     };
-    let xdr = account.sign(operation)?;
+    let xdr = account.sign_with_memo(operation, request.memo_hash)?;
     let hash = verify_stellar_payment(
         &request.destination,
         "USDC",

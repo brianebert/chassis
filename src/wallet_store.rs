@@ -218,6 +218,10 @@ pub(crate) struct WalletPayRequest {
     /// The sandbox session a paid /create-app request was redeemed for, so
     /// one payment can only ever start one session.
     pub(crate) create_app_session: Option<String>,
+    /// Set for a publication payment (PUBLISHING-DESIGN.md): the hash memo
+    /// naming the app, name and version paid for. Like /create-app, it's
+    /// chassis's own page asking, so it needs no connected app.
+    pub(crate) memo_hash: Option<[u8; 32]>,
 }
 
 pub(crate) fn wallet_requests() -> std::sync::MutexGuard<'static, HashMap<String, WalletPayRequest>> {

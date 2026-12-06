@@ -70,6 +70,8 @@ mod services;
 use services::*;
 mod landing;
 use landing::*;
+mod publishing;
+use publishing::*;
 mod presenter;
 use presenter::*;
 mod stats;
@@ -519,6 +521,16 @@ async fn serve_document_host(
             topics_watch.clone(),
             namespace,
             ticket_text.clone(),
+        ));
+        tokio::spawn(supervise_publications(
+            store.clone(),
+            endpoint.clone(),
+            docs.clone(),
+            presence_peers.clone(),
+            provider.clone(),
+            topics_watch.clone(),
+            namespace,
+            bottom_up_dir.clone(),
         ));
         tokio::spawn(maybe_spawn_administration_watcher(
             store.clone(),

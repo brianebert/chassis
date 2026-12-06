@@ -19,9 +19,11 @@ keep this in step with the code, as SWAPS-DESIGN.md is for swaps.
 - [Building the Published list](#building-the-published-list)
 - [Updates](#updates)
 - [Names, withdrawal and descriptions](#names-withdrawal-and-descriptions)
+- [Listing periods](#listing-periods)
 - [The fee and the order of the list](#the-fee-and-the-order-of-the-list)
 - [Libraries in the root](#libraries-in-the-root)
 - [What changes in the code](#what-changes-in-the-code)
+- [Moving to the new root](#moving-to-the-new-root)
 - [Cutover](#cutover)
 - [Testing](#testing)
 - [Decisions](#decisions) and [Mainnet](#mainnet)
@@ -76,7 +78,7 @@ more as the owner chooses, with the grandfathered apps pinned at the top.
 
 | Document | Who writes | Holds |
 |---|---|---|
-| Root | Publishers only | `pricing/publish`, `publications.ticket`, `libs/<file>`, `grandfathered/<name>` |
+| Root | Publishers only | `pricing/publish`, `publications.ticket`, `presence.ticket`, `libs/<file>`, `grandfathered/<name>` |
 | Publications | Every chassis (its write ticket is `publications.ticket` in the root) | `pub/<namespace>/<tx>` entries, one per payment and author |
 | The app's own | The app's owners | Its files, and `app.description` |
 
@@ -86,22 +88,25 @@ replace it (with a new, empty publications document) if it ever has to
 be rotated, and every chassis follows.
 
 Presence heartbeats (`presence/<endpoint id>`, how chassis find each
-other's addresses) are written into the root today by every chassis, so
-they move out of it too: into the publications document, which every
-chassis can write, or a presence document of their own that the root
-names. It isn't optional: the presence loop (`run_presence_once`) writes
-the heartbeat first, so on a read-only root it fails before it reads
-anyone else's presence, checks for zero gossip neighbors or asks for a
-self-restart, and all of that stops (seen on a test chassis, 2026-12-03).
-A heartbeat write that fails should also stop failing the rest of the
-loop.
+other's addresses) can't stay in a root every chassis only reads.
+**Built (240795b):** presence has a document of its own, every chassis
+can write it, and the root names it with `presence.ticket`. A chassis
+writes its heartbeat there and reads presence from both the root (what
+older chassis wrote) and the presence document. Without
+`presence.ticket` it falls back to the root, as before. The live root
+doesn't name one yet (checked 2026-12-04). Once v10 is out, the presence
+document is created and its ticket written into the old root, so the fleet
+moves its heartbeats there before the cutover; the new root then carries
+the same `presence.ticket`, and the fleet stays one presence set across
+the cutover.
 
 **Root keys:**
 
 | Key | Value |
 |---|---|
-| `pricing/publish` | `{network, asset_issuer, destination, prices: [{amount, from_ledger}]}` |
+| `pricing/publish` | `{network, asset_issuer, destination, prices: [{amount, from_ledger, days, grace_days}]}` |
 | `publications.ticket` | The publications document's write ticket |
+| `presence.ticket` | The presence document's write ticket (read by chassis since 240795b), the same one the old root names |
 | `libs/<file>` | A blob: `fauxql.js`, `chat-widget.js`, `payment-widget.js` |
 | `grandfathered/<name>` | The `apps/<name>` entry as it was in the old root, for apps published before the cutover |
 
@@ -237,6 +242,32 @@ points at. A payment covers one collection, so:
   one.
 
 
+## Listing periods
+
+Agreed 2026-12-06: **each payment lists an app for 30 days, and its name
+stays reserved for it for 7 more days** so its owner can renew before
+anyone else takes it. Grandfathered apps never expire.
+
+- **The period runs from the payment's ledger close time**, which every
+  chassis reads from Horizon, so they all drop an app at the same moment.
+- **The numbers live in `pricing/publish`**, as `days` and `grace_days`
+  on each price, so a change applies only to payments made after it. A
+  price without `days` lists with no time limit.
+- **Renewing is paying again**, for the same version or a new one. The
+  landing page shows each paid app's days left, and its owner gets a
+  Renew button in the last 7 days. A renewal of the same version carries
+  the same memo as the payment before it, so only a payment newer than the
+  app's latest counted one is taken as new.
+- **In the grace period** the app is off the Published list (its owner
+  keeps it under Imported, with a note saying until when the name is
+  reserved), and no other app can take the name: the publish route
+  refuses, and a payment someone makes anyway doesn't win it.
+- **A lapse past the grace period ends the claim**, as a withdrawal does:
+  payments before the lapse no longer count, for the name either. An
+  app's owner who pays again later starts over and gets the name only if
+  it's still free.
+
+
 ## The fee and the order of the list
 
 - **$0.02 in USDC minimum to start**, set by `pricing/publish` in the
@@ -292,7 +323,7 @@ them, so they need no hash pinning.
 
 | File | Change |
 |---|---|
-| `src/presence.rs` | Joins the root with a read ticket. Its heartbeat writes `presence/<endpoint id>` into the root today (`src/presence.rs`, "writing presence heartbeat"), which fails on a read-only copy (found on a test chassis, 2026-12-03: "Attempted to insert to read only replica", retried every 60 s). Heartbeats move to the publications document, or to a presence document of their own named in the root; peers read presence from there |
+| `src/presence.rs` | Done (240795b): heartbeats go to the presence document the root names in `presence.ticket`. Left: joining a root that has been replaced (see [Moving to the new root](#moving-to-the-new-root)) |
 | `src/directory.rs` | Watches `grandfathered/` and the publications document instead of `apps/`; verifies claims; keeps the verdict cache; works out each app's name holder, latest paid collection and latest amount |
 | `src/host.rs`, `src/content.rs` | Serve a published app from its latest paid collection, not `app.collection` |
 | Blob garbage collection | Protects each published app's latest paid collection |
@@ -303,35 +334,71 @@ them, so they need no hash pinning.
 | `src/host.rs` | Removes the `fauxql.js` fallback and `FAUXQL_JS` |
 | `src/pages/upload_app.html` | Adds libraries from the root |
 | `src/documents.rs` | No longer prints a root write ticket for general use |
-| Installer and release | The new root's read ticket |
+| Installer and release | The new root's read ticket; `--update` replaces the old public root ticket in each job's environment (see [Moving to the new root](#moving-to-the-new-root)) |
+| A root setup tool | Creates a root and its publications document and writes `pricing/publish`, `publications.ticket`, `presence.ticket`, `libs/` and `grandfathered/`. Run on 4939 for the real root, and anywhere for throwaway test roots |
 | Docs | API.md, AGENTS.md, APP-DATA.md, FAUXQL.md, PAYMENTS.md, HARDENING.md, README.md; the app creator's prompt |
 
 No new HTTP routes. `POST /apps` keeps its meaning (publish this app);
 what it does underneath changes.
 
 
+## Moving to the new root
+
+An update doesn't move a chassis to a new root by itself.
+`BOTTOM_UP_ROOT_TICKET` always wins (`join_root_document` in
+`src/presence.rs`), and `install-chassis.sh` writes the old public root's
+ticket into every launchd job's environment; `--update` only fills in
+missing settings, so it would leave the old ticket in place. A chassis
+without the variable rejoins whatever root it saved in
+`.iroh-root-namespace`.
+
+- **`--update` swaps the ticket**, but only where the job's
+  `BOTTOM_UP_ROOT_TICKET` is exactly the old public root's ticket. A job
+  pointed at some other root keeps it.
+- **The binary carries the new root's read ticket.** A chassis whose
+  root is the old public root's namespace (from the variable or
+  `.iroh-root-namespace`) joins the new root instead and saves it. This
+  covers hand-run chassis and data directories started before the
+  installer set the variable.
+- **Hand-run fleet chassis** (4949, 4950 and the scratch ones, started
+  from saved env files) get their env files edited when they're moved.
+
+The old root stays in the chassis's document store; nothing reads it
+after the switch.
+
+
 ## Cutover
 
 A hard cutover, agreed.
 
-1. Create the new root and the publications document on 4939. Write
-   `pricing/publish`, `publications.ticket`, `libs/`, and
+1. Create the new root and the publications document on 4939 with the
+   root setup tool. Write `pricing/publish`, `publications.ticket`, the
+   `presence.ticket` the old root already names, `libs/`, and
    a `grandfathered/<name>` entry for `nobody.news` and
    `chassis.engineering`. The other apps published today
    (`Amusement Almanac with 4D find`, `Event capture for 4D search`,
    `peter.life`, `ugly.02`) aren't carried over; their owners can publish
    them again by paying.
-2. Release chassis with the new root's read ticket, and move every
+2. Release chassis with the new root's read ticket (the release after
+   v10, which ships mainnet, swaps and the presence document first), and
+   move every
    chassis: the gateway, the Mac mini, 4919, 4949, 4950, Peter, and
    public installs through `--update`.
 3. Abandon the old root. Chassis still on an old release keep using it,
-   and anyone can still write it; nothing new reads it.
+   and anyone can still write it; nothing new reads it. Releases from
+   240795b on still find the updated fleet through the shared presence
+   document; older ones see only the old root's presence.
 
 
 ## Testing
 
 Before the real root: a throwaway root and publications document on
-4949 and 4950, on testnet, with a test app name (never a real one):
+4962 and 4963 (scratch chassis, already on testnet), with a test app
+name (never a real one), so 4949 and 4950 stay on the real root:
+
+- A cutover rehearsal: a chassis joined to one throwaway root, with that
+  root's ticket in its environment, moves to a second throwaway root
+  through the update path and keeps its presence neighbors.
 
 - Publish from the chassis without the root's write ticket; the other
   lists it, having checked the payment itself.
@@ -351,9 +418,9 @@ Before the real root: a throwaway root and publications document on
 ## Decisions
 
 - **Mainnet.** Publication fees are paid in mainnet USDC: a testnet reset
-  would wipe the payments every publication points to. Chassis's Stellar
-  code is testnet-only today, so mainnet support comes first; see
-  [Mainnet](#mainnet). Development and testing run on testnet.
+  would wipe the payments every publication points to. Mainnet support
+  came first and is built (bbceddb); see [Mainnet](#mainnet).
+  Development and testing run on testnet.
 - **4939 holds the root's write ticket**, with a backup kept offline.
   Publishers need it only to change the root (prices, libraries,
   grandfathered apps, rotating the publications document), not to
@@ -364,7 +431,7 @@ Before the real root: a throwaway root and publications document on
 
 ## Mainnet
 
-Today every Stellar call uses `STELLAR_TESTNET` (Horizon URL and USDC
+**Built (bbceddb).** Kept for the record: before it, every Stellar call used `STELLAR_TESTNET` (Horizon URL and USDC
 issuer, in `src/payments.rs`) or `STELLAR_TESTNET_PASSPHRASE` (signing,
 in `src/wallet.rs`), across `src/horizon.rs`, `src/payments.rs`,
 `src/wallet*.rs`, `src/swap*.rs` and the wallet and create-app pages.
