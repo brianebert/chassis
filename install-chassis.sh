@@ -17,7 +17,8 @@
 # the intended policy (e.g. a read-only default, with write granted
 # separately) - deliberately kept simple for now.
 #
-# Usage: ./install-chassis.sh [--headless] [--testnet | --mainnet] [port]
+# Usage: ./install-chassis.sh [--headless] [--testnet | --mainnet]
+#          [--data-dir DIR] [--env KEY=VALUE]... [port]
 #   port - defaults to 4919 (unused locally; matches the gateway's own
 #          internal port for consistency - no actual conflict since this
 #          runs on a different machine).
@@ -60,6 +61,22 @@
 #     it. To switch later, change BOTTOM_UP_STELLAR_NETWORK in the job's
 #     plist and restart the job; swaps started on the other network pause
 #     until you switch back.
+#
+#   --data-dir DIR
+#     Run the job on an existing data directory instead of making a new
+#     one: for moving a chassis that was started by hand onto the
+#     installed binary, keeping its identity (.iroh-endpoint.key), its
+#     documents and their write tickets. DIR must hold .iroh-endpoint.key
+#     and no other chassis job may name it. The log goes next to it, as
+#     DIR.log. Stop the hand-run chassis first: the port must be free.
+#
+#   --env KEY=VALUE
+#     An extra BOTTOM_UP_* setting for the job, repeatable, e.g.
+#     --env BOTTOM_UP_BITCOIN_NETWORK=testnet4. It overrides the
+#     installer's own value for that key (not DATA_DIR or
+#     BOTTOM_UP_LISTEN, which --data-dir and the port set). Setting
+#     BOTTOM_UP_BITCOIN_RPC_URL drops the default BOTTOM_UP_BITCOIN_RPC_PEER,
+#     since chassis refuses both.
 #
 #   ./install-chassis.sh --check-update
 #     Compares a combined hash of the installed binary AND the installer
@@ -473,14 +490,37 @@ esac
 HEADLESS=""
 PORT="4919"
 NETWORK=""
-for arg in "$@"; do
-  case "$arg" in
+GIVEN_DATA_DIR=""
+EXTRA_ENV=()
+while [ $# -gt 0 ]; do
+  case "$1" in
     --headless) HEADLESS=1 ;;
     --testnet) NETWORK=testnet ;;
     --mainnet) NETWORK=mainnet ;;
-    -*) echo "error: unknown option $arg" >&2; exit 1 ;;
-    *) PORT="$arg" ;;
+    --data-dir)
+      [ $# -ge 2 ] || { echo "error: --data-dir needs a directory" >&2; exit 1; }
+      GIVEN_DATA_DIR="$2"; shift ;;
+    --env)
+      [ $# -ge 2 ] || { echo "error: --env needs KEY=VALUE" >&2; exit 1; }
+      case "$2" in
+        DATA_DIR=*|BOTTOM_UP_LISTEN=*)
+          echo "error: --env can't set ${2%%=*}; use --data-dir or the port" >&2; exit 1 ;;
+        BOTTOM_UP_*=*)
+          if ! printf '%s' "${2%%=*}" | grep -qx 'BOTTOM_UP_[A-Z0-9_]*'; then
+            echo "error: --env key must look like BOTTOM_UP_NAME, not ${2%%=*}" >&2; exit 1
+          fi
+          EXTRA_ENV+=("$2") ;;
+        *) echo "error: --env takes BOTTOM_UP_KEY=VALUE, not $2" >&2; exit 1 ;;
+      esac
+      shift ;;
+    -*) echo "error: unknown option $1" >&2; exit 1 ;;
+    *)
+      if ! printf '%s' "$1" | grep -qx '[0-9][0-9]*'; then
+        echo "error: the port must be a number, not $1" >&2; exit 1
+      fi
+      PORT="$1" ;;
   esac
+  shift
 done
 if [ -n "$HEADLESS" ] && [ "$(id -u)" = 0 ]; then
   echo "error: run --headless as your own user, not with sudo - it asks for sudo itself" >&2
@@ -584,6 +624,24 @@ LABEL="engineering.chassis.sidecar-$PORT"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DAEMON_PLIST="$DAEMON_DIR/$LABEL.plist"
 
+# --data-dir: an existing chassis data directory, used as is.
+if [ -n "$GIVEN_DATA_DIR" ]; then
+  if [ ! -d "$GIVEN_DATA_DIR" ] || [ ! -f "$GIVEN_DATA_DIR/.iroh-endpoint.key" ]; then
+    echo "error: $GIVEN_DATA_DIR isn't a chassis data directory (no .iroh-endpoint.key)." >&2
+    exit 1
+  fi
+  DATA_DIR="$(cd "$GIVEN_DATA_DIR" && pwd -P)"
+  LOG_FILE="$DATA_DIR.log"
+  shopt -s nullglob 2>/dev/null || true
+  for other in "$HOME/Library/LaunchAgents"/engineering.chassis.sidecar-*.plist "$DAEMON_DIR"/engineering.chassis.sidecar-*.plist; do
+    named="$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:DATA_DIR" "$other" 2>/dev/null || true)"
+    if [ -n "$named" ] && [ -d "$named" ] && [ "$(cd "$named" && pwd -P)" = "$DATA_DIR" ]; then
+      echo "error: $(basename "$other") already runs a chassis on $DATA_DIR." >&2
+      exit 1
+    fi
+  done
+fi
+
 # --headless over an existing normal install of this same port (typically
 # one whose bootstrap failed over ssh): switch it to a system job, keeping
 # its DATA_DIR. Only when the agent's own plist names this exact DATA_DIR,
@@ -600,7 +658,15 @@ if [ -e "$DAEMON_PLIST" ]; then
   exit 1
 fi
 
-if [ -e "$DATA_DIR" ] && [ -z "$ADOPT" ]; then
+# Two chassis can't share a port, and a hand-run one still on it would
+# keep running beside the new job.
+if [ -z "$ADOPT" ] && lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "error: something is already listening on port $PORT." >&2
+  echo "Moving a hand-run chassis? Stop it first (by its pid), then run this again." >&2
+  exit 1
+fi
+
+if [ -e "$DATA_DIR" ] && [ -z "$ADOPT" ] && [ -z "$GIVEN_DATA_DIR" ]; then
   echo "error: $DATA_DIR already exists - refusing to overwrite a possibly-real DATA_DIR." >&2
   echo "Remove it yourself first if you really want a fresh instance at this port." >&2
   echo "Looking to update an existing install instead? Run: $0 --check-update" >&2
@@ -645,11 +711,24 @@ echo
 # Must land in DATA_DIR itself (read_iroh_services_key in src/main.rs reads
 # <DATA_DIR>/iroh_api_key.txt) and before the binary's first start, since
 # bind_endpoint_with_services only checks for this file once, at bind time.
-if [ -z "$ADOPT" ]; then
+if [ -z "$ADOPT" ] && { [ -z "$GIVEN_DATA_DIR" ] || [ ! -f "$DATA_DIR/iroh_api_key.txt" ]; }; then
   mkdir -p "$DATA_DIR"
   echo "$IROH_API_KEY" > "$DATA_DIR/iroh_api_key.txt"
   chmod 600 "$DATA_DIR/iroh_api_key.txt"
 fi
+
+# --env settings, written into a job plist before it's loaded.
+apply_extra_env() {
+  local entry key
+  for entry in "${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}"; do
+    key="${entry%%=*}"
+    plutil -replace "EnvironmentVariables.$key" -string "${entry#*=}" "$1"
+    if [ "$key" = BOTTOM_UP_BITCOIN_RPC_URL ]; then
+      plutil -remove EnvironmentVariables.BOTTOM_UP_BITCOIN_RPC_PEER "$1" 2>/dev/null || true
+    fi
+    echo "  $key set"
+  done
+}
 
 if [ -n "$HEADLESS" ]; then
   if [ -n "$ADOPT" ]; then
@@ -754,6 +833,7 @@ exec "$bin"'
 </dict>
 </plist>
 PLIST_EOF
+  apply_extra_env "$DAEMON_TMP"
   plutil -lint -s "$DAEMON_TMP"
   echo "installing system job $DAEMON_PLIST (sudo may ask for your password)..."
   sudo install -m 644 -o root -g wheel "$DAEMON_TMP" "$DAEMON_PLIST"
@@ -825,6 +905,7 @@ cat > "$PLIST" <<PLIST_EOF
 </dict>
 </plist>
 PLIST_EOF
+apply_extra_env "$PLIST"
 
 echo "wrote $PLIST"
 

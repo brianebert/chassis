@@ -67,6 +67,13 @@ Release binaries (v8 on) are signed with a Developer ID certificate
 installs only a binary signed by that team; `--check-update` says
 whether a newer release exists.
 
+A chassis you started by hand can move onto the installed binary, so
+updates reach it, without losing its identity or documents: stop it, then
+run `install-chassis.sh --data-dir <its DATA_DIR> <its port>`, adding
+`--env BOTTOM_UP_NAME=value` for each extra setting it ran with. The
+installer refuses a port something is listening on, and a data directory
+another chassis job already uses.
+
 ## Quickstart: your first app
 
 With a chassis running (installed above, so on port 4919), this creates a
