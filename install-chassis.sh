@@ -320,6 +320,41 @@ replace_file() {
   mv -f "$2.new" "$2"
 }
 
+# launchctl bootout returns before launchd has finished unloading the job.
+# Loading it again before then fails, and a kickstart lands on the job on
+# its way out, so the job ends up not loaded at all: seen on a v10 -> v11
+# .pkg update, where all three jobs stopped and none came back while the
+# log said "update complete".
+stop_job() {
+  local plist="$1" label domain i
+  label="$(basename "$plist" .plist)"
+  domain="$(plist_domain "$plist")"
+  as_owner "$plist" launchctl bootout "$domain/$label" 2>/dev/null || true
+  for i in $(seq 1 60); do
+    as_owner "$plist" launchctl print "$domain/$label" >/dev/null 2>&1 || return 0
+    sleep 0.5
+  done
+  echo "  warning: $label still hadn't unloaded after 30 s" >&2
+}
+
+# Loads and starts a job, and checks that it is loaded; retries for a
+# while (see stop_job). Returns non-zero, and says so, if it never loads.
+start_job() {
+  local plist="$1" label domain i
+  label="$(basename "$plist" .plist)"
+  domain="$(plist_domain "$plist")"
+  for i in $(seq 1 20); do
+    as_owner "$plist" launchctl bootstrap "$domain" "$plist" 2>/dev/null || true
+    if as_owner "$plist" launchctl print "$domain/$label" >/dev/null 2>&1; then
+      as_owner "$plist" launchctl kickstart "$domain/$label" 2>/dev/null || true
+      return 0
+    fi
+    sleep 1
+  done
+  echo "  error: $label didn't load; start it with: launchctl bootstrap $domain $plist" >&2
+  return 1
+}
+
 # Fills in a job's plist settings by the installer script just installed,
 # not this one: when --update runs, "this one" is the previous release's
 # script, whose defaults (new settings, replaced root tickets) are a
@@ -376,19 +411,19 @@ install_release_files() {
     # release that introduces one runs the *previous* release's
     # do_update, which doesn't know about it - so a second --update (now
     # running this script) is what actually patches the plist.
-    local patched=0
+    local patched=0 failed=""
     for plist in "${restart[@]+"${restart[@]}"}"; do
       if [ -n "$(ensure_plist_env "$plist")" ]; then
         label="$(basename "$plist" .plist)"
         domain="$(plist_domain "$plist")"
         echo "  restarting $label to apply its new environment"
-        as_owner "$plist" launchctl bootout "$domain/$label" 2>/dev/null || true
-        as_owner "$plist" launchctl bootstrap "$domain" "$plist" 2>/dev/null || true
-        as_owner "$plist" launchctl kickstart "$domain/$label"
+        stop_job "$plist"
+        start_job "$plist" || failed=1
         patched=$((patched + 1))
       fi
     done
     echo "already up to date (sha256 $NEW_HASH)$([ "$patched" -gt 0 ] && echo " - updated environment of $patched job(s)" || echo " - nothing to do")."
+    [ -z "$failed" ] || exit 1
     exit 0
   fi
 
@@ -400,9 +435,8 @@ install_release_files() {
   report_other_plists
   echo "stopping ${#restart[@]} local chassis job(s)..."
   for plist in "${restart[@]+"${restart[@]}"}"; do
-    label="$(basename "$plist" .plist)"
-    echo "  bootout $label"
-    as_owner "$plist" launchctl bootout "$(plist_domain "$plist")/$label" 2>/dev/null || true
+    echo "  bootout $(basename "$plist" .plist)"
+    stop_job "$plist"
   done
 
   echo "installing new binary and installer script ($OLD_HASH -> $NEW_HASH)..."
@@ -415,18 +449,21 @@ install_release_files() {
   xattr -d com.apple.quarantine "$UPDATE_SCRIPT" 2>/dev/null || true
 
   echo "restarting ${#restart[@]} local chassis job(s)..."
+  local failed=""
   for plist in "${restart[@]+"${restart[@]}"}"; do
     apply_new_env "$plist"
-    label="$(basename "$plist" .plist)"
-    echo "  bootstrap+kickstart $label"
-    as_owner "$plist" launchctl bootstrap "$(plist_domain "$plist")" "$plist" 2>/dev/null || true
-    as_owner "$plist" launchctl kickstart "$(plist_domain "$plist")/$label"
+    echo "  bootstrap+kickstart $(basename "$plist" .plist)"
+    start_job "$plist" || failed=1
   done
   for plist in "${manual[@]+"${manual[@]}"}"; do
     label="$(basename "$plist" .plist)"
     echo "  $label is a headless system job: the new binary is in place, restart it with"
     echo "    sudo launchctl kickstart -k system/$label"
   done
+  if [ -n "$failed" ]; then
+    echo "update installed, but some jobs didn't start again (above)." >&2
+    exit 1
+  fi
   echo "update complete."
 }
 
