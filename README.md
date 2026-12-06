@@ -170,7 +170,7 @@ Useful settings, all environment variables:
 | `BOTTOM_UP_BITCOIN_NETWORK` | `mainnet`, `signet`, `testnet4` or `regtest`. Must match the Stellar network: mainnet with mainnet, a test network with testnet. Unset, it follows Stellar: `mainnet` or `testnet4`. |
 | `BOTTOM_UP_BITCOIN_ESPLORA_URL` | Custom Esplora server for the bitcoin wallet. |
 | `BOTTOM_UP_BITCOIN_RPC_URL`, `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A bitcoind JSON-RPC endpoint and its `user:password` file. Required for regtest and swaps. |
-| `BOTTOM_UP_BITCOIN_RPC_PEER`, `BOTTOM_UP_BITCOIN_RPC_SERVE` | Use another chassis's bitcoind over iroh, or serve bitcoinds (one access list per network) to other chassis. See [SWAPS.md](SWAPS.md#bitcoind-over-iroh). |
+| `BOTTOM_UP_BITCOIN_RPC_PEER`, `BOTTOM_UP_BITCOIN_RPC_SERVE` | Use another chassis's bitcoind over iroh (the installer sets the project's by default; the wallet falls back to Esplora when it doesn't answer), or serve bitcoinds (one access list per network) to other chassis. See [SWAPS.md](SWAPS.md#bitcoind-over-iroh). |
 | `BOTTOM_UP_SWAP_WINDOW_SECS` | Default swap window, in seconds; a maker can pick another per offer. See [SWAPS.md](SWAPS.md#the-bitcoin-wallet) for these settings and their security implications. |
 
 To join the public network from a source build, a chassis needs the root

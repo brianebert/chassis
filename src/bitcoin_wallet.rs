@@ -218,20 +218,43 @@ async fn first_height_since(rpc: &BitcoinRpc, since: u64, tip: u32) -> Result<u3
 }
 
 /// How this chassis sees the bitcoin chain.
+/// How long a chassis serving bitcoind over iroh gets to answer before
+/// the wallet falls back to the network's public Esplora server.
+const BITCOIN_PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
 pub(crate) enum BitcoinBackend {
     Esplora(esplora_client::AsyncClient),
     Rpc(BitcoinRpc),
 }
 
 pub(crate) async fn bitcoin_backend(net: &BitcoinNetwork) -> Result<BitcoinBackend> {
-    if let Some(rpc) = BitcoinRpc::from_settings()? {
-        let chain = rpc.chain().await?;
-        if chain != net.rpc_chain {
-            anyhow::bail!("{BITCOIN_RPC_URL_ENV} is a {chain} bitcoind, but {BITCOIN_NETWORK_ENV} is {}", net.name);
-        }
-        return Ok(BitcoinBackend::Rpc(rpc));
-    }
     let url = esplora_url(net);
+    if let Some(rpc) = BitcoinRpc::from_settings()? {
+        // A bitcoind served by another chassis can be away (asleep, or off
+        // the network); where there's a public Esplora server, the wallet
+        // carries on with that. Swaps still need the bitcoind and say so.
+        let chain = if rpc.is_peer() && !url.is_empty() {
+            match tokio::time::timeout(BITCOIN_PEER_PROBE_TIMEOUT, rpc.chain()).await {
+                Ok(Ok(chain)) => Some(chain),
+                Ok(Err(error)) => {
+                    eprintln!("bitcoind: the {BITCOIN_RPC_PEER_ENV} chassis didn't answer ({error:#}); using {url}");
+                    None
+                }
+                Err(_) => {
+                    eprintln!("bitcoind: the {BITCOIN_RPC_PEER_ENV} chassis didn't answer within {}s; using {url}", BITCOIN_PEER_PROBE_TIMEOUT.as_secs());
+                    None
+                }
+            }
+        } else {
+            Some(rpc.chain().await?)
+        };
+        if let Some(chain) = chain {
+            if chain != net.rpc_chain {
+                anyhow::bail!("{BITCOIN_RPC_URL_ENV} is a {chain} bitcoind, but {BITCOIN_NETWORK_ENV} is {}", net.name);
+            }
+            return Ok(BitcoinBackend::Rpc(rpc));
+        }
+    }
     if url.is_empty() {
         anyhow::bail!("{} has no public Esplora server: set {BITCOIN_RPC_URL_ENV} and {BITCOIN_RPC_AUTH_FILE_ENV}", net.name);
     }
@@ -378,8 +401,13 @@ impl BitcoinState {
     /// whole state, whole-file-then-rename so a crash never leaves half of
     /// it. A failed save only costs a rescan after the next restart.
     fn persist(&mut self) {
-        let Some(staged) = self.wallet.take_staged() else { return };
-        self.changeset.merge(staged);
+        // Saved even with nothing staged: the bitcoind tip and `scanned` can
+        // move on their own (blocks whose checkpoints an Esplora sync already
+        // added stage nothing), and skipping the save meant reading those
+        // blocks again after every restart.
+        if let Some(staged) = self.wallet.take_staged() {
+            self.changeset.merge(staged);
+        }
         let Some(path) = saved_state_path(self.key.1) else { return };
         let saved = SavedBitcoinState {
             account: self.key.0.clone(),
@@ -404,6 +432,54 @@ static BITCOIN_STATE: OnceLock<tokio::sync::Mutex<Option<BitcoinState>>> = OnceL
 
 fn bitcoin_state() -> &'static tokio::sync::Mutex<Option<BitcoinState>> {
     BITCOIN_STATE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+/// What the wallet page sees while the wallet is busy (the background scan
+/// or another request holds it): the last scan progress, and the last full
+/// status, per network. Kept outside BITCOIN_STATE so reading them never
+/// waits on a scan.
+static SCAN_PROGRESS: std::sync::Mutex<Option<(&'static str, u32, u32)>> = std::sync::Mutex::new(None);
+static LAST_STATUS: std::sync::Mutex<Option<(&'static str, serde_json::Value)>> = std::sync::Mutex::new(None);
+/// How long a status request waits for the lookup before answering from
+/// what it saw last.
+const BITCOIN_STATUS_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the wallet has read the chain from bitcoind up to some tip: in
+/// memory, or (nothing in memory yet) in its saved state, read without the
+/// seed. A wallet scanned only with Esplora (before a peer was set, or while
+/// it was unreachable) hasn't, so the background scanner still reads blocks
+/// for it.
+fn rpc_scan_finished(state: &Option<BitcoinState>, network: &str) -> bool {
+    match state.as_ref() {
+        Some(current) if current.key.1 == network => current.scanned && current.rpc_tip.is_some(),
+        _ => saved_state_path(network)
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|saved| saved["scanned"] == true && !saved["rpc_tip"].is_null()),
+    }
+}
+
+fn note_scan_progress(network: &'static str, height: u32, tip: u32) {
+    if let Ok(mut progress) = SCAN_PROGRESS.lock() {
+        *progress = Some((network, height, tip));
+    }
+}
+
+/// The page's answer while the wallet is busy or its first scan is running.
+fn busy_bitcoin_status(net: &BitcoinNetwork) -> serde_json::Value {
+    if let Some((_, status)) = LAST_STATUS.lock().ok().and_then(|last| last.clone()).filter(|(name, _)| *name == net.name) {
+        let mut status = status;
+        status["updating"] = serde_json::json!(true);
+        return status;
+    }
+    let progress = SCAN_PROGRESS.lock().ok().and_then(|p| *p).filter(|(name, _, _)| *name == net.name);
+    serde_json::json!({
+        "network": net.name,
+        "scanning": progress.map(|(_, height, tip)| serde_json::json!({ "height": height, "tip": tip })).unwrap_or(serde_json::json!({})),
+        "explorer_tx": net.explorer_tx,
+        "faucet": net.faucet,
+        "test_money": net.test_money,
+    })
 }
 
 /// Brings the in-memory wallet up to date with the chain. Esplora: a full
@@ -479,13 +555,17 @@ async fn synced<'a>(
             };
             // At least one chunk per call, even past the deadline (the
             // birthday search can use it all up), so every call progresses.
+            // Over iroh, one batch at a time: a chunk is read whole before
+            // the deadline is looked at, and a serving chassis is slower.
+            let chunk = if rpc.is_peer() { rpc.batch_size() as u32 } else { RPC_SYNC_CHUNK };
             let mut first_chunk = true;
             while from <= tip {
+                note_scan_progress(net.name, from - 1, tip);
                 if !first_chunk && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     return Err(StillScanning { height: from - 1, tip }.into());
                 }
                 first_chunk = false;
-                let to = (from + RPC_SYNC_CHUNK - 1).min(tip);
+                let to = (from + chunk - 1).min(tip);
                 for (height, block) in rpc.blocks(from, to).await? {
                     let follows = match current.rpc_tip {
                         Some((last, _)) => last + 1 == height,
@@ -519,22 +599,54 @@ async fn synced<'a>(
 }
 
 /// GET-like status for the wallet page: the next unused receive address,
-/// the balance, and recent transactions.
+/// the balance, and recent transactions. The lookup runs as its own task:
+/// catching up on blocks through a serving chassis can outlast the page's
+/// request, so the page waits BITCOIN_STATUS_WAIT and then gets the last
+/// status (marked `updating`) or the scan's progress, while the lookup
+/// carries on and the next refresh sees its result. One lookup at a time.
 pub(crate) async fn bitcoin_status(seed: &wallet::Seed) -> Result<serde_json::Value> {
+    static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
     let net = bitcoin_network()?;
+    if LOOKING.swap(true, Ordering::AcqRel) {
+        return Ok(busy_bitcoin_status(&net));
+    }
+    let seed = *seed;
+    let mut lookup = tokio::spawn(async move {
+        let result = bitcoin_status_now(&seed, net).await;
+        LOOKING.store(false, Ordering::Release);
+        result
+    });
+    match tokio::time::timeout(BITCOIN_STATUS_WAIT, &mut lookup).await {
+        Ok(joined) => joined.context("the bitcoin lookup stopped")?,
+        Err(_) => {
+            // Reported when it finishes, since nobody is waiting for it.
+            tokio::spawn(async move {
+                if let Ok(Err(error)) = lookup.await {
+                    eprintln!("chassis wallet: bitcoin status: {error:#}");
+                }
+            });
+            Ok(busy_bitcoin_status(&net))
+        }
+    }
+}
+
+async fn bitcoin_status_now(seed: &wallet::Seed, net: BitcoinNetwork) -> Result<serde_json::Value> {
     let backend = bitcoin_backend(&net).await?;
     let mut state = bitcoin_state().lock().await;
+    // A bitcoind wallet's first scan is the background scanner's job; the
+    // page only reports how far it has got.
+    if matches!(backend, BitcoinBackend::Rpc(_)) {
+        if !rpc_scan_finished(&state, net.name) {
+            return Ok(busy_bitcoin_status(&net));
+        }
+    }
     let wallet = match synced(&mut state, seed, &net, &backend, Some(Instant::now() + BITCOIN_REQUEST_SCAN_BUDGET)).await {
         Ok(wallet) => wallet,
         Err(error) => {
             let Some(progress) = error.downcast_ref::<StillScanning>() else { return Err(error) };
-            return Ok(serde_json::json!({
-                "network": net.name,
-                "scanning": { "height": progress.height, "tip": progress.tip },
-                "explorer_tx": net.explorer_tx,
-                "faucet": net.faucet,
-                "test_money": net.test_money,
-            }));
+            note_scan_progress(net.name, progress.height, progress.tip);
+            return Ok(busy_bitcoin_status(&net));
         }
     };
     let address = wallet.next_unused_address(KeychainKind::External);
@@ -563,7 +675,7 @@ pub(crate) async fn bitcoin_status(seed: &wallet::Seed) -> Result<serde_json::Va
     if let Some(current) = state.as_mut() {
         current.persist();
     }
-    Ok(serde_json::json!({
+    let status = serde_json::json!({
         "network": net.name,
         "address": address.address.to_string(),
         "address_index": address.index,
@@ -574,7 +686,11 @@ pub(crate) async fn bitcoin_status(seed: &wallet::Seed) -> Result<serde_json::Va
         "explorer_tx": net.explorer_tx,
         "faucet": net.faucet,
         "test_money": net.test_money,
-    }))
+    });
+    if let Ok(mut last) = LAST_STATUS.lock() {
+        *last = Some((net.name, status.clone()));
+    }
+    Ok(status)
 }
 
 /// Builds, signs and broadcasts a payment of `sats` to `script_pubkey` from
@@ -687,15 +803,7 @@ async fn scan_in_background(seed: &mut Option<wallet::Seed>) -> Result<bool> {
     let net = bitcoin_network()?;
     {
         let state = bitcoin_state().lock().await;
-        let finished = match state.as_ref() {
-            Some(current) if current.key.1 == net.name => current.scanned,
-            // Nothing in memory yet: go by the saved state, without the seed.
-            _ => saved_state_path(net.name)
-                .and_then(|path| std::fs::read(path).ok())
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .is_some_and(|saved| saved["scanned"] == true),
-        };
-        if finished {
+        if rpc_scan_finished(&state, net.name) {
             return Ok(false);
         }
     }

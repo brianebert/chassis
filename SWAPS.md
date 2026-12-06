@@ -48,8 +48,13 @@ How swaps are implemented, for anyone changing the code, is in
   over iroh when `BOTTOM_UP_BITCOIN_RPC_PEER` is set (see
   [bitcoind over iroh](#bitcoind-over-iroh)). Regtest needs bitcoind. An Esplora
   server learns the wallet's addresses; `BOTTOM_UP_BITCOIN_ESPLORA_URL`
-  points it at your own. Nothing runs in the background: every look at the
-  wallet is a fresh query, so a sleeping Mac misses nothing.
+  points it at your own. Chassis installed with `install-chassis.sh` get
+  `BOTTOM_UP_BITCOIN_RPC_PEER` set to the project's bitcoind chassis by
+  default (and `--update` adds it to existing installs that
+  don't set `BOTTOM_UP_BITCOIN_RPC_URL`). If that chassis doesn't answer
+  within 8 seconds, the wallet falls back to the network's Esplora server
+  (signet and testnet4 have one; mainnet's is mempool.space) and logs why;
+  swaps still need bitcoind and wait for the peer.
 - **What it remembers:** `bitcoin-<network>.json` in the wallet's
   directory (in `DATA_DIR`, mode 0600) holds what the wallet has learned:
   its public descriptors, the addresses it has handed out, its
@@ -93,7 +98,11 @@ file) is logged, and the last good version stays in use.
 
 Each client sets `BOTTOM_UP_BITCOIN_RPC_PEER` to the server's endpoint id;
 its requests name its own `BOTTOM_UP_BITCOIN_NETWORK`. Calls travel on the
-iroh protocol `chassis/bitcoin-rpc/2`, one connection per request. The
+iroh protocol `chassis/bitcoin-rpc/2`, each request on its own stream of
+one kept connection, so iroh can move it off the relay to a direct path
+(the log says which). A kept connection that has gone quiet (no reply
+starting within 20 seconds, as after the serving chassis restarts) is
+dropped and the request sent again on a new one. The
 serving chassis checks that each bitcoind is on the network it's listed
 for before forwarding to it. It still answers `chassis/bitcoin-rpc/1`
 (from older chassis, whose requests don't name a network) as requests for
@@ -101,7 +110,8 @@ its own network.
 
 - **The credentials stay on the serving chassis.** It forwards only
   `getblockchaininfo`, `getblockhash`, `getblock`, `getrawtransaction`,
-  `getrawmempool`, `estimatesmartfee` and `sendrawtransaction`, rebuilt
+  `getrawmempool`, `gettxspendingprevout`, `estimatesmartfee` and
+  `sendrawtransaction`, rebuilt
   from each call's method and params. Anything else (wallet calls, `stop`,
   `generatetoaddress`) refuses the whole request.
 - **Limits:** 1,200 requests a minute per client, 4 at a time in all, 100
@@ -119,6 +129,17 @@ its own network.
   shows its progress. After that the wallet keeps its place (see
   [The bitcoin wallet](#the-bitcoin-wallet)) and reads only new blocks.
   The client checks the chain matches its `BOTTOM_UP_BITCOIN_NETWORK`.
+- **The wallet page never waits on the chain.** Its lookup runs on its
+  own; after 5 seconds the page gets the last balance (or the scan's
+  progress) and the next refresh sees the result.
+- **Speed is the serving chassis's uplink.** Mainnet blocks are about 4 MB
+  each as JSON hex; through the project's bitcoind chassis they
+  arrive at about 1 MB/s, about 20 blocks a minute.
+- **The mempool is read a little at a time:** at most once a minute, only
+  transactions new since the last read, and, the first time, none if there
+  are more than 1,000 (mainnet's holds tens of thousands). An unconfirmed
+  payment already waiting when the chassis starts shows once it confirms.
+  Swaps find a lock's spender in the mempool with `gettxspendingprevout`.
 
 ## Swaps
 
