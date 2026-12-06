@@ -354,7 +354,11 @@ without the variable rejoins whatever root it saved in
 
 - **`--update` swaps the ticket**, but only where the job's
   `BOTTOM_UP_ROOT_TICKET` is exactly the old public root's ticket. A job
-  pointed at some other root keeps it.
+  pointed at some other root keeps it. The plist settings come from the
+  installer script the update just installed (`--apply-env`), not from the
+  one running `--update`, which is a release behind. Installers before
+  that change (v10 and earlier) apply their own, so moving a v10 chassis
+  takes the .pkg, a second `--update`, or the binary's switch below.
 - **The binary carries the new root's read ticket.** A chassis whose
   root is the old public root's namespace (from the variable or
   `.iroh-root-namespace`) joins the new root instead and saves it. This

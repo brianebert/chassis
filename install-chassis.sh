@@ -303,6 +303,17 @@ replace_file() {
   mv -f "$2.new" "$2"
 }
 
+# Fills in a job's plist settings by the installer script just installed,
+# not this one: when --update runs, "this one" is the previous release's
+# script, whose defaults (new settings, replaced root tickets) are a
+# release behind. Falls back to this script's own if the new one can't.
+apply_new_env() {
+  if ! bash "$UPDATE_SCRIPT" --apply-env "$1" >/dev/null; then
+    echo "  the new installer couldn't update $(basename "$1")'s settings; using this one's" >&2
+    ensure_plist_env "$1" >/dev/null
+  fi
+}
+
 # Installs a release's binary and installer script over the existing
 # install and restarts every chassis job that runs it - or, when they're what's already
 # installed, only fills in missing plist settings. --update passes the
@@ -388,7 +399,7 @@ install_release_files() {
 
   echo "restarting ${#restart[@]} local chassis job(s)..."
   for plist in "${restart[@]+"${restart[@]}"}"; do
-    ensure_plist_env "$plist" >/dev/null
+    apply_new_env "$plist"
     label="$(basename "$plist" .plist)"
     echo "  bootstrap+kickstart $label"
     as_owner "$plist" launchctl bootstrap "$(plist_domain "$plist")" "$plist" 2>/dev/null || true
@@ -425,6 +436,18 @@ case "${1:-}" in
     ;;
   --update)
     do_update
+    exit 0
+    ;;
+  --apply-env)
+    # Internal: an --update (possibly an older release's) runs this on the
+    # script it just installed, so the jobs get this release's settings.
+    shift
+    for plist in "$@"; do
+      case "$(basename "$plist")" in
+        engineering.chassis.sidecar-*.plist) [ -f "$plist" ] && ensure_plist_env "$plist" ;;
+        *) echo "error: --apply-env takes chassis job plists, not $plist" >&2; exit 1 ;;
+      esac
+    done
     exit 0
     ;;
   --from-pkg)
