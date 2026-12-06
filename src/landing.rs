@@ -17,6 +17,27 @@ pub(crate) async fn published_apps_by_namespace(
     let Some(root_namespace) = root_namespace else {
         return result;
     };
+    // A new root: the Published list this chassis built from payments.
+    if root_has_publications(docs, root_namespace).await {
+        for app in published_list().map(|list| list.apps.clone()).unwrap_or_default() {
+            let description = match app_description(store, docs, &app.namespace).await {
+                Some(description) => Some(description),
+                None => app.description.clone(),
+            };
+            result.insert(
+                app.namespace.clone(),
+                AppsDirectoryEntry {
+                    name: app.name,
+                    namespace: app.namespace,
+                    read_ticket: app.read_ticket,
+                    proof: String::new(),
+                    description,
+                    order: None,
+                },
+            );
+        }
+        return result;
+    }
     let Ok(Some(root_doc)) = docs.open(root_namespace).await else {
         return result;
     };
@@ -66,7 +87,26 @@ pub(crate) async fn landing_page(
 ) -> String {
     let prefix = path_prefix();
     let published = published_apps_by_namespace(store, docs, root_namespace).await;
+    // A new root: publishing is paid, the list is ordered by payment, and
+    // the owner of a paid app sees when its current code isn't paid for.
+    let paid_mode = match root_namespace {
+        Some(root_namespace) => root_has_publications(docs, root_namespace).await,
+        None => false,
+    };
+    let list = if paid_mode { published_list() } else { None };
+    let minimum_fee = list
+        .as_ref()
+        .and_then(|list| list.pricing.as_ref())
+        .and_then(|pricing| pricing.current_minimum());
+    let fee_input = |class: &str| match minimum_fee {
+        Some(minimum) => format!(
+            r#" <label>fee $<input class="{class}" type="number" min="{minimum}" step="0.01" value="{minimum}" style="width:5rem"></label>"#
+        ),
+        None => String::new(),
+    };
 
+    // (place in the Published list, row) - sorted below.
+    let mut app_rows_ordered: Vec<(usize, String, String)> = Vec::new();
     let mut app_rows = String::new();
     let mut imported_rows = String::new();
     for (namespace, doc) in &provider.doc_namespace {
@@ -105,37 +145,124 @@ pub(crate) async fn landing_page(
             } else {
                 format!(r#"<a href="{prefix}/{name}/">{name}</a>"#)
             };
-            let delete_html = if can_write {
-                format!(r#" <button class="delete-btn" data-name="{name}">Delete</button>"#)
+            let paid = list.as_ref().and_then(|list| list.by_namespace(namespace));
+            let grandfathered = paid.is_some_and(|app| app.grandfathered);
+            let delete_html = if can_write && !grandfathered {
+                let label = if paid_mode { "Withdraw" } else { "Delete" };
+                format!(r#" <button class="delete-btn" data-name="{name}">{label}</button>"#)
             } else {
                 String::new()
             };
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            let expires_at = paid.and_then(|app| app.expires_at);
+            let days_left = expires_at.map(|expires| expires.saturating_sub(now).div_ceil(24 * 60 * 60));
+            let amount_html = match (paid.and_then(|app| app.amount_stroops), days_left) {
+                (Some(stroops), Some(days)) => format!(
+                    " <small>${:.2} · {days} day{} left</small>",
+                    stroops as f64 / 10_000_000.0,
+                    if days == 1 { "" } else { "s" }
+                ),
+                (Some(stroops), None) => format!(" <small>${:.2}</small>", stroops as f64 / 10_000_000.0),
+                _ => String::new(),
+            };
+            // The owner can renew in the listing's last week; a renewal
+            // pays again for the same version.
+            let renew_html = match (can_write, days_left, expires_at) {
+                (true, Some(days), Some(expires)) if days <= 7 => format!(
+                    r#"<p>Listed until {until}; after that the name stays yours for the grace period.{fee} <button class="publish-renew-btn" data-name="{name}" data-namespace="{ns}">Renew</button></p>"#,
+                    until = format_unix_date(expires),
+                    fee = fee_input("publish-fee"),
+                ),
+                _ => String::new(),
+            };
+            // The owner's current code differs from what was paid for:
+            // other chassis keep serving the paid version until an update
+            // is paid for.
+            let mut update_html = String::new();
+            if can_write {
+                if let Some(paid_collection) = paid.and_then(|app| app.collection) {
+                    let current = match iroh_docs::NamespaceId::from_str(namespace) {
+                        Ok(id) => match docs.open(id).await {
+                            Ok(Some(doc)) => get_doc_entry_hash(&doc, "app.collection").await.ok(),
+                            _ => None,
+                        },
+                        Err(_) => None,
+                    };
+                    if current.is_some_and(|current| current != paid_collection) {
+                        update_html = format!(
+                            r#"<p>Changed since it was paid for; other chassis show the paid version.{fee} <button class="publish-update-btn" data-name="{name}" data-namespace="{ns}">Publish update</button></p>"#,
+                            fee = fee_input("publish-fee"),
+                        );
+                    }
+                }
+            }
             let ticket_buttons = ticket_buttons_html(&name, can_write);
-            app_rows.push_str(&format!(
-                r#"<li data-name="{name}">
-<p>{name_line}</p>
-<p><code>{ns}</code></p>
+            let place = list
+                .as_ref()
+                .and_then(|list| list.apps.iter().position(|app| app.namespace == *namespace))
+                .unwrap_or(usize::MAX);
+            app_rows_ordered.push((
+                place,
+                doc.name.clone(),
+                format!(
+                    r#"<li data-name="{name}">
+<p>{name_line}{amount_html}</p>
+{update_html}{renew_html}<p><code>{ns}</code></p>
 <p>{ticket_buttons}{delete_html}</p>
 <pre class="ticket-out" hidden></pre></li>"#
+                ),
             ));
         } else {
             let name_line = if can_write {
                 format!(
-                    r#"<a href="{prefix}/{name}/">{name}</a> <input class="publish-desc" type="text" placeholder="description (optional)"> <button class="publish-btn" data-name="{name}" data-namespace="{ns}">Publish</button>"#
+                    r#"<a href="{prefix}/{name}/">{name}</a> <input class="publish-desc" type="text" placeholder="description (optional)">{fee} <button class="publish-btn" data-name="{name}" data-namespace="{ns}">Publish</button>"#,
+                    fee = fee_input("publish-fee"),
                 )
             } else {
                 format!(r#"<a href="{prefix}/{name}/">{name}</a>"#)
             };
             let ticket_buttons = ticket_buttons_html(&name, can_write);
+            let held_html = match list.as_ref().and_then(|list| list.held_for(namespace)) {
+                Some(held) if can_write => format!(
+                    "<p>Its listing ended {}; the name {} stays reserved for it until {}. Publish to renew.</p>",
+                    format_unix_date(held.expired_at),
+                    escape_html(&held.name),
+                    format_unix_date(held.held_until),
+                ),
+                _ => String::new(),
+            };
             imported_rows.push_str(&format!(
                 r#"<li data-name="{name}">
-<p>{name_line}</p>
+<p>{name_line}</p>{held_html}
 <p><code>{ns}</code></p>
 <p>{ticket_buttons} <button class="forget-btn" data-name="{name}" data-namespace="{ns}">Delete</button></p>
 <pre class="ticket-out" hidden></pre></li>"#
             ));
         }
     }
+    app_rows_ordered.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    for (_, _, row) in app_rows_ordered {
+        app_rows.push_str(&row);
+    }
+    let period_note = list
+        .as_ref()
+        .and_then(|list| list.pricing.as_ref())
+        .and_then(|pricing| pricing.period_at(u64::MAX))
+        .map(|(listed, grace)| {
+            format!(
+                " Each payment lists an app for {} days; after that its name stays reserved for {} more days so its owner can renew.",
+                listed / 86_400,
+                grace / 86_400
+            )
+        })
+        .unwrap_or_default();
+    let publish_note = match (paid_mode, minimum_fee) {
+        (true, Some(minimum)) => format!(
+            "<p><small>Publishing is paid from this chassis's wallet: at least ${minimum:.2} in USDC, and again for each update.{period_note} The list is ordered by each app's latest payment.</small></p>"
+        ),
+        (true, None) => "<p><small>Publishing isn't open yet: the root has no price.</small></p>".to_string(),
+        _ => String::new(),
+    };
     if app_rows.is_empty() {
         app_rows.push_str("<li>No apps are currently published.</li>");
     }
@@ -183,7 +310,7 @@ pub(crate) async fn landing_page(
   <h2>Published apps</h2>
   <ul>{app_rows}</ul>
   <h2>Imported apps</h2>
-  <ul>{imported_rows}</ul>
+  <ul>{imported_rows}</ul>{publish_note}
   <form id="importForm">
     <p><button type="submit" id="importSubmit">Import app from ticket</button></p>
     <p id="ticketField" hidden>
@@ -229,6 +356,31 @@ pub(crate) async fn landing_page(
       btn.disabled = event.target.value === event.target.defaultValue;
     }});
 
+    // POST /apps. On a root where publishing is paid, the first answer is
+    // a wallet pay request: the owner approves it in the wallet's window,
+    // and asking again with its id records the publication once paid.
+    async function publishApp(body) {{
+      const post = async (payload) => {{
+        const response = await fetch('{prefix}/apps', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(payload),
+        }});
+        if (!response.ok) throw new Error(await response.text());
+        return response.json();
+      }};
+      let result = await post(body);
+      if (result.status !== 'approve') return result;
+      const wallet = 'http://wallet.localhost' + (location.port ? ':' + location.port : '');
+      window.open(wallet + '/approve/' + result.request_id, 'chassis-wallet-approve', 'width=520,height=760');
+      const payload = Object.assign({{}}, body, {{ request_id: result.request_id }});
+      for (;;) {{
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        result = await post(payload);
+        if (result.status !== 'waiting') return result;
+      }}
+    }}
+
     // Delegated handler for every per-app button on both lists.
     document.addEventListener('click', async (event) => {{
       const btn = event.target.closest('button');
@@ -253,7 +405,7 @@ pub(crate) async fn landing_page(
         return;
       }}
       if (btn.classList.contains('delete-btn')) {{
-        if (!confirm('Delete ' + name + ' from the apps registry?')) return;
+        if (!confirm((btn.textContent === 'Withdraw' ? 'Withdraw ' : 'Delete ') + name + ' from the published apps?')) return;
         const response = await fetch(
           '{prefix}/apps/' + encodeURIComponent(name) + '/delete',
           {{ method: 'POST' }}
@@ -285,7 +437,7 @@ pub(crate) async fn landing_page(
         const response = await fetch('{prefix}/apps', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{ namespace, name, description: input.value }}),
+          body: JSON.stringify({{ namespace, name, description: input.value, description_only: true }}),
         }});
         if (!response.ok) {{
           alert('Save failed: ' + (await response.text()));
@@ -294,20 +446,26 @@ pub(crate) async fn landing_page(
         window.location.reload();
         return;
       }}
-      if (btn.classList.contains('publish-btn')) {{
+      if (btn.classList.contains('publish-btn') || btn.classList.contains('publish-update-btn') || btn.classList.contains('publish-renew-btn')) {{
+        const renew = btn.classList.contains('publish-renew-btn');
         const namespace = btn.dataset.namespace;
-        const input = btn.closest('li').querySelector('.publish-desc');
+        const row = btn.closest('li');
+        const input = row.querySelector('.publish-desc');
         const description = input && input.value ? input.value : undefined;
-        const response = await fetch('{prefix}/apps', {{
-          method: 'POST',
-          headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{ namespace, name, description }}),
-        }});
-        if (!response.ok) {{
-          alert('Publish failed: ' + (await response.text()));
-          return;
+        const fee = row.querySelector('.publish-fee');
+        const amount = fee && fee.value ? Number(fee.value) : undefined;
+        btn.disabled = true;
+        const label = btn.textContent;
+        btn.textContent = 'publishing';
+        try {{
+          const result = await publishApp({{ namespace, name, description, amount, renew }});
+          if (result && result.note) alert(result.note);
+          window.location.reload();
+        }} catch (error) {{
+          alert('Publish failed: ' + error.message);
+          btn.disabled = false;
+          btn.textContent = label;
         }}
-        window.location.reload();
         return;
       }}
     }});

@@ -560,6 +560,18 @@ pub(crate) async fn collect_live_hashes(
         }
     }
     let mut live = HashSet::new();
+    // A published app's latest paid version is served even after its
+    // app.collection moves on, so it stays (PUBLISHING-DESIGN.md).
+    for hash in paid_collections() {
+        live.insert(hash);
+        if let Ok(root_bytes) = store.get_bytes(hash).await {
+            if let Ok(hash_seq) = HashSeq::try_from(root_bytes) {
+                for child_hash in hash_seq.iter() {
+                    live.insert(child_hash);
+                }
+            }
+        }
+    }
     for namespace_text in namespaces {
         let Ok(namespace) = iroh_docs::NamespaceId::from_str(&namespace_text) else {
             continue;

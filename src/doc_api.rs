@@ -521,6 +521,11 @@ pub(crate) async fn handle_publish_app(
 ) -> Result<Vec<u8>> {
     let root_namespace =
         root_namespace.context("no root document configured (BOTTOM_UP_ROOT_TICKET not set)")?;
+    // A root with a publications document is written only by its
+    // publishers: publishing is paid and recorded there instead.
+    if root_has_publications(docs, root_namespace).await {
+        return handle_paid_publish(store, endpoint, docs, gossip, presence_peers, provider, body).await;
+    }
     let request: PublishAppRequest =
         serde_json::from_slice(body).bad_request("parsing publish-app request")?;
     let namespace = iroh_docs::NamespaceId::from_str(&request.namespace)
@@ -581,6 +586,7 @@ pub(crate) async fn handle_publish_app(
         read_ticket,
         proof: hex::encode(proof.to_bytes()),
         description: request.description.clone(),
+        order: None,
     };
     let author = docs
         .author_default()
@@ -652,6 +658,18 @@ pub(crate) async fn handle_delete_app(
         root_namespace.context("no root document configured (BOTTOM_UP_ROOT_TICKET not set)")?;
     if name.is_empty() {
         anyhow::bail!("app name must not be empty");
+    }
+    if root_has_publications(docs, root_namespace).await {
+        let deleted = handle_paid_withdraw(docs, provider, name).await?;
+        if deleted {
+            if let Err(error) =
+                request_chat_topic_removal(store, endpoint, docs, gossip, presence_peers, provider, name).await
+            {
+                eprintln!("withdraw {name:?}: could not request a chat topic removal: {error:?}");
+            }
+        }
+        return serde_json::to_vec(&DeleteAppResponse { name: name.to_string(), deleted })
+            .context("encoding delete-app response");
     }
     let root_doc = docs
         .open(root_namespace)

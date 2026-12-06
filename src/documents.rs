@@ -261,11 +261,14 @@ pub(crate) async fn create_root_document(repo_root: &Path, store: &FsStore) -> R
     println!(
         "\nBOTTOM_UP_ROOT_TICKET (read-only; set on every chassis that should discover apps):\n{read_ticket}"
     );
+    // The write ticket belongs to the root's publishers only
+    // (PUBLISHING-DESIGN.md): kept in a private file, never printed.
+    let write_ticket_path = bottom_up_dir.join("root-write-ticket.txt");
+    write_private_file(&write_ticket_path, write_ticket.to_string().as_bytes())?;
     println!(
-        "\nroot write ticket (liberal write access by design; use THIS as BOTTOM_UP_ROOT_TICKET on any chassis that should be able to POST /apps):\n{write_ticket}"
-    );
-    println!(
-        "\nNote: publishing proves possession of an app's own namespace, not exclusive ownership of a name - two publishers racing on the same apps/<name> key is an accepted, unresolved race (see HARDENING.md #8)."
+        "\nroot write ticket saved to {} (mode 600) for the publishers; keep a copy offline.\n\
+         tools/root-setup.py sets up a publishers-only root (pricing, libraries, publications) on a running chassis.",
+        write_ticket_path.display()
     );
     Ok(())
 }

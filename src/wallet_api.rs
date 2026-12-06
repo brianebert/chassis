@@ -112,6 +112,7 @@ pub(crate) async fn handle_app_wallet_request(
                 state: WalletRequestState::Pending,
                 create_app: false,
                 create_app_session: None,
+                memo_hash: None,
             },
         );
         return (
@@ -360,6 +361,7 @@ pub(crate) async fn wallet_api(
             // /create-app is chassis's own page, not an app, so it needs no
             // standing permission - only the per-payment approval.
             let connected = request_snapshot.create_app
+                || request_snapshot.memo_hash.is_some()
                 || load_connected_apps(config).contains_key(&request_snapshot.namespace);
             match action {
                 "" => {

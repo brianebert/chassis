@@ -275,6 +275,9 @@ pub(crate) async fn is_published_app(
     root_namespace: iroh_docs::NamespaceId,
     name: &str,
 ) -> bool {
+    if root_has_publications(docs, root_namespace).await {
+        return published_list().is_some_and(|list| list.by_name(name).is_some());
+    }
     let Ok(Some(root_doc)) = docs.open(root_namespace).await else {
         return false;
     };

@@ -167,6 +167,7 @@ const KEY_TYPE_ED25519: u32 = 0;
 const PRECOND_TIME: u32 = 1;
 const MEMO_NONE: u32 = 0;
 const MEMO_TEXT: u32 = 1;
+const MEMO_HASH: u32 = 3;
 const OP_PAYMENT: u32 = 1;
 const OP_PATH_PAYMENT_STRICT_RECEIVE: u32 = 2;
 const OP_CHANGE_TRUST: u32 = 6;
@@ -212,6 +213,9 @@ pub struct StellarTransaction {
     /// Unix seconds; the transaction is invalid after this.
     pub max_time: u64,
     pub memo_text: Option<String>,
+    /// A 32-byte hash memo; wins over `memo_text` (a transaction has one
+    /// memo). Publication payments use it (PUBLISHING-DESIGN.md).
+    pub memo_hash: Option<[u8; 32]>,
     pub operation: StellarOperation,
 }
 
@@ -272,9 +276,13 @@ impl StellarTransaction {
         xdr.u32(PRECOND_TIME);
         xdr.u64(0);
         xdr.u64(self.max_time);
-        match &self.memo_text {
-            None => xdr.u32(MEMO_NONE),
-            Some(text) => {
+        match (&self.memo_hash, &self.memo_text) {
+            (Some(hash), _) => {
+                xdr.u32(MEMO_HASH);
+                xdr.fixed(hash);
+            }
+            (None, None) => xdr.u32(MEMO_NONE),
+            (None, Some(text)) => {
                 if text.len() > 28 {
                     anyhow::bail!("memo text {text:?} is longer than 28 bytes");
                 }

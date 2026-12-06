@@ -421,7 +421,7 @@ pub(crate) async fn handle_directory_entry(
 /// demonstrates - via a signature only the app's own write-secret holder
 /// could produce - that the publisher held write access at publish time,
 /// without the secret itself ever appearing here. See `verify_apps_proof`.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct AppsDirectoryEntry {
     pub(crate) name: String,
     pub(crate) namespace: String,
@@ -432,6 +432,10 @@ pub(crate) struct AppsDirectoryEntry {
     /// this field existed keep deserializing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) description: Option<String>,
+    /// Only in a new root's `grandfathered/` entries: where the publishers
+    /// place the app at the top of the Published list (lowest first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) order: Option<i64>,
 }
 
 /// The exact bytes signed/verified for an apps/ proof - binds `name` and
