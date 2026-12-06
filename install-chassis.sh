@@ -190,6 +190,14 @@ check_for_update() {
 # up a new entry. Idempotent: adds only what's missing, never overwrites a
 # value already there (including one the user changed by hand). Prints the
 # plist path if it changed anything.
+# The chassis on the project's Mac mini that serves bitcoind (mainnet and
+# testnet4) over iroh, so a new chassis's bitcoin wallet and swaps work
+# without a bitcoind of its own. When it isn't answering, the wallet falls
+# back to the network's public Esplora server (swaps wait for it). Set
+# BOTTOM_UP_BITCOIN_RPC_PEER (or BOTTOM_UP_BITCOIN_RPC_URL instead) in the
+# job to use another bitcoind.
+BITCOIN_RPC_PEER="dd676b1df19f6e05c9f1a85cdaef687190baf55ccb765e03092f477cc378289f"
+
 PLIST_ENV_DEFAULTS=(
   # Pause sync across lid-close/sleep (see spawn_sleep_aware_sync_guard in
   # src/main.rs). Without it, a sleep/wake can leave the sidecar stuck at
@@ -199,6 +207,8 @@ PLIST_ENV_DEFAULTS=(
   # enable the chassis wallet at http://wallet.localhost:<port>/ (see
   # "Per-app browser origins" in src/main.rs). Local installs only.
   "BOTTOM_UP_APP_ORIGINS=1"
+  # bitcoind over iroh from the project's Mac mini (see BITCOIN_RPC_PEER).
+  "BOTTOM_UP_BITCOIN_RPC_PEER=$BITCOIN_RPC_PEER"
 )
 
 ensure_plist_env() {
@@ -206,6 +216,11 @@ ensure_plist_env() {
   for entry in "${PLIST_ENV_DEFAULTS[@]}"; do
     key="${entry%%=*}"
     value="${entry#*=}"
+    # A job with its own bitcoind keeps it: chassis refuses both settings.
+    if [ "$key" = BOTTOM_UP_BITCOIN_RPC_PEER ] &&
+      /usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:BOTTOM_UP_BITCOIN_RPC_URL" "$plist" >/dev/null 2>&1; then
+      continue
+    fi
     if ! /usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$key" "$plist" >/dev/null 2>&1; then
       as_owner "$plist" /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:$key string $value" "$plist"
       echo "  added $key=$value to $(basename "$plist")" >&2
@@ -677,6 +692,8 @@ exec "$bin"'
         <string>1</string>
         <key>BOTTOM_UP_STELLAR_NETWORK</key>
         <string>$NETWORK</string>
+        <key>BOTTOM_UP_BITCOIN_RPC_PEER</key>
+        <string>$BITCOIN_RPC_PEER</string>
         <key>BOTTOM_UP_WALLET_KEY_STORE</key>
         <string>file</string>
         <key>BOTTOM_UP_VOICE</key>
@@ -750,6 +767,8 @@ cat > "$PLIST" <<PLIST_EOF
         <string>1</string>
         <key>BOTTOM_UP_STELLAR_NETWORK</key>
         <string>$NETWORK</string>
+        <key>BOTTOM_UP_BITCOIN_RPC_PEER</key>
+        <string>$BITCOIN_RPC_PEER</string>
     </dict>
     <key>RunAtLoad</key>
     <false/>

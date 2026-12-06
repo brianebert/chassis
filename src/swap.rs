@@ -902,6 +902,9 @@ async fn bitcoind() -> Result<(BitcoinNetwork, BitcoinRpc)> {
     let net = bitcoin_network()?;
     match bitcoin_backend(&net).await? {
         BitcoinBackend::Rpc(rpc) => Ok((net, rpc)),
+        BitcoinBackend::Esplora(_) if std::env::var_os(BITCOIN_RPC_PEER_ENV).is_some() => {
+            anyhow::bail!("swaps need a bitcoind, and the chassis serving it ({BITCOIN_RPC_PEER_ENV}) isn't answering")
+        }
         BitcoinBackend::Esplora(_) => anyhow::bail!("swaps need a bitcoind backend: set {BITCOIN_RPC_URL_ENV} and {BITCOIN_RPC_AUTH_FILE_ENV}"),
     }
 }

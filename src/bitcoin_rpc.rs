@@ -35,8 +35,16 @@ pub(crate) const BITCOIN_RPC_V1_ALPN: &[u8] = b"chassis/bitcoin-rpc/1";
 const RPC_BATCH: usize = 50;
 /// Smaller over iroh, so one reply of whole blocks stays well under the cap.
 const RPC_IROH_BATCH: usize = 10;
+/// Block requests in flight at once over iroh: two, so the next block is
+/// on its way while one is read. More bought nothing on a link-limited path
+/// and queued replies long enough to trip RPC_FIRST_BYTE_TIMEOUT.
+const RPC_IROH_IN_FLIGHT: usize = 2;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const RPC_IROH_TIMEOUT: Duration = Duration::from_secs(120);
+/// See BitcoinRpc::mempool.
+const MEMPOOL_INTERVAL: Duration = Duration::from_secs(60);
+const MEMPOOL_FIRST_READ_MAX: usize = 1000;
+const MEMPOOL_READ_MAX: usize = 2000;
 /// The only calls a serving chassis forwards: what the wallet and swaps use.
 pub(crate) const RPC_SERVED_METHODS: &[&str] = &[
     "getblockchaininfo",
@@ -44,6 +52,7 @@ pub(crate) const RPC_SERVED_METHODS: &[&str] = &[
     "getblock",
     "getrawtransaction",
     "getrawmempool",
+    "gettxspendingprevout",
     "estimatesmartfee",
     "sendrawtransaction",
 ];
@@ -83,6 +92,11 @@ impl std::fmt::Debug for BitcoinRpc {
 }
 
 impl BitcoinRpc {
+    /// Reached through another chassis over iroh.
+    pub(crate) fn is_peer(&self) -> bool {
+        matches!(self.transport, RpcTransport::Iroh { .. })
+    }
+
     /// The configured bitcoind: BOTTOM_UP_BITCOIN_RPC_URL directly, or
     /// BOTTOM_UP_BITCOIN_RPC_PEER through another chassis over iroh.
     pub(crate) fn from_settings() -> Result<Option<Self>> {
@@ -125,7 +139,7 @@ impl BitcoinRpc {
         Self { transport: RpcTransport::Http { url: url.to_string(), user: user.to_string(), password: password.to_string(), http } }
     }
 
-    fn batch_size(&self) -> usize {
+    pub(crate) fn batch_size(&self) -> usize {
         match self.transport {
             RpcTransport::Http { .. } => RPC_BATCH,
             RpcTransport::Iroh { .. } => RPC_IROH_BATCH,
@@ -198,16 +212,34 @@ impl BitcoinRpc {
         Ok((info["blocks"].as_u64().unwrap_or(0) as u32, info["mediantime"].as_u64().unwrap_or(0)))
     }
 
-    /// Blocks `from..=to` in order, fetched in batches.
+    /// Blocks `from..=to` in order, fetched in batches. Over iroh, one block
+    /// per request (finer progress, and a slow reply holds up less), with
+    /// RPC_IROH_IN_FLIGHT on their own streams.
     pub(crate) async fn blocks(&self, from: u32, to: u32) -> Result<Vec<(u32, Block)>> {
+        use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
+        let (group, in_flight) = match self.transport {
+            RpcTransport::Http { .. } => (self.batch_size(), 1),
+            RpcTransport::Iroh { .. } => (1, RPC_IROH_IN_FLIGHT),
+        };
         let mut blocks = Vec::new();
         let mut height = from;
         while height <= to {
             let last = (height + self.batch_size() as u32 - 1).min(to);
             let hash_calls: Vec<_> = (height..=last).map(|h| ("getblockhash", serde_json::json!([h]))).collect();
             let hashes = self.batch(&hash_calls).await?;
-            let block_calls: Vec<_> = hashes.iter().map(|hash| ("getblock", serde_json::json!([hash, 0]))).collect();
-            for (offset, raw) in self.batch(&block_calls).await?.into_iter().enumerate() {
+            // Owned futures: borrowed ones make the whole scan !Send.
+            let requests: Vec<_> = hashes
+                .chunks(group)
+                .map(|chunk| {
+                    let calls: Vec<(&'static str, serde_json::Value)> =
+                        chunk.iter().map(|hash| ("getblock", serde_json::json!([hash, 0]))).collect();
+                    let rpc = self.clone();
+                    Box::pin(async move { rpc.batch(&calls).await })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<serde_json::Value>>> + Send>>
+                })
+                .collect();
+            let fetched: Vec<Vec<serde_json::Value>> = stream::iter(requests).buffered(in_flight).try_collect().await?;
+            for (offset, raw) in fetched.into_iter().flatten().enumerate() {
                 let block: Block = deserialize_hex(raw.as_str().context("getblock didn't return hex")?).context("decoding a block")?;
                 blocks.push((height + offset as u32, block));
             }
@@ -222,17 +254,48 @@ impl BitcoinRpc {
     }
 
     /// Every transaction in the mempool.
+    /// Transactions that entered the mempool since the last call (per
+    /// bitcoind or serving chassis), at most once a MEMPOOL_INTERVAL. The
+    /// first call, if the mempool is big (mainnet's holds tens of thousands),
+    /// only notes what is there: reading it all through a serving chassis
+    /// took thousands of requests on every sync. An unconfirmed payment that
+    /// was already waiting then shows once it confirms.
     pub(crate) async fn mempool(&self) -> Result<Vec<Transaction>> {
-        let txids = self.call("getrawmempool", serde_json::json!([])).await?;
-        let txids: Vec<String> = serde_json::from_value(txids).context("getrawmempool")?;
+        static SEEN: OnceLock<std::sync::Mutex<HashMap<String, (Instant, std::collections::HashSet<String>)>>> = OnceLock::new();
+        let seen = SEEN.get_or_init(Default::default);
+        let key = format!("{:?}", self);
+        let first = {
+            let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+            match seen.get(&key) {
+                Some((at, _)) if at.elapsed() < MEMPOOL_INTERVAL => return Ok(Vec::new()),
+                Some(_) => false,
+                None => true,
+            }
+        };
+        let txids: Vec<String> = serde_json::from_value(self.call("getrawmempool", serde_json::json!([])).await?).context("getrawmempool")?;
+        let known = seen.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|(_, known)| known.clone()).unwrap_or_default();
+        let mut fresh: Vec<String> = txids.iter().filter(|txid| !known.contains(*txid)).cloned().collect();
+        let mut noted: std::collections::HashSet<String> = txids.iter().filter(|txid| known.contains(*txid)).cloned().collect();
+        if first && fresh.len() > MEMPOOL_FIRST_READ_MAX {
+            noted.extend(fresh.drain(..));
+        }
+        // The rest waits for the next call, still unseen.
+        fresh.truncate(MEMPOOL_READ_MAX);
+        let txs = self.raw_transactions(&fresh).await?;
+        noted.extend(fresh);
+        seen.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Instant::now(), noted));
+        Ok(txs)
+    }
+
+    /// The transactions with these ids that are still in the mempool.
+    async fn raw_transactions(&self, txids: &[String]) -> Result<Vec<Transaction>> {
         let mut txs = Vec::new();
         for chunk in txids.chunks(self.batch_size()) {
-            let calls: Vec<_> = chunk.iter().map(|txid| ("getrawtransaction", serde_json::json!([txid, false]))).collect();
             // A transaction can leave the mempool between the two calls.
-            let body: Vec<_> = calls
+            let body: Vec<_> = chunk
                 .iter()
                 .enumerate()
-                .map(|(id, (method, params))| serde_json::json!({ "jsonrpc": "1.0", "id": id, "method": method, "params": params }))
+                .map(|(id, txid)| serde_json::json!({ "jsonrpc": "1.0", "id": id, "method": "getrawtransaction", "params": [txid, false] }))
                 .collect();
             let replies = self.post(serde_json::Value::Array(body)).await?;
             for reply in replies.as_array().into_iter().flatten() {
@@ -244,8 +307,25 @@ impl BitcoinRpc {
         Ok(txs)
     }
 
-    /// A transaction and its confirmations (0 = in the mempool), if bitcoind
-    /// knows it (txindex, or the mempool).
+    /// The mempool transaction spending `outpoint`: one call to bitcoind's
+    /// gettxspendingprevout, or, where that isn't available (bitcoind before
+    /// 24, a serving chassis that doesn't forward it), the whole mempool.
+    async fn mempool_spender(&self, outpoint: &OutPoint) -> Result<Option<Transaction>> {
+        let query = serde_json::json!([[{ "txid": outpoint.txid.to_string(), "vout": outpoint.vout }]]);
+        match self.call("gettxspendingprevout", query).await {
+            Ok(found) => {
+                let Some(txid) = found.get(0).and_then(|entry| entry["spendingtxid"].as_str()) else { return Ok(None) };
+                Ok(self.raw_transactions(&[txid.to_string()]).await?.into_iter().next())
+            }
+            Err(_) => {
+                let txids: Vec<String> =
+                    serde_json::from_value(self.call("getrawmempool", serde_json::json!([])).await?).context("getrawmempool")?;
+                let spends = |tx: &Transaction| tx.input.iter().any(|input| input.previous_output == *outpoint);
+                Ok(self.raw_transactions(&txids).await?.into_iter().find(spends))
+            }
+        }
+    }
+
     pub(crate) async fn transaction(&self, txid: &Txid) -> Result<Option<(Transaction, u32)>> {
         let reply = self
             .post(serde_json::json!({ "jsonrpc": "1.0", "id": 0, "method": "getrawtransaction", "params": [txid.to_string(), true] }))
@@ -275,7 +355,7 @@ impl BitcoinRpc {
     /// in blocks from `from_height` on.
     pub(crate) async fn spender(&self, outpoint: &OutPoint, from_height: u32) -> Result<Option<Transaction>> {
         let spends = |tx: &Transaction| tx.input.iter().any(|input| input.previous_output == *outpoint);
-        if let Some(tx) = self.mempool().await?.into_iter().find(spends) {
+        if let Some(tx) = self.mempool_spender(outpoint).await? {
             return Ok(Some(tx));
         }
         let (tip, _) = self.tip().await?;
@@ -293,31 +373,107 @@ impl BitcoinRpc {
 
 // ---------------------------------------------------------------- over iroh
 
-/// One connection per request, like the swap messages: a reused connection
-/// to a serving chassis that has since restarted can sit unanswered until
-/// its idle timeout, which stalled clients for minutes in testing.
+/// How long a request waits for the first byte of the reply. The serving
+/// chassis answers once bitcoind has (well under a second for a batch of
+/// blocks), so a longer silence on a reused connection means the other end
+/// is gone - it restarted, or the path died - and the request is sent again
+/// on a new connection instead of waiting out the idle timeout.
+const RPC_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// One connection per serving chassis, kept and reused: iroh starts every
+/// connection on the relay and moves it to a direct path once hole punching
+/// succeeds, which a connection that lasts one request never gets to. A
+/// block scan over the relay ran at under 100 KiB/s.
+fn rpc_connections() -> &'static tokio::sync::Mutex<HashMap<EndpointId, iroh::endpoint::Connection>> {
+    static CONNECTIONS: OnceLock<tokio::sync::Mutex<HashMap<EndpointId, iroh::endpoint::Connection>>> = OnceLock::new();
+    CONNECTIONS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+/// The kept connection to `peer`, or a new one; true when it was kept.
+/// `fresh` drops the kept one first.
+async fn rpc_connection(endpoint: &Endpoint, peer: EndpointId, fresh: bool) -> Result<(iroh::endpoint::Connection, bool)> {
+    let mut connections = rpc_connections().lock().await;
+    if let Some(kept) = connections.remove(&peer) {
+        if !fresh && kept.close_reason().is_none() {
+            connections.insert(peer, kept.clone());
+            return Ok((kept, true));
+        }
+        kept.close(0u32.into(), b"replaced");
+    }
+    let connection = tokio::time::timeout(RPC_FIRST_BYTE_TIMEOUT, endpoint.connect(peer, BITCOIN_RPC_ALPN))
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out"))
+        .and_then(|connected| connected.map_err(anyhow::Error::from))
+        .with_context(|| format!("connecting to {} for bitcoind ({BITCOIN_RPC_PEER_ENV})", peer.fmt_short()))?;
+    log_rpc_paths(connection.clone(), peer);
+    connections.insert(peer, connection.clone());
+    Ok((connection, false))
+}
+
+/// Logs whether a kept connection runs over the relay or directly, each time
+/// that changes, so a slow scan can be told apart from a relayed one.
+fn log_rpc_paths(connection: iroh::endpoint::Connection, peer: EndpointId) {
+    tokio::spawn(async move {
+        let mut last: Option<bool> = None;
+        let mut paths = connection.paths_stream();
+        while let Some(list) = paths.next().await {
+            let Some(selected) = list.iter().find(|path| path.is_selected()) else { continue };
+            let relayed = selected.is_relay();
+            if last != Some(relayed) {
+                let how = if relayed { "over the relay".to_string() } else { format!("direct ({:?})", selected.remote_addr()) };
+                println!("bitcoind: connection to {} is {how}", peer.fmt_short());
+                last = Some(relayed);
+            }
+        }
+    });
+}
+
+/// One request on one stream. Up to the first byte of the reply it fails
+/// fast (see RPC_FIRST_BYTE_TIMEOUT); after that it has RPC_IROH_TIMEOUT.
+async fn rpc_exchange(connection: &iroh::endpoint::Connection, envelope: &[u8]) -> Result<Vec<u8>> {
+    let started = async {
+        let (mut send, mut recv) = connection.open_bi().await.context("opening a stream to the bitcoind chassis")?;
+        send.write_all(envelope).await.context("sending to the bitcoind chassis")?;
+        send.finish().context("finishing the request")?;
+        let mut first = vec![0u8; 64 * 1024];
+        let n = recv.read(&mut first).await.context("reading the bitcoind chassis's reply")?.unwrap_or(0);
+        first.truncate(n);
+        anyhow::Ok((recv, first, n == 0))
+    };
+    let (mut recv, mut bytes, ended) = tokio::time::timeout(RPC_FIRST_BYTE_TIMEOUT, started)
+        .await
+        .map_err(|_| anyhow::anyhow!("no answer in {}s", RPC_FIRST_BYTE_TIMEOUT.as_secs()))??;
+    if !ended {
+        let rest = tokio::time::timeout(RPC_IROH_TIMEOUT, recv.read_to_end(RPC_REPLY_MAX.saturating_sub(bytes.len())))
+            .await
+            .map_err(|_| anyhow::anyhow!("the reply took more than {}s", RPC_IROH_TIMEOUT.as_secs()))?
+            .context("reading the bitcoind chassis's reply")?;
+        bytes.extend_from_slice(&rest);
+    }
+    Ok(bytes)
+}
+
 async fn post_over_iroh(peer: EndpointId, network: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
     let endpoint = RPC_ENDPOINT.get().context("the iroh endpoint isn't up yet")?;
-    let exchange = async {
-        let connection = endpoint
-            .connect(peer, BITCOIN_RPC_ALPN)
-            .await
-            .with_context(|| format!("connecting to {} for bitcoind ({BITCOIN_RPC_PEER_ENV})", peer.fmt_short()))?;
-        let (mut send, mut recv) = connection.open_bi().await.context("opening a stream to the bitcoind chassis")?;
-        let envelope = serde_json::json!({ "network": network, "request": body });
-        send.write_all(&serde_json::to_vec(&envelope)?).await.context("sending to the bitcoind chassis")?;
-        send.finish().context("finishing the request")?;
-        let bytes = recv.read_to_end(RPC_REPLY_MAX).await.context("reading the bitcoind chassis's reply")?;
-        connection.close(0u32.into(), b"done");
-        let reply: serde_json::Value = serde_json::from_slice(&bytes).context("the bitcoind chassis's reply isn't JSON")?;
-        if let Some(error) = reply.get("chassis_error").and_then(|e| e.as_str()) {
-            anyhow::bail!("the bitcoind chassis {} refused: {error}", peer.fmt_short());
+    let envelope = serde_json::to_vec(&serde_json::json!({ "network": network, "request": body }))?;
+    let (connection, kept) = rpc_connection(endpoint, peer, false).await?;
+    let bytes = match rpc_exchange(&connection, &envelope).await {
+        Ok(bytes) => bytes,
+        // A kept connection can be dead without knowing it yet: once more,
+        // on a new one.
+        Err(error) if kept => {
+            println!("bitcoind: a request on the kept connection to {} failed ({error:#}); reconnecting", peer.fmt_short());
+            let (connection, _) = rpc_connection(endpoint, peer, true).await?;
+            rpc_exchange(&connection, &envelope).await
         }
-        Ok(reply)
+        .with_context(|| format!("asking the bitcoind chassis {}", peer.fmt_short()))?,
+        Err(error) => return Err(error.context(format!("asking the bitcoind chassis {}", peer.fmt_short()))),
     };
-    tokio::time::timeout(RPC_IROH_TIMEOUT, exchange)
-        .await
-        .with_context(|| format!("the bitcoind chassis {} didn't answer in {}s", peer.fmt_short(), RPC_IROH_TIMEOUT.as_secs()))?
+    let reply: serde_json::Value = serde_json::from_slice(&bytes).context("the bitcoind chassis's reply isn't JSON")?;
+    if let Some(error) = reply.get("chassis_error").and_then(|e| e.as_str()) {
+        anyhow::bail!("the bitcoind chassis {} refused: {error}", peer.fmt_short());
+    }
+    Ok(reply)
 }
 
 /// Who may use one served network: any chassis that can reach this one, or

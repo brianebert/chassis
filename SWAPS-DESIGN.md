@@ -611,7 +611,7 @@ accumulated one and writes it, with the last block applied and whether the
 first scan finished, to `bitcoin-<network>.json` in the wallet directory
 (whole file then rename, mode 0600, no keys). It runs after every sync,
 chunk by chunk during a scan (so a restart mid-scan resumes), and after
-handing out an address or sending. At startup `BitcoinState::load` reads
+handing out an address or sending, whether or not BDK staged anything (blocks whose checkpoints an Esplora sync already added stage nothing, yet move the bitcoind tip). At startup `BitcoinState::load` reads
 the file only if it is for the same words (by Stellar account id) and
 network, and loads it with BDK checking the descriptors match; otherwise
 the wallet starts fresh. The reorg check still runs on the saved last
@@ -627,8 +627,9 @@ loaded the saved state and caught up on the blocks since.
 - **Iroh:** `BOTTOM_UP_BITCOIN_RPC_PEER` names a chassis that serves a
   bitcoind for the client's network. Requests go over
   `chassis/bitcoin-rpc/2` as `{"network", "request"}`, the request being the
-  same JSON-RPC body, one connection per request, in batches of 10 so a
-  reply of whole blocks stays small. A serving chassis can serve several
+  same JSON-RPC body, each on its own stream of one kept connection per
+  serving chassis (`rpc_connection`), in batches of 10 calls, blocks one
+  per request with two in flight (`RPC_IROH_IN_FLIGHT`). A serving chassis can serve several
   networks: `BOTTOM_UP_BITCOIN_RPC_SERVE` names a file
   (`parse_serve_file`) with one line per network, giving its bitcoind's
   URL, auth file and access list (`any` or endpoint ids, never left out).
@@ -637,18 +638,64 @@ loaded the saved state and caught up on the blocks since.
   no restart. `serve_rpc_request` finds the named network, checks its access
   list and a per-client rate limit, checks once that the bitcoind reports
   that chain, rebuilds each call from its method and params, refuses
-  anything outside seven read and broadcast methods, and forwards the rest
+  anything outside eight read and broadcast methods, and forwards the rest
   with that bitcoind's credentials. Version 1 (`chassis/bitcoin-rpc/1`, a
   bare body) is still answered, as a request for the serving chassis's own
-  network, so chassis built before version 2 keep working. An earlier
-  version reused one connection, and a client stalled for minutes after the
-  serving chassis restarted, so each request now dials afresh.
+  network, so chassis built before version 2 keep working.
+
+  *Connections.* An early version reused one connection, and a client
+  stalled for minutes after the serving chassis restarted, so for a while
+  each request dialed afresh. That kept every request on the relay: iroh
+  starts a connection there and moves it to a direct path once hole
+  punching succeeds, which a one-request connection never reaches. Mainnet
+  blocks came at about 90 KiB/s. Now one connection per serving chassis is
+  kept (`rpc_connections`) and `log_rpc_paths` logs when it goes direct or
+  back to the relay. The stall is handled by `rpc_exchange`: a reply must
+  start within `RPC_FIRST_BYTE_TIMEOUT` (20 s; the serving chassis answers
+  once bitcoind has, in milliseconds), else `post_over_iroh` drops the kept
+  connection and sends the request once more on a new one. Measured from a
+  laptop to the mini: direct within seconds, then about 1 to 1.3 MB/s,
+  the same as SSH over that path (the mini's uplink is the limit). Four
+  block requests in flight gained nothing there and, with replies queued
+  behind each other, could trip the first-byte timeout, so it is two.
+
+  *Fallback.* `bitcoin_backend` probes a peer (`getblockchaininfo`, 8 s,
+  `BITCOIN_PEER_PROBE_TIMEOUT`); if it doesn't answer and the network has
+  an Esplora server, the wallet uses that and logs why. A direct
+  `BOTTOM_UP_BITCOIN_RPC_URL` that fails is still an error. Swaps don't fall
+  back (`bitcoind()` in `swap.rs` says the peer isn't answering).
+  `install-chassis.sh` sets `BOTTOM_UP_BITCOIN_RPC_PEER` to the mini's
+  serving chassis by default.
 
 The calls swaps make: `getblockchaininfo` (tip height and median time
 past), `getblockhash` and `getblock` (scanning for the lock's spender),
-`getrawmempool` and `getrawtransaction` (the mempool, and the lock's
-confirmations), `estimatesmartfee`, and `sendrawtransaction` (redeem and
-refund).
+`gettxspendingprevout` (the lock's spender in the mempool, one call;
+`mempool_spender` falls back to reading the whole mempool where it isn't
+available), `getrawmempool` and `getrawtransaction` (the wallet's new
+mempool transactions, and the lock's confirmations), `estimatesmartfee`,
+and `sendrawtransaction` (redeem and refund).
+
+**The mempool** (`BitcoinRpc::mempool`). The wallet used to read the whole
+mempool on every sync. Mainnet's held 51,438 transactions when measured
+(about 5,100 requests of 10 through a serving chassis, past its 1,200 a
+minute limit, and about 35 MB of hex), so a mainnet wallet never finished
+a sync. Now it is read at most once a `MEMPOOL_INTERVAL` (60 s) per
+backend, only the transactions not seen last time, at most
+`MEMPOOL_READ_MAX` (2,000) a pass; the first pass, if there are more than
+`MEMPOOL_FIRST_READ_MAX` (1,000), only notes them. The cost: an unconfirmed
+payment already in the mempool when the chassis starts isn't shown until
+it confirms.
+
+**The wallet page doesn't wait** (`bitcoin_status`). The lookup runs as its
+own task, one at a time (`LOOKING`); the request waits
+`BITCOIN_STATUS_WAIT` (5 s) and then answers with the last full status
+(`LAST_STATUS`, marked `updating`) or the scan's progress
+(`SCAN_PROGRESS`), and the lookup carries on. A bitcoind wallet's first
+scan is left to the background scanner (`rpc_scan_finished`: scanned and
+with a bitcoind tip; a wallet scanned only through Esplora, before the
+peer answered, still gets its blocks read). Over iroh, scans apply a batch
+(10 blocks) at a time instead of `RPC_SYNC_CHUNK` (100), so deadlines and
+progress move in smaller steps.
 
 **Planned, not built (may change): a document-based access list.** Today
 each served network's access list is a line in the serve file, reread when
@@ -1059,6 +1106,14 @@ confirm (Bitcoin fee bumps, above).
   reaches the tip. After that the wallet keeps its place across restarts
   (below). Measured on testnet4 through the mini: the birthday search took
   about 40 s, then about 340 blocks to the tip.
+- **Mainnet scans are bound by the serving chassis's uplink.** Every block
+  arrives whole, as JSON hex (about 4 MB on mainnet), to find the few
+  transactions a wallet cares about. At about 1 MB/s from the mini, a new
+  wallet's first scan (about 140 blocks from its birthday) takes several
+  minutes, and a chassis that was off for a day reads about 150 blocks.
+  Sending raw bytes instead of hex would halve it; compact block filters
+  (BIP 157/158) or a serving chassis that indexes scripts would avoid
+  reading whole blocks at all.
 - **The saved wallet state grows with the chain.** BDK keeps a checkpoint
   for every block applied, so `bitcoin-<network>.json` holds one per block
   (about 2,400 on the regtest chain: 185 KB for a wallet with 4

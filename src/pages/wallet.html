@@ -500,7 +500,7 @@ async function loadBitcoinNow(card) {
     const { height, tip } = b.scanning;
     return card.replaceChildren(
       el('p', {}, el('strong', {}, 'Bitcoin'), ' ', el('span', { class: 'muted' }, b.test_money ? b.network + ' - test coins only' : 'mainnet - real bitcoin')),
-      el('p', { class: 'muted' }, 'Reading the ' + b.network + ' chain for this wallet: block ' + height.toLocaleString() + ' of ' + tip.toLocaleString() + '. This carries on with the page closed.'));
+      el('p', { class: 'muted' }, 'Reading the ' + b.network + ' chain for this wallet' + (tip ? ': block ' + height.toLocaleString() + ' of ' + tip.toLocaleString() : '') + '. This carries on with the page closed.'));
   }
   const status = el('p', { class: 'muted status-line' });
   const copy = el('button', { onclick: async () => {
