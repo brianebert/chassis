@@ -1,21 +1,15 @@
 #!/usr/bin/env bash
-# Installs a new, launchd-supervised chassis sidecar, joined to the shared
-# fleet's root document - works on any machine, not just one already
-# sitting next to another sidecar: the namespace and a write ticket for it
-# are both baked in below as constants, sourced from the gateway chassis
-# (nobody.news/chassis.engineering), which is the one fleet member with
-# genuinely public, relay-based (VPN-independent - confirmed live
-# 2026-09-25) endpoint addresses. No other sidecar is reachable from
-# outside its own host at all (all bound to 127.0.0.1), so this is the only
-# ticket source that actually works for an installer handed to someone
-# else's machine.
+# Installs a new, launchd-supervised chassis, joined to the fleet's root
+# document. The root's namespace and a READ ticket for it are constants
+# below (ROOT_TICKET), so this works on any Mac.
 #
-# This grants full root-document WRITE access to anyone who runs this
-# script - every existing sidecar already holds the same write access (it
-# is not origin-restricted the way tss/chat are), so this just extends that
-# same model to wherever this installer goes. Revisit if that's ever not
-# the intended policy (e.g. a read-only default, with write granted
-# separately) - deliberately kept simple for now.
+# Since v14 the root is publishers-only (PUBLISHING-DESIGN.md): a chassis
+# reads it - the publication fee, the libraries, the grandfathered apps and
+# the tickets of the shared publications and presence documents - but
+# can't write it. Publishing an app means paying the fee and writing an
+# entry in the publications document, which every chassis checks against
+# Stellar. Before v14 every chassis held write access to a shared root;
+# --update moves a job off that ticket (REPLACED_ROOT_TICKETS).
 #
 # Usage: ./install-chassis.sh [--headless] [--testnet | --mainnet]
 #          [--data-dir DIR] [--env KEY=VALUE]... [port]
@@ -467,20 +461,22 @@ install_release_files() {
   echo "update complete."
 }
 
-# Fetched live from the gateway chassis on 2026-10-20. The namespace half
-# never changes short of a full root-document rotation (same rare event
-# class as tss's own 2026-09-08 rotation); the nodes half can go stale if
-# the gateway's own network setup ever changes, though gossip/presence-based
-# rediscovery has been observed routing around stale entries once any one
-# contact succeeds. Refresh it from the gateway chassis's root-document
-# ticket if this ever stops working.
-ROOT_NAMESPACE="28f7400ea6105f5cb1dc0e3d61709e546d8a7bb7565c239edab9f01fb595eeeb"
-ROOT_TICKET="appaaaaaic25razkmn7j5j5s37fgottehwjefjpfgk5xjkfc6ngkha45sux4aa4wvqq4zkussyhpsbxmsnhwq6lupmjnhc7vurt35ttqlims4j7qiyhaazgq5duobztulzpmvzhm4rxgz2ha3thnvzhgnlfoj4c45lto4ys44tfnrqxsltjojxwqlltozrs4y3pnuxqcaakbifadp6qaiaqacroaac37uacaeaau6aaak75aaqbachw5qc5x7iaeaiavqn6aan72abacafmdpuadp6qai"
+# The publishers-only root (v14, 2026-12-07): a read ticket, from the
+# chassis that created it. The namespace never changes short of moving to
+# another root; the addresses in the ticket can go stale, and gossip and
+# presence route around stale ones once any contact succeeds. Refresh it
+# from a publishing chassis's GET /documents/<namespace>/ticket if new
+# installs stop finding the fleet.
+ROOT_NAMESPACE="e134863b4137f3f9ff8cd83162917ad43e8544adad06231e858c5afb64914886"
+ROOT_TICKET="appaaaqi4tpn52adyjuqy5ucn7t7h7yzwbrmkixvvb6qvck3ligempildc27nsjcsegagvi7fiypdpatpjckojvkm5hlbl5ynrdd2tb4o7xwhreh3y7lycgwcaagjuhi5dqom5c6l3foj3henzworyg4z3nojztkzlspaxhk43xgexhezlmmf4s42lsn5uc243wmmxgg33nf4aqacqkbibjp5ydaeakyg7ii6l7oaybac63nbcbs73qgaiaycuactex64bqcajiayic4aatnbeaaaaaaaaaaaad5wyagaibfadbalqacnueqhdz62kdylnv6dw3aaybaeuameboaajwqsd54wmyjsxh7e3o3mad"
 # Public root tickets this release has replaced: --update swaps a job's
 # BOTTOM_UP_ROOT_TICKET from any of these to ROOT_TICKET. Empty until the
 # release that moves to the publishers-only root (PUBLISHING-DESIGN.md),
 # which also lists the old namespace in src/presence.rs's ROOT_SUCCESSORS.
-REPLACED_ROOT_TICKETS=()
+REPLACED_ROOT_TICKETS=(
+  # The shared public root, writable by every chassis, before v14.
+  "appaaaaaic25razkmn7j5j5s37fgottehwjefjpfgk5xjkfc6ngkha45sux4aa4wvqq4zkussyhpsbxmsnhwq6lupmjnhc7vurt35ttqlims4j7qiyhaazgq5duobztulzpmvzhm4rxgz2ha3thnvzhgnlfoj4c45lto4ys44tfnrqxsltjojxwqlltozrs4y3pnuxqcaakbifadp6qaiaqacroaac37uacaeaau6aaak75aaqbachw5qc5x7iaeaiavqn6aan72abacafmdpuadp6qai"
+)
 # Defined above the option handling: --update and --from-pkg use both.
 
 FROM_PKG=""
@@ -565,9 +561,8 @@ if [ -n "$HEADLESS" ] && [ "$(id -u)" = 0 ]; then
   exit 1
 fi
 
-echo "This joins your Mac to the shared chassis.engineering/nobody.news network"
-echo "with write access to its shared app registry (same access every sidecar in"
-echo "that network already has - see this script's own header comment)."
+echo "This joins your Mac to the chassis.engineering/nobody.news network. Publishing"
+echo "an app to its shared list costs a small USDC fee (see the landing page)."
 echo
 
 

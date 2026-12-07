@@ -16,7 +16,7 @@ security-audited**:
 - through `e065a0c` (2026-12-07): mainnet, serving several bitcoin
   networks each with its own access list, wallet birthday scans, the
   default remote bitcoind peer and its Esplora fallback (Trust model #5),
-  paid publishing and the root switch (built, not switched on: Open #9),
+  paid publishing and the root switch (switched on in v14: Open #9),
   and the installer's `--apply-env`, `--data-dir` and launchd restart
   changes.
 
@@ -42,41 +42,37 @@ Read this first. Several things that look like holes are deliberate.
    `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` says a proxy or firewall is in
    front (see Done).
 
-2. **The public installer's root ticket grants write access to the fleet's
-   root document, on purpose.** `install-chassis.sh` ships `ROOT_TICKET`
-   with `Capability::Write` for the root namespace (`28f7400e…`). Every
-   chassis has to write to the root document: it announces itself under
-   `presence/<endpoint-id>` and publishes apps under `apps/<name>`. So
-   anyone who downloads the installer can write any key in the root
-   document. What limits the damage:
-   - `apps/<name>` entries carry a signature by the app namespace's own
-     write secret over the name and namespace (`verify_apps_proof` in
-     `src/directory.rs`). An entry without a valid proof is ignored, so
-     nobody can publish an app pointing at a namespace they can't write.
-   - App content lives in each app's own namespace, which root-document
-     writers cannot touch.
+2. **Every chassis writes two shared documents; only publishers write the
+   root.** Since v14 the installer ships a *read* ticket for the root
+   (`e134863b…`, `ROOT_TICKET` in `install-chassis.sh`), which holds the
+   publication fee, the libraries, the grandfathered apps and the tickets
+   of two documents every chassis can write: the publications document
+   (`publications.ticket`) and the presence document (`presence.ticket`).
+   So anyone can write those two. What limits the damage:
+   - A publication entry counts only if the Stellar payment it names
+     really happened, paid at least the fee to the root's destination with
+     a memo binding that app, name and collection (`check_payment`,
+     `src/publishing.rs`), and carries a signature by the app namespace's
+     write secret. Anything else is ignored. A name belongs to whoever
+     paid for it first, not whoever paid most or wrote last.
+   - App content lives in each app's own namespace, which writers of the
+     shared documents cannot touch.
+   - The publishers can replace either shared document by writing a new
+     ticket into the root; every chassis follows.
 
    What it does not limit:
-   - **Name takeover.** A valid proof shows the publisher endorsed *their
-     own* namespace for a name, not that the name is theirs. Two
-     publishers claiming the same `apps/<name>` race under iroh-docs'
-     last-writer-wins (Data integrity #8), so a root writer can point a
-     popular name at their own app. Whether chassis that already imported
-     the old namespace follow the change has not been tested.
-   - **Junk and spoofed presence.** A root writer can add arbitrary keys,
-     or fake `presence/` entries that make chassis dial addresses that don't
-     answer. Nothing caps the root document's size.
+   - **Junk and spoofed presence.** A writer can add arbitrary entries to
+     either document, or fake `presence/` entries that make chassis dial
+     addresses that don't answer. Nothing caps their size.
    - **Revocation.** Write capabilities can't be revoked in iroh-docs; the
-     only remedy for abuse is rotating to a new root namespace and
-     shipping a new installer.
+     remedy is a new document named from the root.
 
-   Paid publishing (PUBLISHING-DESIGN.md) replaces this registry once a
-   root names a publications document (`publications.ticket`): that root
-   is writable only by its publishers, a listing needs a Stellar payment
-   checked against Horizon (`check_payment`, `src/publishing.rs`) and a
-   signature by the app namespace's write secret, and a name belongs to
-   whoever paid for it first, not whoever paid most or wrote last. Built,
-   not yet switched on (Open #9).
+   Before v14 the installer shipped *write* access to a shared root
+   (`28f7400e…`), where any writer could point a published name at their
+   own app (last writer wins). That root is abandoned: chassis on v14 move
+   off it (`ROOT_SUCCESSORS`, `src/presence.rs`), and nothing new reads
+   it, but chassis still on older releases do, and anyone can still write
+   it.
 
 3. **Write capabilities are bearer secrets.** Whoever holds a document's
    write ticket can write it, from anywhere, forever (see 2). Never paste
@@ -237,9 +233,8 @@ Most important first.
    limit. Blob GC removes unreferenced content, but a client can still
    grow storage quickly. Fix: a light per-namespace limit on writes.
 
-5. **Root-document abuse** (Trust model #2): no size cap on the root
-   document, and no defence against `apps/<name>` takeover beyond
-   last-writer-wins.
+5. **Shared-document abuse** (Trust model #2): no size cap on the
+   publications and presence documents, which every chassis can write.
 
 6. **One payment can be credited once per chassis, within 10 minutes.**
    Horizon answers a resubmitted transaction with its original success
@@ -291,11 +286,11 @@ Most important first.
      item so iroh-docs' per-key last-writer-wins is correct by itself.
      The most work, and the only option that needs no coordination.
 
-9. **Paid publishing and the root switch are built but not switched on
-   or audited.** Payment checks, name holding, listing periods and the
-   switch to a new root (`ROOT_SUCCESSORS`, `src/presence.rs`) have run
-   only on test chassis. Review them before a release fills in the new
-   root.
+9. **Paid publishing and the root switch are switched on (v14) but not
+   audited.** Payment checks, name holding, listing periods and the
+   switch to a new root (`ROOT_SUCCESSORS`, `src/presence.rs`) were tested
+   on test chassis and rehearsed on throwaways before the release; no real
+   mainnet publication payment had been made through it yet.
 
 10. **The installer's trust anchors are only as good as the release.**
     The root ticket and the default bitcoind peer are constants in a

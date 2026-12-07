@@ -1,13 +1,14 @@
-# How publishing will work
+# How publishing works
 
-A design, not yet built. It replaces the publicly writable root document
+Built, and switched on in v14 (2026-12-07): the fleet's root is now
+e134863b…, publishers-only, and the presence document every chassis
+writes is ea2491a0…. It replaced the publicly writable root document
 with one only its publishers can write, and lets any chassis publish an
 app by paying a small fee, with no publisher online. It also moves the
 app libraries (`fauxql.js`, `chat-widget.js`, `payment-widget.js`) out of
 the chassis binary and into the root document.
 
-Nothing here is implemented until it's explicitly agreed. Once it is,
-keep this in step with the code, as SWAPS-DESIGN.md is for swaps.
+Keep this in step with the code, as SWAPS-DESIGN.md is for swaps.
 
 
 ## Contents
@@ -373,7 +374,14 @@ after the switch.
 
 ## Cutover
 
-A hard cutover, agreed.
+A hard cutover, agreed, and done on 2026-12-07: the presence document
+(ea2491a0…) was named in the old root first, so the fleet moved its
+heartbeats there while still on the old root, then in the new root; v14
+carries the new root's read ticket (`ROOT_SUCCESSORS`, the installer's
+`ROOT_TICKET`, with the old ticket in `REPLACED_ROOT_TICKETS`). The old
+root's `presence.ticket` was written from a throwaway chassis: a root is
+never among a chassis's own documents, so its HTTP write routes don't
+reach it, and importing it on a fleet chassis would have.
 
 1. Create the new root and the publications document on 4939 with the
    root setup tool. Write `pricing/publish`, `publications.ticket`, the
