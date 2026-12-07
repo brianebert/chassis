@@ -124,11 +124,15 @@ as `payment/verify/stellar`, so the receipt is identical.
   exchange, asking Friendbot for more XLM first when it runs low. It also
   links [Circle's faucet](https://faucet.circle.com/), which needs a
   captcha.
-- **Funding on mainnet:** there's no Friendbot and no top-up. The owner
-  opens the account by sending it at least 2 XLM from another wallet or
-  an exchange, then "Add USDC" adds the trustline for Circle's USDC
+- **Funding on mainnet:** there's no Friendbot and no top-up. The
+  account has to be opened first ([below](#opening-a-mainnet-account)),
+  then "Add USDC" adds the trustline for Circle's USDC
   (`GA5ZSEJY…K4KZVN`) and USDC can be sent to it. A mainnet wallet is a
   hot wallet: keep only spending money in it.
+- **Sending XLM:** the Stellar card's Send XLM sends to any address, with
+  an optional text memo (exchanges often need one to credit a deposit).
+  To an address with no account yet, it opens the account with Create
+  Account instead, which takes at least 1 XLM (2 if it will hold USDC).
 - **Keys:** a 24-word BIP-39 phrase plus an optional BIP-39 passphrase,
   on SEP-0005's path, so the same words and passphrase open the same
   account in Freighter.
@@ -139,11 +143,16 @@ as `payment/verify/stellar`, so the receipt is identical.
 
 ### Switching networks
 
-The wallet page has a network picker, Testnet or Mainnet, like any other
-wallet's. Mainnet asks the owner to confirm it will hold real money. The
+The wallet page has a network picker, like any other wallet's. It
+offers three, each a Stellar network and a bitcoin network together:
+**Mainnet** (real money), **Testnet4** (Stellar testnet and bitcoin
+testnet4) and **Regtest** (Stellar testnet and a private bitcoin regtest
+chain, which works only where the bitcoind offers regtest to this
+chassis). Mainnet asks the owner to confirm it will hold real money. The
 choice is saved in `DATA_DIR/wallet/network` and takes precedence over
 `BOTTOM_UP_STELLAR_NETWORK`, which is only the default for a chassis whose
-owner has never picked.
+owner has never picked; it also beats `BOTTOM_UP_BITCOIN_NETWORK`. A
+chassis that saved `testnet` (v15) runs Testnet4.
 
 chassis reads its network once, at startup, because payments, receipts,
 the publishing fee and swaps all depend on it. So a switch saves the
@@ -153,15 +162,16 @@ started by hand can't restart itself; the page says the choice is saved
 and takes effect at the next start.
 
 - **The same words, other accounts.** The Stellar address is the same
-  on both networks, with separate balances; on mainnet it isn't opened
-  until it receives 2 XLM. Bitcoin follows: mainnet with mainnet,
-  testnet4 with testnet, each with its own addresses and balance.
+  on every network, with separate balances; on mainnet it isn't open
+  until someone sends it XLM with Create Account ([below](#opening-a-mainnet-account)).
+  Each bitcoin network has its own addresses and balance.
 - **Swaps** started on the other network pause until you switch back.
 - **Pay requests** waiting for approval are dropped by the restart.
-- **A job that pins bitcoin** (`BOTTOM_UP_BITCOIN_NETWORK`, or
-  `BOTTOM_UP_BITCOIN_RPC_URL` naming a bitcoind on one network) isn't
-  changed by the picker, since chassis can't edit its job's settings. The
-  picker says so beforehand, and the bitcoin card says why bitcoin is off.
+- **A job that names its own bitcoind** (`BOTTOM_UP_BITCOIN_RPC_URL`)
+  reaches one chain only, and chassis can't edit its job's settings. The
+  picker says so beforehand, and the bitcoin card says why bitcoin is off
+  on another network. A bitcoind chassis (`BOTTOM_UP_BITCOIN_RPC_PEER`)
+  can serve several.
 
 **Apps loaded before a switch** still show the old network until they
 reload. `payment-widget.js` sends the network its page loaded with on
@@ -172,6 +182,15 @@ Stellar wallet, when its page comes back into view, and every minute,
 and shows a Reload banner instead of paying on a network its user wasn't
 shown. A page that calls `wallet/pay` by hand should send `{network}` the
 same way and reload on `409`.
+
+### Opening a mainnet account
+
+A Stellar account doesn't exist until someone sends it XLM with a
+**Create Account** operation; a plain payment to it fails. Opening it
+takes at least 1 XLM, its own minimum balance, and holding USDC adds 0.5
+XLM for the trustline, so send at least 2 XLM. Many wallets switch to
+Create Account on their own for a new address; some exchanges can't send
+to one at all. Another chassis can open it with Send XLM.
 
 `payment-widget.js` already does all of this and offers the wallet first
 when available. `/create-app` offers it first too, through

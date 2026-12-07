@@ -595,23 +595,31 @@ The Swaps card polls `swap/list` every 5 seconds and redraws from it.
 - **Times** come from the record (`window`, `reclaim_after`,
   `refund_after`) and are formatted in the browser. Notes written by Rust
   carry no raw timestamps.
-- **Network picker:** above the cards, Testnet or Mainnet (`network`
-  route, `wallet_network`). A switch saves `DATA_DIR/wallet/network` and
+- **Network picker:** above the cards, Mainnet, Testnet4 or Regtest
+  (`WALLET_NETWORKS` in `stellar_network.rs`, each a Stellar and a bitcoin
+  network; `network` route, `wallet_network`). A switch saves `DATA_DIR/wallet/network` and
   restarts chassis (`request_network_switch_restart`, which leaves the
   isolation backoff alone); `NETWORK_SWITCHING` refuses wallet calls and
-  pay requests in the half second before it exits. Bitcoin follows
-  through `bitcoin_network_for_stellar`, and swaps saved on the other
-  network pause as before. A job that pins `BOTTOM_UP_BITCOIN_NETWORK` or
-  a bitcoind on the other chain keeps bitcoin off after a switch; the
+  pay requests in the half second before it exits. The saved choice's
+  bitcoin network (`saved_bitcoin_network`) wins over
+  `BOTTOM_UP_BITCOIN_NETWORK` in `bitcoin_network`, and swaps saved on the
+  other network pause as before. A job whose `BOTTOM_UP_BITCOIN_RPC_URL`
+  names a bitcoind on another chain keeps bitcoin off after a switch; the
   picker warns first (`bitcoin_note`) and the bitcoin card gives the
   reason.
 
 ## Chain access (`bitcoin_rpc.rs`)
 
-Swaps need bitcoind, because finding the transaction that spends the lock
+The wallet and swaps see the chain only through a bitcoind
+(`bitcoin_backend`): the job's own, or a serving chassis over iroh. Swaps
+need one anyway, because finding the transaction that spends the lock
 (`BitcoinRpc::spender`) means looking through the mempool and then whole
-blocks, which an Esplora server doesn't offer in this form. `bitcoind()`
-in `swap.rs` refuses to start a swap with the Esplora backend.
+blocks. Until v15 the wallet fell back to a public Esplora server when the
+peer didn't answer. That was removed: an Esplora sync added the chain's
+tip to the same saved wallet a bitcoind scan was still filling, after
+which the scan's next block never connected ("introduced chain cannot
+connect", 4919, 2026-12-07); and the Esplora server learned the wallet's
+addresses.
 
 **The wallet keeps its place** (`bitcoin_wallet.rs`). The bitcoin wallet is
 BDK's, built in memory from the words' public descriptors. Everything it
@@ -621,10 +629,31 @@ accumulated one and writes it, with the last block applied and whether the
 first scan finished, to `bitcoin-<network>.json` in the wallet directory
 (whole file then rename, mode 0600, no keys). It runs after every sync,
 chunk by chunk during a scan (so a restart mid-scan resumes), and after
-handing out an address or sending, whether or not BDK staged anything (blocks whose checkpoints an Esplora sync already added stage nothing, yet move the bitcoind tip). At startup `BitcoinState::load` reads
+handing out an address or sending, whether or not BDK staged anything (a
+block with nothing of the wallet's in it can stage nothing, yet moves the
+bitcoind tip). At startup `BitcoinState::load` reads
 the file only if it is for the same words (by Stellar account id) and
 network, and loads it with BDK checking the descriptors match; otherwise
-the wallet starts fresh. The reorg check still runs on the saved last
+the wallet starts fresh. It also starts fresh when the file holds a block
+above the last one bitcoind applied, or was scanned with no bitcoind tip
+at all (`mixed_chain`: both mean an Esplora sync, before v16), and when a
+block from bitcoind doesn't connect to it during a scan (`synced` resets
+and persists the fresh state, so the error isn't repeated forever).
+
+**Birthdays.** The first scan starts from the wallet's birthday
+(`first_height_since` on `bitcoin-birthday`). A wallet with none (made
+before birthdays were kept) stops with `NeedsBirthday` instead of reading
+from block 1, except on regtest; the bitcoin card asks for a date,
+pre-filled with the sealed seed file's creation time (`wallet_created_at`),
+and `bitcoin/birthday` (`set_bitcoin_birthday`) saves it, refused once a
+scan has started.
+
+**Pacing.** A serving chassis allows each client 6,000 calls a minute
+(`rate_limited`). A scan from a birthday on testnet4 or mainnet's small
+early blocks went past that and was refused, which, before the Esplora
+fallback went, is what sent 4919 to Esplora. Clients now pace themselves
+(`pace_calls` in `post_over_iroh`) to `RPC_CLIENT_CALLS_PER_MINUTE`
+(5,000), waiting out the minute rather than being refused. The reorg check still runs on the saved last
 block, so a chain that changed under it rescans. Measured on the test
 chassis: the first look after a restart took 296 s before (about 2,400
 blocks read over iroh) and 13 to 16 s after, in fresh processes that
@@ -677,11 +706,11 @@ loaded the saved state and caught up on the blocks since.
   block requests in flight gained nothing there and, with replies queued
   behind each other, could trip the first-byte timeout, so it is two.
 
-  *Fallback.* `bitcoin_backend` probes a peer (`getblockchaininfo`, 8 s,
-  `BITCOIN_PEER_PROBE_TIMEOUT`); if it doesn't answer and the network has
-  an Esplora server, the wallet uses that and logs why. A direct
-  `BOTTOM_UP_BITCOIN_RPC_URL` that fails is still an error. Swaps don't fall
-  back (`bitcoind()` in `swap.rs` says the peer isn't answering).
+  *When the peer is away.* `bitcoin_backend` probes a peer
+  (`getblockchaininfo`, 8 s, `BITCOIN_PEER_PROBE_TIMEOUT`); if it doesn't
+  answer, the lookup fails with "waiting for the bitcoind chassis", which
+  the card shows (`LAST_PROBLEM`, so a page answered from the last status
+  still says why), and the next look tries again. There's no fallback.
   `install-chassis.sh` sets `BOTTOM_UP_BITCOIN_RPC_PEER` to the mini's
   serving chassis by default.
 
@@ -710,8 +739,7 @@ own task, one at a time (`LOOKING`); the request waits
 (`LAST_STATUS`, marked `updating`) or the scan's progress
 (`SCAN_PROGRESS`), and the lookup carries on. A bitcoind wallet's first
 scan is left to the background scanner (`rpc_scan_finished`: scanned and
-with a bitcoind tip; a wallet scanned only through Esplora, before the
-peer answered, still gets its blocks read). Over iroh, scans apply a batch
+with a bitcoind tip). Over iroh, scans apply a batch
 (10 blocks) at a time instead of `RPC_SYNC_CHUNK` (100), so deadlines and
 progress move in smaller steps.
 

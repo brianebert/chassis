@@ -900,13 +900,8 @@ fn new_record(id: &str, role: SwapRole, state: SwapState, peer: &str, btc_networ
 
 async fn bitcoind() -> Result<(BitcoinNetwork, BitcoinRpc)> {
     let net = bitcoin_network()?;
-    match bitcoin_backend(&net).await? {
-        BitcoinBackend::Rpc(rpc) => Ok((net, rpc)),
-        BitcoinBackend::Esplora(_) if std::env::var_os(BITCOIN_RPC_PEER_ENV).is_some() => {
-            anyhow::bail!("swaps need a bitcoind, and the chassis serving it ({BITCOIN_RPC_PEER_ENV}) isn't answering")
-        }
-        BitcoinBackend::Esplora(_) => anyhow::bail!("swaps need a bitcoind backend: set {BITCOIN_RPC_URL_ENV} and {BITCOIN_RPC_AUTH_FILE_ENV}"),
-    }
+    let rpc = bitcoin_backend(&net).await?;
+    Ok((net, rpc))
 }
 
 /// Maker: escrows `usdc_stroops` and offers it to `peer` for `btc_sats`.

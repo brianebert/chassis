@@ -210,49 +210,53 @@ pub(crate) async fn handle_wallet_origin_request(
     }
 }
 
+/// The picker choice this chassis runs on now.
+pub(crate) fn current_wallet_network_name() -> String {
+    if !stellar().test_money {
+        return WALLET_MAINNET.name.to_string();
+    }
+    bitcoin_network().map(|net| net.name.to_string()).unwrap_or_else(|_| stellar().name.to_string())
+}
+
 /// GET-like with no `network`: what this chassis runs on, what's saved for
-/// the next start, and what each choice would mean for bitcoin. With
-/// `network`: saves it and, under launchd or systemd, restarts chassis onto
+/// the next start, and the choices. With `network` (mainnet, testnet4 or
+/// regtest): saves it and, under launchd or systemd, restarts chassis onto
 /// it. Mainnet needs `real_money: true`, which the page sends only after
 /// the owner confirms.
 fn wallet_network(config: &WalletConfig, request: &serde_json::Value) -> Result<serde_json::Value> {
     let supervisor = self_restart_supervisor();
-    let saved = read_saved_stellar_network(&config.dir);
-    let describe = |net: &StellarNetworkConfig| {
-        let bitcoin = bitcoin_network_for_stellar(net);
+    let saved = read_saved_wallet_network(&config.dir);
+    let current = current_wallet_network_name();
+    let describe = |net: &WalletNetwork| {
         serde_json::json!({
             "name": net.name,
-            "key": net.key,
             "label": net.label,
-            "test_money": net.test_money,
-            "bitcoin": bitcoin.as_ref().ok().map(|b| b.name),
-            "bitcoin_note": match bitcoin {
-                Err(error) => Some(format!("{error:#}")),
-                Ok(_) => bitcoin_rpc_url_note(),
-            },
+            "stellar_key": net.stellar.key,
+            "stellar_label": net.stellar.label,
+            "bitcoin": net.bitcoin,
+            "test_money": net.stellar.test_money,
+            "bitcoin_note": bitcoin_rpc_url_note(),
         })
     };
     let Some(wanted) = request.get("network").and_then(|v| v.as_str()) else {
         return Ok(serde_json::json!({
-            "network": stellar().name,
+            "network": current,
+            "stellar_key": stellar().key,
             "source": stellar_network_source().as_str(),
             "saved": saved.map(|net| net.name),
-            "environment": std::env::var(STELLAR_NETWORK_ENV).ok().filter(|v| !v.trim().is_empty()),
             "can_restart": supervisor.is_some(),
-            "choices": [describe(&STELLAR_TESTNET), describe(&STELLAR_MAINNET)],
+            "choices": WALLET_NETWORKS.iter().map(describe).collect::<Vec<_>>(),
         }));
     };
-    let target = match wanted.trim() {
-        "testnet" => STELLAR_TESTNET,
-        "mainnet" => STELLAR_MAINNET,
-        other => anyhow::bail!("{other:?} is not a network: pick testnet or mainnet"),
-    };
-    if !target.test_money && request.get("real_money").and_then(|v| v.as_bool()) != Some(true) {
+    let target = wallet_network_named(wanted)
+        .filter(|net| net.name == wanted.trim())
+        .with_context(|| format!("{wanted:?} is not a network: pick mainnet, testnet4 or regtest"))?;
+    if !target.stellar.test_money && request.get("real_money").and_then(|v| v.as_bool()) != Some(true) {
         anyhow::bail!("switching to mainnet needs confirming that this wallet will hold real money");
     }
-    save_stellar_network(&config.dir, &target)?;
-    println!("network switch: the wallet page saved Stellar {} for the next start", target.name);
-    let switching = target.name != stellar().name;
+    save_wallet_network(&config.dir, &target)?;
+    println!("network switch: the wallet page saved {} for the next start", target.name);
+    let switching = target.name != current;
     let restarting = switching && supervisor.is_some();
     if restarting {
         // After this response has gone out.
@@ -376,6 +380,20 @@ pub(crate) async fn wallet_api(
         "bitcoin" => {
             let seed = load_wallet_seed(config).await?;
             bitcoin_status(&seed).await
+        }
+        "bitcoin/birthday" => {
+            let since = request.get("since").and_then(|v| v.as_u64()).context("pick the date this wallet was first used")?;
+            set_bitcoin_birthday(config, since).await
+        }
+        "send" => {
+            let destination = request.get("destination").and_then(|v| v.as_str()).unwrap_or_default();
+            let xlm = request.get("xlm").and_then(|v| v.as_f64()).context("enter an amount of XLM")?;
+            let memo = request.get("memo").and_then(|v| v.as_str());
+            if !stellar().test_money && request.get("real_money").and_then(|v| v.as_bool()) != Some(true) {
+                anyhow::bail!("sending on mainnet needs confirming");
+            }
+            let seed = load_wallet_seed(config).await?;
+            send_xlm(&http, &seed, destination, wallet::to_stroops(xlm)?, memo).await
         }
         "bitcoin/send" => {
             let to = request.get("address").and_then(|v| v.as_str()).unwrap_or_default();
@@ -579,18 +597,21 @@ mod tests {
         let config = WalletConfig { dir: dir.clone(), key_store: WalletKeyStore::File };
         let error = wallet_network(&config, &serde_json::json!({ "network": "mainnet" })).unwrap_err();
         assert!(format!("{error:#}").contains("real money"));
-        assert_eq!(read_saved_stellar_network(&dir), None);
+        assert_eq!(read_saved_wallet_network(&dir), None);
         assert!(wallet_network(&config, &serde_json::json!({ "network": "pubnet" })).is_err());
-        // Testnet is what tests run on, so saving it switches nothing and
+        // Only the picker's own names, not v15's old "testnet".
+        assert!(wallet_network(&config, &serde_json::json!({ "network": "testnet" })).is_err());
+        // Testnet4 is what tests run on, so saving it switches nothing and
         // restarts nothing.
-        let saved = wallet_network(&config, &serde_json::json!({ "network": "testnet" })).unwrap();
+        let saved = wallet_network(&config, &serde_json::json!({ "network": "testnet4" })).unwrap();
         assert_eq!(saved["switching"], false);
         assert_eq!(saved["restarting"], false);
-        assert_eq!(read_saved_stellar_network(&dir), Some(STELLAR_TESTNET));
+        assert_eq!(read_saved_wallet_network(&dir), Some(WALLET_TESTNET4));
         let current = wallet_network(&config, &serde_json::json!({})).unwrap();
-        assert_eq!(current["network"], "testnet");
-        assert_eq!(current["saved"], "testnet");
-        assert_eq!(current["choices"].as_array().unwrap().len(), 2);
+        assert_eq!(current["network"], "testnet4");
+        assert_eq!(current["saved"], "testnet4");
+        let names: Vec<_> = current["choices"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names, ["mainnet", "testnet4", "regtest"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

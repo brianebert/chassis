@@ -4,11 +4,15 @@ use super::*;
 // Which Stellar network this chassis uses
 // ---------------------------------------------------------------------
 //
-// One network per chassis: `testnet` (the default for now) or `mainnet`.
-// The wallet page's network picker saves the owner's choice to
-// DATA_DIR/wallet/network, and that choice wins; BOTTOM_UP_STELLAR_NETWORK
-// is only the default for a chassis whose owner has never picked. It's read
-// once at startup, so switching saves the choice and restarts chassis. Everything Stellar - the wallet,
+// One network per chassis. The wallet page's picker offers three, each a
+// Stellar network and a bitcoin network together (`WalletNetwork`):
+// mainnet (both mainnets, real money), testnet4 (Stellar testnet and
+// bitcoin testnet4) and regtest (Stellar testnet and a private bitcoin
+// regtest chain). It saves the owner's choice to DATA_DIR/wallet/network,
+// and that choice wins over BOTTOM_UP_STELLAR_NETWORK and
+// BOTTOM_UP_BITCOIN_NETWORK, which are only the default for a chassis
+// whose owner has never picked. It's read once at startup, so switching
+// saves the choice and restarts chassis. Everything Stellar - the wallet,
 // app payments, create-app payments, swaps - goes through `stellar()` and
 // `horizon_base()` here, never a network constant directly.
 // BOTTOM_UP_STELLAR_HORIZON_URL points it at another Horizon for the same
@@ -24,6 +28,30 @@ pub(crate) const STELLAR_NETWORK_ENV: &str = "BOTTOM_UP_STELLAR_NETWORK";
 pub(crate) const STELLAR_HORIZON_URL_ENV: &str = "BOTTOM_UP_STELLAR_HORIZON_URL";
 /// In the wallet directory: the network the owner picked on the wallet page.
 pub(crate) const STELLAR_NETWORK_FILE: &str = "network";
+
+/// One choice on the wallet page's network picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WalletNetwork {
+    /// What DATA_DIR/wallet/network holds.
+    pub(crate) name: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) stellar: StellarNetworkConfig,
+    /// A bitcoin network name, as in BOTTOM_UP_BITCOIN_NETWORK.
+    pub(crate) bitcoin: &'static str,
+}
+
+pub(crate) const WALLET_MAINNET: WalletNetwork = WalletNetwork { name: "mainnet", label: "Mainnet", stellar: STELLAR_MAINNET, bitcoin: "mainnet" };
+pub(crate) const WALLET_TESTNET4: WalletNetwork = WalletNetwork { name: "testnet4", label: "Testnet4", stellar: STELLAR_TESTNET, bitcoin: "testnet4" };
+pub(crate) const WALLET_REGTEST: WalletNetwork = WalletNetwork { name: "regtest", label: "Regtest", stellar: STELLAR_TESTNET, bitcoin: "regtest" };
+pub(crate) const WALLET_NETWORKS: [WalletNetwork; 3] = [WALLET_MAINNET, WALLET_TESTNET4, WALLET_REGTEST];
+
+/// A picker choice by name. `testnet` is what v15 saved for testnet4.
+pub(crate) fn wallet_network_named(name: &str) -> Option<WalletNetwork> {
+    match name.trim() {
+        "testnet" => Some(WALLET_TESTNET4),
+        name => WALLET_NETWORKS.into_iter().find(|net| net.name == name),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StellarNetworkConfig {
@@ -95,6 +123,8 @@ impl StellarNetworkSource {
 struct StellarSettings {
     config: StellarNetworkConfig,
     source: StellarNetworkSource,
+    /// The bitcoin network the owner picked, if they picked one.
+    saved_bitcoin: Option<&'static str>,
     horizon_base: String,
 }
 
@@ -103,22 +133,19 @@ static SETTINGS: OnceLock<StellarSettings> = OnceLock::new();
 /// The saved choice, if there is one. A file that doesn't name a network
 /// is reported and ignored rather than stopping startup: under launchd a
 /// chassis that can't start just restarts forever.
-pub(crate) fn read_saved_stellar_network(wallet_dir: &Path) -> Option<StellarNetworkConfig> {
+pub(crate) fn read_saved_wallet_network(wallet_dir: &Path) -> Option<WalletNetwork> {
     let path = wallet_dir.join(STELLAR_NETWORK_FILE);
     let text = std::fs::read_to_string(&path).ok()?;
-    match text.trim() {
-        "testnet" => Some(STELLAR_TESTNET),
-        "mainnet" => Some(STELLAR_MAINNET),
-        other => {
-            eprintln!("ignoring {}: {other:?} is not testnet or mainnet", path.display());
-            None
-        }
+    let network = wallet_network_named(&text);
+    if network.is_none() {
+        eprintln!("ignoring {}: {:?} is not mainnet, testnet4 or regtest", path.display(), text.trim());
     }
+    network
 }
 
 /// Saves the owner's pick for the next start: written beside and renamed
 /// over, so a crash never leaves half a file.
-pub(crate) fn save_stellar_network(wallet_dir: &Path, network: &StellarNetworkConfig) -> Result<()> {
+pub(crate) fn save_wallet_network(wallet_dir: &Path, network: &WalletNetwork) -> Result<()> {
     std::fs::create_dir_all(wallet_dir).with_context(|| format!("creating {}", wallet_dir.display()))?;
     let path = wallet_dir.join(STELLAR_NETWORK_FILE);
     let temp = wallet_dir.join(format!("{STELLAR_NETWORK_FILE}.tmp"));
@@ -129,11 +156,11 @@ pub(crate) fn save_stellar_network(wallet_dir: &Path, network: &StellarNetworkCo
 /// The network a start would use: the saved choice, else the environment,
 /// else testnet.
 pub(crate) fn choose_stellar_network(
-    saved: Option<StellarNetworkConfig>,
+    saved: Option<WalletNetwork>,
     env: Option<&str>,
 ) -> Result<(StellarNetworkConfig, StellarNetworkSource)> {
-    if let Some(config) = saved {
-        return Ok((config, StellarNetworkSource::Saved));
+    if let Some(saved) = saved {
+        return Ok((saved.stellar, StellarNetworkSource::Saved));
     }
     let source = match env.map(str::trim) {
         None | Some("") => StellarNetworkSource::Default,
@@ -143,7 +170,7 @@ pub(crate) fn choose_stellar_network(
 }
 
 fn build_settings(wallet_dir: Option<&Path>) -> StellarSettings {
-    let saved = wallet_dir.and_then(read_saved_stellar_network);
+    let saved = wallet_dir.and_then(read_saved_wallet_network);
     let (config, source) = choose_stellar_network(saved, std::env::var(STELLAR_NETWORK_ENV).ok().as_deref())
         .unwrap_or_else(|error| {
             // Called first thing in main, so a bad setting stops startup
@@ -156,7 +183,7 @@ fn build_settings(wallet_dir: Option<&Path>) -> StellarSettings {
         .map(|url| url.trim().trim_end_matches('/').to_string())
         .filter(|url| !url.is_empty())
         .unwrap_or_else(|| config.horizon_base.to_string());
-    StellarSettings { config, source, horizon_base }
+    StellarSettings { config, source, saved_bitcoin: saved.map(|net| net.bitcoin), horizon_base }
 }
 
 /// Settles the network for this run, first thing in main. `data_dir` is
@@ -167,6 +194,12 @@ pub(crate) fn init_stellar(data_dir: &Path) {
 
 fn settings() -> &'static StellarSettings {
     SETTINGS.get_or_init(|| build_settings(None))
+}
+
+/// The bitcoin network the owner picked on the wallet page, which wins
+/// over BOTTOM_UP_BITCOIN_NETWORK.
+pub(crate) fn saved_bitcoin_network() -> Option<&'static str> {
+    settings().saved_bitcoin
 }
 
 /// Where this run's network came from.
@@ -210,27 +243,30 @@ mod tests {
 
     #[test]
     fn saved_choice_beats_the_environment() {
-        let (net, source) = choose_stellar_network(Some(STELLAR_MAINNET), Some("testnet")).unwrap();
+        let (net, source) = choose_stellar_network(Some(WALLET_MAINNET), Some("testnet")).unwrap();
         assert_eq!((net, source), (STELLAR_MAINNET, StellarNetworkSource::Saved));
         let (net, source) = choose_stellar_network(None, Some("mainnet")).unwrap();
         assert_eq!((net, source), (STELLAR_MAINNET, StellarNetworkSource::Environment));
         let (net, source) = choose_stellar_network(None, None).unwrap();
         assert_eq!((net, source), (STELLAR_TESTNET, StellarNetworkSource::Default));
         // A saved choice even outlives a bad environment value.
-        assert!(choose_stellar_network(Some(STELLAR_TESTNET), Some("pubnet")).is_ok());
+        assert!(choose_stellar_network(Some(WALLET_REGTEST), Some("pubnet")).is_ok());
     }
 
     #[test]
     fn saved_choice_round_trips() {
         let dir = std::env::temp_dir().join(format!("chassis-network-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(read_saved_stellar_network(&dir), None);
-        save_stellar_network(&dir, &STELLAR_MAINNET).unwrap();
-        assert_eq!(read_saved_stellar_network(&dir), Some(STELLAR_MAINNET));
-        save_stellar_network(&dir, &STELLAR_TESTNET).unwrap();
-        assert_eq!(read_saved_stellar_network(&dir), Some(STELLAR_TESTNET));
+        assert_eq!(read_saved_wallet_network(&dir), None);
+        for net in WALLET_NETWORKS {
+            save_wallet_network(&dir, &net).unwrap();
+            assert_eq!(read_saved_wallet_network(&dir), Some(net));
+        }
+        // What v15 saved for testnet.
+        std::fs::write(dir.join(STELLAR_NETWORK_FILE), "testnet\n").unwrap();
+        assert_eq!(read_saved_wallet_network(&dir), Some(WALLET_TESTNET4));
         std::fs::write(dir.join(STELLAR_NETWORK_FILE), "pubnet").unwrap();
-        assert_eq!(read_saved_stellar_network(&dir), None);
+        assert_eq!(read_saved_wallet_network(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -36,44 +36,56 @@ How swaps are implemented, for anyone changing the code, is in
   shows the same addresses from the same words, so the words still cover
   everything. The wallet in memory holds only public keys; signing derives
   the private key for one transaction and drops it.
-- **Networks:** mainnet, signet, testnet4 or regtest, chosen with
-  `BOTTOM_UP_BITCOIN_NETWORK`. It must match the Stellar network: mainnet
-  with mainnet, a test network with Stellar testnet; chassis refuses a
-  mix. Unset, it follows Stellar: mainnet on a mainnet chassis, otherwise
-  testnet4.
-- **Swaps on mainnet** need a mainnet bitcoind, here or over iroh, like
-  any network but signet and testnet4's Esplora. Swap messages carry the
-  bitcoin network, so a mainnet chassis never swaps with a test one.
-- **Changing networks:** change the settings and restart. Swaps started
-  on the other network pause, with a note saying so, and resume when the
-  chassis runs on their network again; nothing is lost either way.
-- **How it sees the chain:** through an Esplora server (Blockstream's for
-  signet, mempool.space's for testnet4), through your own bitcoind when
-  `BOTTOM_UP_BITCOIN_RPC_URL` is set, or through another chassis's bitcoind
-  over iroh when `BOTTOM_UP_BITCOIN_RPC_PEER` is set (see
-  [bitcoind over iroh](#bitcoind-over-iroh)). Regtest needs bitcoind. An Esplora
-  server learns the wallet's addresses; `BOTTOM_UP_BITCOIN_ESPLORA_URL`
-  points it at your own. Chassis installed with `install-chassis.sh` get
-  `BOTTOM_UP_BITCOIN_RPC_PEER` set to the project's bitcoind chassis by
-  default (and `--update` adds it to existing installs that
-  don't set `BOTTOM_UP_BITCOIN_RPC_URL`). If that chassis doesn't answer
-  within 8 seconds, the wallet falls back to the network's Esplora server
-  (signet and testnet4 have one; mainnet's is mempool.space) and logs why;
-  swaps still need bitcoind and wait for the peer.
+- **Networks:** picked on the wallet page, with Stellar: Mainnet (both
+  mainnets), Testnet4 (Stellar testnet, bitcoin testnet4) or Regtest
+  (Stellar testnet, a private regtest chain). See
+  [PAYMENTS.md](PAYMENTS.md#switching-networks). A chassis whose owner
+  hasn't picked uses `BOTTOM_UP_BITCOIN_NETWORK` (mainnet, signet,
+  testnet4 or regtest), which must match the Stellar network: mainnet
+  with mainnet, a test network with Stellar testnet. Unset, it follows
+  Stellar: mainnet on a mainnet chassis, otherwise testnet4. Swap messages
+  carry the bitcoin network, so a mainnet chassis never swaps with a test
+  one.
+- **Changing networks:** swaps started on the other network pause, with a
+  note saying so, and resume when the chassis runs on their network
+  again; nothing is lost either way.
+- **How it sees the chain:** only through a bitcoind: your own
+  (`BOTTOM_UP_BITCOIN_RPC_URL`), or another chassis's over iroh
+  (`BOTTOM_UP_BITCOIN_RPC_PEER`, see [bitcoind over iroh](#bitcoind-over-iroh)).
+  Chassis installed with `install-chassis.sh` get `BOTTOM_UP_BITCOIN_RPC_PEER`
+  set to the project's bitcoind chassis by default (and `--update` adds it
+  to existing installs that don't set `BOTTOM_UP_BITCOIN_RPC_URL`). The
+  wallet reads whole blocks and picks out its own transactions, so the
+  bitcoind never learns which addresses are the wallet's. There is no
+  public-server fallback (chassis used Esplora through v15): when the
+  bitcoind chassis is away or busy, the bitcoin card says so and the
+  wallet tries again.
+- **Its first scan** starts at the wallet's birthday: when its words were
+  made, or the date given when restoring them. A wallet made before
+  chassis recorded birthdays is asked for one on the bitcoin card
+  (pre-filled with the day the wallet was made on this chassis), rather
+  than reading mainnet from its first block, which through a serving
+  chassis would take weeks. Regtest, whose chains are short, scans from
+  block 1.
+- **Pacing:** through a serving chassis, the wallet sends at most 5,000
+  calls a minute, under the 6,000 a serving chassis allows each client,
+  and waits rather than being refused.
 - **What it remembers:** `bitcoin-<network>.json` in the wallet's
   directory (in `DATA_DIR`, mode 0600) holds what the wallet has learned:
   its public descriptors, the addresses it has handed out, its
   transactions, and the last block it read. No keys. After a restart the
   wallet loads it and reads only the blocks since; without it, or if it
-  doesn't match the words and network, the wallet scans again. On the
+  doesn't match the words and network, the wallet scans again. A file
+  that holds blocks bitcoind didn't give it (an Esplora sync, before v16)
+  can't be continued, so it is discarded and the wallet rescans from its
+  birthday; so is one whose next block doesn't connect. On the
   test chassis the first look after a restart went from about 5 minutes
   (2,400 regtest blocks read over iroh) to about 15 seconds.
 
 | Variable | Meaning |
 |---|---|
-| `BOTTOM_UP_BITCOIN_NETWORK` | `mainnet`, `signet`, `testnet4` or `regtest`; unset, `mainnet` on a mainnet chassis and `testnet4` otherwise |
-| `BOTTOM_UP_BITCOIN_ESPLORA_URL` | Your own Esplora server instead of the public one |
-| `BOTTOM_UP_BITCOIN_RPC_URL` | A bitcoind's JSON-RPC URL, e.g. `http://127.0.0.1:18443` (regtest's default port). Used instead of Esplora when set. Regtest needs it; swaps need either this or `BOTTOM_UP_BITCOIN_RPC_PEER` |
+| `BOTTOM_UP_BITCOIN_NETWORK` | `mainnet`, `signet`, `testnet4` or `regtest`, until the owner picks a network on the wallet page; unset, `mainnet` on a mainnet chassis and `testnet4` otherwise |
+| `BOTTOM_UP_BITCOIN_RPC_URL` | A bitcoind's JSON-RPC URL, e.g. `http://127.0.0.1:18443` (regtest's default port). Bitcoin needs either this or `BOTTOM_UP_BITCOIN_RPC_PEER`; without one, it's off |
 | `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A file holding `user:password` for that bitcoind. bitcoind's own `.cookie` file works as is. The credential never goes in a plist or a command line |
 | `BOTTOM_UP_BITCOIN_RPC_PEER` | The endpoint id of a chassis that serves its bitcoind. Used instead of a URL; set one or the other |
 | `BOTTOM_UP_BITCOIN_RPC_SERVE` | A file listing the bitcoinds this chassis serves to other chassis over iroh, each network with its own access list (see below). Reread when it changes. Unset serves nobody |

@@ -1,11 +1,11 @@
 use super::*;
 
 // ---------------------------------------------------------------------
-// bitcoind JSON-RPC, for networks with no public Esplora server (regtest)
+// bitcoind JSON-RPC: the wallet's only view of the bitcoin chain
 // ---------------------------------------------------------------------
 //
-// BOTTOM_UP_BITCOIN_RPC_URL (e.g. http://127.0.0.1:18443, regtest's default port) picks this
-// backend over Esplora. BOTTOM_UP_BITCOIN_RPC_AUTH_FILE names a file holding
+// BOTTOM_UP_BITCOIN_RPC_URL (e.g. http://127.0.0.1:18443, regtest's default port)
+// names your own bitcoind. BOTTOM_UP_BITCOIN_RPC_AUTH_FILE names a file holding
 // `user:password` - the same shape as bitcoind's own .cookie file, which
 // works as is - so the credential never sits in chassis.conf, a plist or a
 // log line. Only the calls the wallet and swaps need, over chassis's own
@@ -494,8 +494,38 @@ async fn rpc_exchange(connection: &iroh::endpoint::Connection, envelope: &[u8]) 
     Ok(bytes)
 }
 
+/// The most calls this chassis sends a serving chassis in a minute: under
+/// what a serving chassis allows (RPC_SERVE_CALLS_PER_PEER_PER_MINUTE), so a
+/// fast scan (small early blocks go quickly) waits its turn instead of
+/// being refused.
+const RPC_CLIENT_CALLS_PER_MINUTE: u32 = RPC_SERVE_CALLS_PER_PEER_PER_MINUTE * 5 / 6;
+
+/// Waits until `calls` more fit in this minute's allowance for `peer`.
+async fn pace_calls(peer: EndpointId, calls: u32) {
+    static WINDOWS: OnceLock<std::sync::Mutex<HashMap<EndpointId, (Instant, u32)>>> = OnceLock::new();
+    loop {
+        let wait = {
+            let mut windows = WINDOWS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let (start, count) = windows.entry(peer).or_insert((now, 0));
+            if now.duration_since(*start) >= Duration::from_secs(60) {
+                *start = now;
+                *count = 0;
+            }
+            if *count == 0 || *count + calls <= RPC_CLIENT_CALLS_PER_MINUTE {
+                *count += calls;
+                return;
+            }
+            Duration::from_secs(60).saturating_sub(now.duration_since(*start))
+        };
+        println!("bitcoind: pacing calls to {} ({RPC_CLIENT_CALLS_PER_MINUTE} a minute); waiting {}s", peer.fmt_short(), wait.as_secs());
+        tokio::time::sleep(wait).await;
+    }
+}
+
 async fn post_over_iroh(peer: EndpointId, network: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
     let endpoint = RPC_ENDPOINT.get().context("the iroh endpoint isn't up yet")?;
+    pace_calls(peer, body.as_array().map_or(1, |calls| calls.len().max(1)) as u32).await;
     let envelope = serde_json::to_vec(&serde_json::json!({ "network": network, "request": body }))?;
     let (connection, kept) = rpc_connection(endpoint, peer, false).await?;
     let bytes = match rpc_exchange(&connection, &envelope).await {

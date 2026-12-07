@@ -204,8 +204,8 @@ check_for_update() {
 # plist path if it changed anything.
 # The chassis on the project's Mac mini that serves bitcoind (mainnet and
 # testnet4) over iroh, so a new chassis's bitcoin wallet and swaps work
-# without a bitcoind of its own. When it isn't answering, the wallet falls
-# back to the network's public Esplora server (swaps wait for it). Set
+# without a bitcoind of its own. When it isn't answering, bitcoin waits for
+# it; there's no public-server fallback. Set
 # BOTTOM_UP_BITCOIN_RPC_PEER (or BOTTOM_UP_BITCOIN_RPC_URL instead) in the
 # job to use another bitcoind.
 BITCOIN_RPC_PEER="dd676b1df19f6e05c9f1a85cdaef687190baf55ccb765e03092f477cc378289f"

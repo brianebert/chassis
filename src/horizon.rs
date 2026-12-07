@@ -85,7 +85,7 @@ pub(crate) async fn fund_wallet_if_new(http: &reqwest::Client, account_id: &str)
     }
     if !stellar().test_money {
         anyhow::bail!(
-            "{account_id} doesn't exist on {} yet: send it at least 2 XLM from another wallet or an exchange to open it",
+            "{account_id} isn't open on {} yet. A Stellar account is opened by whoever first sends it XLM, with a Create Account payment of at least 2 XLM (1 for the account, 0.5 to hold USDC, and fees). Many wallets do that on their own for a new address; some exchanges can't send to one. Another chassis's wallet can: Send XLM opens it",
             stellar().label
         );
     }
@@ -313,4 +313,101 @@ pub(crate) async fn pay_from_wallet(
     );
     serde_json::to_value(stellar_payment_receipt(endpoint, &request.destination, request.amount_usd, hash)?)
         .context("encoding receipt")
+}
+
+/// The least XLM that opens a new account: its own minimum balance, two
+/// base reserves of 0.5 XLM.
+pub(crate) const STELLAR_NEW_ACCOUNT_MIN_STROOPS: i64 = 10_000_000;
+
+/// Sends `amount_stroops` of XLM from the wallet to `destination`. If the
+/// destination has no account yet, a plain payment would fail, so this
+/// opens it instead with Create Account and the XLM as its starting
+/// balance. `memo` is a text memo, which exchanges need to credit a deposit.
+pub(crate) async fn send_xlm(
+    http: &reqwest::Client,
+    seed: &wallet::Seed,
+    destination: &str,
+    amount_stroops: i64,
+    memo: Option<&str>,
+) -> Result<serde_json::Value> {
+    let destination = destination.trim();
+    wallet::decode_stellar_account_id(destination).context("that isn't a Stellar address (they start with G)")?;
+    if amount_stroops <= 0 {
+        anyhow::bail!("enter an amount of XLM");
+    }
+    let memo = memo.map(str::trim).filter(|memo| !memo.is_empty());
+    if memo.is_some_and(|memo| memo.len() > 28) {
+        anyhow::bail!("a Stellar text memo holds at most 28 bytes");
+    }
+    let _guard = wallet_lock().lock().await;
+    let account = WalletAccount::load(http, seed).await?;
+    if destination == account.account_id {
+        anyhow::bail!("that's this wallet's own address");
+    }
+    let opening = stellar_account(http, destination).await?.is_none();
+    if opening && amount_stroops < STELLAR_NEW_ACCOUNT_MIN_STROOPS {
+        anyhow::bail!("{destination} isn't open yet, and opening it takes at least 1 XLM (2 if it will hold USDC)");
+    }
+    let operation = if opening {
+        wallet::StellarOp::CreateAccount { destination: destination.to_string(), starting_balance_stroops: amount_stroops }
+    } else {
+        wallet::StellarOp::Payment { destination: destination.to_string(), asset: wallet::StellarAsset::Native, amount_stroops }
+    };
+    let sequence: i64 = account.ledger["sequence"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .context("Horizon account has no sequence number")?;
+    let tx = wallet::StellarMultiTx {
+        source_public: account.public,
+        fee_stroops: WALLET_MAX_FEE_STROOPS,
+        sequence: sequence + 1,
+        min_time: 0,
+        max_time: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() + WALLET_TX_VALID_SECS,
+        min_seq_num: None,
+        min_seq_age: 0,
+        min_ledger: 0,
+        max_ledger: 0,
+        extra_signer: None,
+        memo_text: memo.map(str::to_string),
+        operations: vec![(None, operation)],
+    };
+    let xdr = tx.envelope_base64(stellar().passphrase, &[wallet::StellarSignature::Ed25519(&account.secret)])?;
+    let hash = submit_stellar_transaction(http, &xdr).await.map_err(|error| {
+        let text = format!("{error:#}");
+        if text.contains("op_underfunded") || text.contains("op_low_reserve") && !opening {
+            anyhow::anyhow!("this wallet doesn't have that much XLM to spare: it must keep its own minimum balance (1 XLM, plus 0.5 for USDC) and fees")
+        } else if text.contains("op_low_reserve") {
+            anyhow::anyhow!("that's less than a new account needs to open")
+        } else if text.contains("op_already_exists") {
+            anyhow::anyhow!("{destination} was opened by someone else just now; send again")
+        } else {
+            error
+        }
+    })?;
+    println!(
+        "chassis wallet {} {} {destination} with {} XLM: {hash}",
+        account.account_id,
+        if opening { "opened" } else { "paid" },
+        amount_stroops as f64 / 10_000_000.0
+    );
+    Ok(serde_json::json!({ "hash": hash, "opened": opening, "network": stellar().key }))
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+
+    // Checked before anything touches the seed or Horizon.
+    #[tokio::test]
+    async fn send_checks_its_input_first() {
+        let http = reqwest::Client::new();
+        let seed = [7u8; 64];
+        let error = send_xlm(&http, &seed, "not-an-address", 10_000_000, None).await.unwrap_err();
+        assert!(format!("{error:#}").contains("isn't a Stellar address"), "{error:#}");
+        let somebody = wallet::stellar_account_id(&wallet::stellar_public(&wallet::stellar_secret(&seed, 1)));
+        let error = send_xlm(&http, &seed, &somebody, 0, None).await.unwrap_err();
+        assert!(format!("{error:#}").contains("amount"), "{error:#}");
+        let error = send_xlm(&http, &seed, &somebody, 10_000_000, Some("a memo much longer than twenty-eight bytes")).await.unwrap_err();
+        assert!(format!("{error:#}").contains("28 bytes"), "{error:#}");
+    }
 }
