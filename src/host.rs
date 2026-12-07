@@ -917,6 +917,7 @@ pub(crate) async fn handle_empty_host_request(
             &method,
             route_namespace,
             document_path,
+            &body,
         )
         .await;
         return write_async_http_response(&mut stream, status, "application/json", &body).await;

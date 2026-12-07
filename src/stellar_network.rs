@@ -4,8 +4,11 @@ use super::*;
 // Which Stellar network this chassis uses
 // ---------------------------------------------------------------------
 //
-// One network per chassis, chosen by BOTTOM_UP_STELLAR_NETWORK: `testnet`
-// (the default for now) or `mainnet`. Everything Stellar - the wallet,
+// One network per chassis: `testnet` (the default for now) or `mainnet`.
+// The wallet page's network picker saves the owner's choice to
+// DATA_DIR/wallet/network, and that choice wins; BOTTOM_UP_STELLAR_NETWORK
+// is only the default for a chassis whose owner has never picked. It's read
+// once at startup, so switching saves the choice and restarts chassis. Everything Stellar - the wallet,
 // app payments, create-app payments, swaps - goes through `stellar()` and
 // `horizon_base()` here, never a network constant directly.
 // BOTTOM_UP_STELLAR_HORIZON_URL points it at another Horizon for the same
@@ -19,6 +22,8 @@ use std::sync::OnceLock;
 
 pub(crate) const STELLAR_NETWORK_ENV: &str = "BOTTOM_UP_STELLAR_NETWORK";
 pub(crate) const STELLAR_HORIZON_URL_ENV: &str = "BOTTOM_UP_STELLAR_HORIZON_URL";
+/// In the wallet directory: the network the owner picked on the wallet page.
+pub(crate) const STELLAR_NETWORK_FILE: &str = "network";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StellarNetworkConfig {
@@ -67,27 +72,106 @@ pub(crate) fn parse_stellar_network(value: Option<&str>) -> Result<StellarNetwor
     }
 }
 
+/// Where this chassis's network came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StellarNetworkSource {
+    /// Picked on the wallet page (DATA_DIR/wallet/network).
+    Saved,
+    /// BOTTOM_UP_STELLAR_NETWORK, the job's default.
+    Environment,
+    Default,
+}
+
+impl StellarNetworkSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Saved => "saved",
+            Self::Environment => "environment",
+            Self::Default => "default",
+        }
+    }
+}
+
 struct StellarSettings {
     config: StellarNetworkConfig,
+    source: StellarNetworkSource,
     horizon_base: String,
 }
 
-fn settings() -> &'static StellarSettings {
-    static SETTINGS: OnceLock<StellarSettings> = OnceLock::new();
-    SETTINGS.get_or_init(|| {
-        let config = parse_stellar_network(std::env::var(STELLAR_NETWORK_ENV).ok().as_deref()).unwrap_or_else(|error| {
+static SETTINGS: OnceLock<StellarSettings> = OnceLock::new();
+
+/// The saved choice, if there is one. A file that doesn't name a network
+/// is reported and ignored rather than stopping startup: under launchd a
+/// chassis that can't start just restarts forever.
+pub(crate) fn read_saved_stellar_network(wallet_dir: &Path) -> Option<StellarNetworkConfig> {
+    let path = wallet_dir.join(STELLAR_NETWORK_FILE);
+    let text = std::fs::read_to_string(&path).ok()?;
+    match text.trim() {
+        "testnet" => Some(STELLAR_TESTNET),
+        "mainnet" => Some(STELLAR_MAINNET),
+        other => {
+            eprintln!("ignoring {}: {other:?} is not testnet or mainnet", path.display());
+            None
+        }
+    }
+}
+
+/// Saves the owner's pick for the next start: written beside and renamed
+/// over, so a crash never leaves half a file.
+pub(crate) fn save_stellar_network(wallet_dir: &Path, network: &StellarNetworkConfig) -> Result<()> {
+    std::fs::create_dir_all(wallet_dir).with_context(|| format!("creating {}", wallet_dir.display()))?;
+    let path = wallet_dir.join(STELLAR_NETWORK_FILE);
+    let temp = wallet_dir.join(format!("{STELLAR_NETWORK_FILE}.tmp"));
+    std::fs::write(&temp, format!("{}\n", network.name)).with_context(|| format!("writing {}", temp.display()))?;
+    std::fs::rename(&temp, &path).with_context(|| format!("saving {}", path.display()))
+}
+
+/// The network a start would use: the saved choice, else the environment,
+/// else testnet.
+pub(crate) fn choose_stellar_network(
+    saved: Option<StellarNetworkConfig>,
+    env: Option<&str>,
+) -> Result<(StellarNetworkConfig, StellarNetworkSource)> {
+    if let Some(config) = saved {
+        return Ok((config, StellarNetworkSource::Saved));
+    }
+    let source = match env.map(str::trim) {
+        None | Some("") => StellarNetworkSource::Default,
+        Some(_) => StellarNetworkSource::Environment,
+    };
+    Ok((parse_stellar_network(env)?, source))
+}
+
+fn build_settings(wallet_dir: Option<&Path>) -> StellarSettings {
+    let saved = wallet_dir.and_then(read_saved_stellar_network);
+    let (config, source) = choose_stellar_network(saved, std::env::var(STELLAR_NETWORK_ENV).ok().as_deref())
+        .unwrap_or_else(|error| {
             // Called first thing in main, so a bad setting stops startup
             // rather than a request.
             eprintln!("{error:#}");
             std::process::exit(2);
         });
-        let horizon_base = std::env::var(STELLAR_HORIZON_URL_ENV)
-            .ok()
-            .map(|url| url.trim().trim_end_matches('/').to_string())
-            .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| config.horizon_base.to_string());
-        StellarSettings { config, horizon_base }
-    })
+    let horizon_base = std::env::var(STELLAR_HORIZON_URL_ENV)
+        .ok()
+        .map(|url| url.trim().trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| config.horizon_base.to_string());
+    StellarSettings { config, source, horizon_base }
+}
+
+/// Settles the network for this run, first thing in main. `data_dir` is
+/// DATA_DIR; the saved choice lives in its wallet directory.
+pub(crate) fn init_stellar(data_dir: &Path) {
+    let _ = SETTINGS.set(build_settings(Some(&data_dir.join("wallet"))));
+}
+
+fn settings() -> &'static StellarSettings {
+    SETTINGS.get_or_init(|| build_settings(None))
+}
+
+/// Where this run's network came from.
+pub(crate) fn stellar_network_source() -> StellarNetworkSource {
+    settings().source
 }
 
 /// This chassis's Stellar network.
@@ -122,6 +206,32 @@ mod tests {
         assert_eq!(parse_stellar_network(Some(" testnet ")).unwrap(), STELLAR_TESTNET);
         assert_eq!(parse_stellar_network(Some("mainnet")).unwrap(), STELLAR_MAINNET);
         assert!(parse_stellar_network(Some("pubnet")).is_err());
+    }
+
+    #[test]
+    fn saved_choice_beats_the_environment() {
+        let (net, source) = choose_stellar_network(Some(STELLAR_MAINNET), Some("testnet")).unwrap();
+        assert_eq!((net, source), (STELLAR_MAINNET, StellarNetworkSource::Saved));
+        let (net, source) = choose_stellar_network(None, Some("mainnet")).unwrap();
+        assert_eq!((net, source), (STELLAR_MAINNET, StellarNetworkSource::Environment));
+        let (net, source) = choose_stellar_network(None, None).unwrap();
+        assert_eq!((net, source), (STELLAR_TESTNET, StellarNetworkSource::Default));
+        // A saved choice even outlives a bad environment value.
+        assert!(choose_stellar_network(Some(STELLAR_TESTNET), Some("pubnet")).is_ok());
+    }
+
+    #[test]
+    fn saved_choice_round_trips() {
+        let dir = std::env::temp_dir().join(format!("chassis-network-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read_saved_stellar_network(&dir), None);
+        save_stellar_network(&dir, &STELLAR_MAINNET).unwrap();
+        assert_eq!(read_saved_stellar_network(&dir), Some(STELLAR_MAINNET));
+        save_stellar_network(&dir, &STELLAR_TESTNET).unwrap();
+        assert_eq!(read_saved_stellar_network(&dir), Some(STELLAR_TESTNET));
+        std::fs::write(dir.join(STELLAR_NETWORK_FILE), "pubnet").unwrap();
+        assert_eq!(read_saved_stellar_network(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

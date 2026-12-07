@@ -56,10 +56,10 @@ It asks which money network the wallet, payments and swaps use:
 `testnet` (Stellar testnet and bitcoin testnet4, free test money) or
 `mainnet` (real money). `--testnet` or `--mainnet` answers in advance;
 with no terminal to ask in, as from the `.pkg`, it uses testnet. Updates
-never change it. To switch later, change `BOTTOM_UP_STELLAR_NETWORK` in
-the job's plist (`~/Library/LaunchAgents/engineering.chassis.sidecar-<port>.plist`)
-and restart the job; swaps started on the other network pause until you
-switch back.
+never change it. To switch later, use the network picker on the wallet
+page (`http://wallet.localhost:<port>/`): chassis saves the choice and
+restarts on it. Swaps started on the other network pause until you
+switch back. See [PAYMENTS.md](PAYMENTS.md#switching-networks).
 
 Release binaries (v8 on) are signed with a Developer ID certificate
 (Team ID `8LZB8WN288`) and notarized by Apple. Check one with
@@ -171,7 +171,7 @@ Useful settings, all environment variables:
 | `BOTTOM_UP_ALLOW_NON_LOOPBACK_LISTEN=1` | Allow a non-loopback `BOTTOM_UP_LISTEN`. Only behind a reverse proxy or firewall: the chassis has no caller authentication. |
 | `BOTTOM_UP_ROOT_TICKET` | Ticket for the root document to join. Needed only the first time a `DATA_DIR` starts; `install-chassis.sh` has the public network's. Without it, the chassis runs on its own. |
 | `BOTTOM_UP_APP_ORIGINS=1` | Serve each app from its own `<name>.localhost` origin. Recommended for local installs. |
-| `BOTTOM_UP_STELLAR_NETWORK` | `testnet` (default) or `mainnet`: the Stellar network for the wallet, payments and swaps. Mainnet is real money. |
+| `BOTTOM_UP_STELLAR_NETWORK` | `testnet` (default) or `mainnet`: the Stellar network for the wallet, payments and swaps, until the owner picks one on the wallet page, which then takes precedence. Mainnet is real money. |
 | `BOTTOM_UP_STELLAR_HORIZON_URL` | Another Horizon server for the same network. Default: SDF's. |
 | `BOTTOM_UP_CREATE_APP_STELLAR_DESTINATION` | Where create-app sessions are paid, instead of the built-in address for the network. |
 | `BOTTOM_UP_BITCOIN_NETWORK` | `mainnet`, `signet`, `testnet4` or `regtest`. Must match the Stellar network: mainnet with mainnet, a test network with testnet. Unset, it follows Stellar: `mainnet` or `testnet4`. |

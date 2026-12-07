@@ -123,6 +123,20 @@ pub(crate) fn bitcoin_network() -> Result<BitcoinNetwork> {
     bitcoin_network_for(std::env::var(BITCOIN_NETWORK_ENV).ok().as_deref(), stellar())
 }
 
+/// The bitcoin network this chassis would use on `stellar`, for the wallet
+/// page's network picker.
+pub(crate) fn bitcoin_network_for_stellar(stellar: &StellarNetworkConfig) -> Result<BitcoinNetwork> {
+    bitcoin_network_for(std::env::var(BITCOIN_NETWORK_ENV).ok().as_deref(), stellar)
+}
+
+/// A job that names its own bitcoind keeps it on either network, and
+/// chassis can't change a job's settings, so the picker says so.
+pub(crate) fn bitcoin_rpc_url_note() -> Option<String> {
+    std::env::var(BITCOIN_RPC_URL_ENV).ok().filter(|url| !url.trim().is_empty()).map(|_| {
+        format!("bitcoin reads from the bitcoind this chassis's job names ({BITCOIN_RPC_URL_ENV}); if it runs another network, the bitcoin card says so and stays off until the job is changed")
+    })
+}
+
 /// The bitcoin network for a BOTTOM_UP_BITCOIN_NETWORK value, which must
 /// agree with the Stellar network about whether money is real.
 fn bitcoin_network_for(value: Option<&str>, stellar: &StellarNetworkConfig) -> Result<BitcoinNetwork> {
@@ -136,7 +150,7 @@ fn bitcoin_network_for(value: Option<&str>, stellar: &StellarNetworkConfig) -> R
     };
     if net.test_money != stellar.test_money {
         anyhow::bail!(
-            "{BITCOIN_NETWORK_ENV} is {} but {STELLAR_NETWORK_ENV} is {}: use mainnet for both, or test networks for both",
+            "this chassis's job pins bitcoin to {} ({BITCOIN_NETWORK_ENV}), which doesn't go with Stellar {}: bitcoin stays off until the job's setting is changed or removed",
             net.name,
             stellar.name
         );
@@ -250,7 +264,7 @@ pub(crate) async fn bitcoin_backend(net: &BitcoinNetwork) -> Result<BitcoinBacke
         };
         if let Some(chain) = chain {
             if chain != net.rpc_chain {
-                anyhow::bail!("{BITCOIN_RPC_URL_ENV} is a {chain} bitcoind, but {BITCOIN_NETWORK_ENV} is {}", net.name);
+                anyhow::bail!("{BITCOIN_RPC_URL_ENV} is a {chain} bitcoind, but this chassis is on bitcoin {}: point the job at a {} bitcoind, or switch the wallet's network back", net.name, net.name);
             }
             return Ok(BitcoinBackend::Rpc(rpc));
         }

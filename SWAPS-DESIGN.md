@@ -595,6 +595,16 @@ The Swaps card polls `swap/list` every 5 seconds and redraws from it.
 - **Times** come from the record (`window`, `reclaim_after`,
   `refund_after`) and are formatted in the browser. Notes written by Rust
   carry no raw timestamps.
+- **Network picker:** above the cards, Testnet or Mainnet (`network`
+  route, `wallet_network`). A switch saves `DATA_DIR/wallet/network` and
+  restarts chassis (`request_network_switch_restart`, which leaves the
+  isolation backoff alone); `NETWORK_SWITCHING` refuses wallet calls and
+  pay requests in the half second before it exits. Bitcoin follows
+  through `bitcoin_network_for_stellar`, and swaps saved on the other
+  network pause as before. A job that pins `BOTTOM_UP_BITCOIN_NETWORK` or
+  a bitcoind on the other chain keeps bitcoin off after a switch; the
+  picker warns first (`bitcoin_note`) and the bitcoin card gives the
+  reason.
 
 ## Chain access (`bitcoin_rpc.rs`)
 

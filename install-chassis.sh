@@ -52,9 +52,10 @@
 #     either, the installer asks when it can (a terminal is attached) and
 #     otherwise uses testnet, as the .pkg does. Written to the job as
 #     BOTTOM_UP_STELLAR_NETWORK; bitcoin follows it. Updates never change
-#     it. To switch later, change BOTTOM_UP_STELLAR_NETWORK in the job's
-#     plist and restart the job; swaps started on the other network pause
-#     until you switch back.
+#     it. To switch later, use the network picker on the wallet page: its
+#     saved choice takes precedence over the job's setting, and chassis
+#     restarts on it. Swaps started on the other network pause until you
+#     switch back.
 #
 #   --data-dir DIR
 #     Run the job on an existing data directory instead of making a new

@@ -169,3 +169,17 @@ pub(crate) async fn request_self_restart(reason: String) {
     SELF_RESTART_REQUESTED.store(true, Ordering::Relaxed);
     self_restart_notify().notify_one();
 }
+
+/// Set while chassis is restarting onto a newly picked network: the wallet
+/// refuses payments from then on, so nothing is paid on the old network
+/// after the owner switched away from it.
+pub(crate) static NETWORK_SWITCHING: AtomicBool = AtomicBool::new(false);
+
+/// Restarts chassis for a network switch. Unlike `request_self_restart`,
+/// it isn't a sign of trouble, so it leaves the isolation backoff alone.
+pub(crate) fn request_network_switch_restart(network: &str) {
+    NETWORK_SWITCHING.store(true, Ordering::Relaxed);
+    eprintln!("network switch: the wallet picked Stellar {network} - shutting down for the supervisor to restart this process on it");
+    SELF_RESTART_REQUESTED.store(true, Ordering::Relaxed);
+    self_restart_notify().notify_one();
+}

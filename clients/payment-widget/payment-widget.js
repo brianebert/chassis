@@ -117,7 +117,14 @@ function mountPaymentWidget(container, options) {
 
   async function fetchJson(url, opts) {
     const response = await fetch(url, opts);
-    if (!response.ok) throw new Error(await response.text());
+    if (!response.ok) {
+      const text = await response.text();
+      let message = text;
+      try { message = JSON.parse(text).error || text; } catch (_) {}
+      const error = new Error(message);
+      error.status = response.status;
+      throw error;
+    }
     return response.json();
   }
 
@@ -127,12 +134,14 @@ function mountPaymentWidget(container, options) {
     '<select class="payment-widget-network"></select>' +
     '<select class="payment-widget-token"></select>' +
     '<p><button type="button" class="payment-widget-button" disabled>Loading payment options...</button></p>' +
-    '<p class="payment-widget-status"></p>';
+    '<p class="payment-widget-status"></p>' +
+    '<p class="payment-widget-network-changed" role="alert" hidden></p>';
   const descriptionEl = container.querySelector('.payment-widget-description');
   const networkSelect = container.querySelector('.payment-widget-network');
   const tokenSelect = container.querySelector('.payment-widget-token');
   const payButton = container.querySelector('.payment-widget-button');
   const statusEl = container.querySelector('.payment-widget-status');
+  const changedEl = container.querySelector('.payment-widget-network-changed');
 
   function setStatus(message) {
     statusEl.textContent = message || '';
@@ -158,6 +167,46 @@ function mountPaymentWidget(container, options) {
 
   let networks = [];
   let chassisWallet = null;
+
+  // The chassis's owner can switch its Stellar network (testnet/mainnet)
+  // from the wallet page, which restarts it. This page learned the network
+  // when it loaded, so it checks again before paying on Stellar, whenever
+  // it comes back into view, and every minute, and tells its user to
+  // reload instead of paying on a network they weren't shown. The chassis
+  // wallet also refuses a pay request naming the old network.
+  let loadedStellarKey = null;
+  const NETWORK_CHECK_MS = 60000;
+  async function liveStellarKey() {
+    const all = await fetchJson(bareUrl('payment/networks'));
+    const stellarNet = all.networks.find((n) => n.chain === 'stellar');
+    return stellarNet ? stellarNet.key : null;
+  }
+  function showNetworkChanged(message) {
+    payButton.disabled = true;
+    changedEl.hidden = false;
+    changedEl.replaceChildren(
+      message.charAt(0).toUpperCase() + message.slice(1) + ' ',
+      Object.assign(document.createElement('button'), {
+        type: 'button', textContent: 'Reload', onclick: () => location.reload(),
+      })
+    );
+  }
+  async function checkNetwork() {
+    if (!loadedStellarKey || !changedEl.hidden) return true;
+    let key;
+    try { key = await liveStellarKey(); } catch (_) { return true; } // restarting, or offline: not a switch
+    if (!key || key === loadedStellarKey) return true;
+    const label = key === 'stellar-mainnet' ? 'Stellar mainnet' : key === 'stellar-testnet' ? 'Stellar testnet' : key;
+    showNetworkChanged(`This chassis switched to ${label}. Reload the page to pay.`);
+    return false;
+  }
+  const networkTimer = setInterval(() => {
+    if (!document.body.contains(container)) return clearInterval(networkTimer);
+    if (document.visibilityState === 'visible') checkNetwork();
+  }, NETWORK_CHECK_MS);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && document.body.contains(container)) checkNetwork();
+  });
   function currentNetwork() {
     return networks.find((n) => n.key === networkSelect.value);
   }
@@ -194,6 +243,8 @@ function mountPaymentWidget(container, options) {
       }
 
       const all = await fetchJson(bareUrl('payment/networks'));
+      const loadedStellar = all.networks.find((n) => n.chain === 'stellar');
+      loadedStellarKey = loadedStellar ? loadedStellar.key : null;
       networks = all.networks.filter((n) => Boolean(destinationFor(n)));
       // Older chassis (or a public, proxied one) has no wallet route at all;
       // anything but a clear "available" just means no chassis-wallet option.
@@ -239,7 +290,9 @@ function mountPaymentWidget(container, options) {
       const request = await fetchJson(absoluteUrl(`wallet/pay/${encodeURIComponent(itemId)}`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: '{}',
+        // The network this page loaded with: chassis refuses the request
+        // if its owner has switched since.
+        body: JSON.stringify(loadedStellarKey ? { network: loadedStellarKey } : {}),
       });
       if (popup) {
         popup.location.href = request.approve_url;
@@ -414,12 +467,19 @@ function mountPaymentWidget(container, options) {
     payButton.disabled = true;
     try {
       const network = currentNetwork();
+      // No await before the chassis wallet's popup opens (Safari's popup
+      // blocker), so chassis checks that one's network itself.
+      if (network.chain === 'stellar' && !(await checkNetwork())) return;
       const receipt = network.chain === 'chassis'
         ? await payWithChassisWallet()
         : network.chain === 'stellar' ? await payOnStellar(network) : await payOnEvm(network);
       setStatus('Payment confirmed.');
       onPaid(receipt);
     } catch (err) {
+      if (err && err.status === 409) {
+        setStatus('');
+        return showNetworkChanged(err.message);
+      }
       setStatus('Payment failed: ' + (err && err.message ? err.message : String(err)));
       payButton.disabled = false;
     }

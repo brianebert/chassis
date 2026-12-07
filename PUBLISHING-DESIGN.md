@@ -448,8 +448,9 @@ issuer, in `src/payments.rs`) or `STELLAR_TESTNET_PASSPHRASE` (signing,
 in `src/wallet.rs`), across `src/horizon.rs`, `src/payments.rs`,
 `src/wallet*.rs`, `src/swap*.rs` and the wallet and create-app pages.
 
-- **One network setting per chassis.** `BOTTOM_UP_STELLAR_NETWORK`,
-  `testnet` or `mainnet`, like `BOTTOM_UP_BITCOIN_NETWORK`. It picks the
+- **One network setting per chassis.** `testnet` or `mainnet`: the
+  wallet page's saved choice, else `BOTTOM_UP_STELLAR_NETWORK`, read once
+  at startup (a switch restarts chassis). It picks the
   passphrase, the default Horizon and Circle's USDC issuer for that
   network; `BOTTOM_UP_STELLAR_HORIZON_URL` overrides Horizon. Every call
   site takes the network from one place instead of the testnet constants.
