@@ -1056,7 +1056,7 @@ pub(crate) async fn handle_empty_host_request(
         }
     }
     if (method == "GET" || method == "HEAD") && document_path == "/neighbors" {
-        let response = handle_generic_neighbors(&gossip, route_namespace).await;
+        let response = handle_generic_neighbors(&gossip, endpoint.id(), route_namespace).await;
         return match response {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await

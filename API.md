@@ -289,7 +289,7 @@ always. `<path>` below is the part after that mount:
 | POST | `doc/<key>` | `{hash, size}` of a blob already uploaded | `{key, hash, size, author, timestamp}` |
 | POST | `doc/<key>/delete` | - | `{key, deleted}`; `deleted` is false if the key wasn't there. An error if the current entry was written by another chassis (only its author may delete it) |
 | GET/HEAD | `doc?prefix=&inline=&after=&before=&last=` | Query only. All optional: `prefix` filters keys; `after`/`before` are exclusive key bounds; `last=N` keeps the N highest keys; `inline=1` adds content | Array of `{key, hash, size, author, timestamp, content?}`, ascending by key, latest entry per key. `content` is the blob as text, present only with `inline=1` when the blob is UTF-8 and at most 8 MiB |
-| GET/HEAD | `neighbors` | - | `{namespace, neighbors: [endpoint id, ...]}`: current gossip neighbors for this document |
+| GET/HEAD | `neighbors` | - | `{namespace, endpoint_id, neighbors: [endpoint id, ...]}`: current gossip neighbors for this document; `endpoint_id` is the answering chassis's own |
 | GET/HEAD | `ticket` | - | `{name?, namespace, read_ticket, write_ticket?}`: this chassis's own tickets for the document |
 | GET/HEAD | `collection/<hash>` | - | `{hash, entries: [{name, hash}, ...]}` |
 | GET/HEAD | `blob/<hash>[/<name>]` | - | The raw bytes. With `<name>`, `Content-Type` follows its extension |
