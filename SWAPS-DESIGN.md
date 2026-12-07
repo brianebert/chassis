@@ -636,10 +636,18 @@ loaded the saved state and caught up on the blocks since.
   `served_networks` rereads it when its modification time changes, keeping
   the last good version if an edit doesn't parse, so access changes need
   no restart. `serve_rpc_request` finds the named network, checks its access
-  list and a per-client rate limit, checks once that the bitcoind reports
-  that chain, rebuilds each call from its method and params, refuses
-  anything outside eight read and broadcast methods, and forwards the rest
-  with that bitcoind's credentials. Version 1 (`chassis/bitcoin-rpc/1`, a
+  list, checks once that the bitcoind reports that chain, rebuilds each
+  call (`sanitize_rpc_request`) in the shape chassis's clients send
+  (`getblock` at verbosity 0 or 1, never 2; `getrawmempool` as ids;
+  extra params dropped; hashes and numbers type-checked), refuses anything
+  outside eight read and broadcast methods or more than
+  `RPC_SERVE_HEAVY_MAX` (10) block-sized calls a request, counts the
+  calls against a per-client limit (`RPC_SERVE_CALLS_PER_PEER_PER_MINUTE`,
+  6,000), and forwards the rest with that bitcoind's credentials. The
+  reply is read as a stream and refused once it passes `RPC_REPLY_MAX`
+  (64 MiB), before parsing (`post_capped`); a review found the earlier
+  check ran after the whole reply was parsed, and params passed through
+  unchanged, so one batch of decoded blocks could take gigabytes. Version 1 (`chassis/bitcoin-rpc/1`, a
   bare body) is still answered, as a request for the serving chassis's own
   network, so chassis built before version 2 keep working.
 

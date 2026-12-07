@@ -59,7 +59,16 @@ pub(crate) const RPC_SERVED_METHODS: &[&str] = &[
 const RPC_REQUEST_MAX: usize = 4 * 1024 * 1024;
 const RPC_REPLY_MAX: usize = 64 * 1024 * 1024;
 const RPC_SERVE_BATCH_MAX: usize = 100;
-const RPC_SERVE_PER_PEER_PER_MINUTE: u32 = 1200;
+/// Calls whose replies are large - `getblock`, and a verbose
+/// `getrawtransaction` - allowed in one request. Ten mainnet blocks are
+/// about 40 MB of hex, under RPC_REPLY_MAX.
+const RPC_SERVE_HEAVY_MAX: usize = 10;
+/// Outpoints one `gettxspendingprevout` may ask about.
+const RPC_SERVE_OUTPOINTS_MAX: usize = 100;
+/// Calls (not requests: a batch counts each of its calls) per client per
+/// minute. A first scan of a few thousand regtest blocks, or a mempool read,
+/// fits.
+const RPC_SERVE_CALLS_PER_PEER_PER_MINUTE: u32 = 6000;
 const RPC_SERVE_CONCURRENCY: usize = 4;
 
 static RPC_ENDPOINT: OnceLock<Endpoint> = OnceLock::new();
@@ -164,6 +173,38 @@ impl BitcoinRpc {
         }
         // bitcoind answers RPC errors with 500 and a JSON body; keep it.
         response.json().await.with_context(|| format!("bitcoind answered {status} with no JSON"))
+    }
+
+    /// `post` for a serving chassis: bitcoind's reply is read as a stream and
+    /// refused once it passes `max` bytes, before any of it is parsed. A
+    /// limit checked after parsing protected nothing: a batch of blocks was
+    /// already in memory, twice.
+    async fn post_capped(&self, body: serde_json::Value, max: usize) -> Result<serde_json::Value> {
+        let RpcTransport::Http { url, user, password, http } = &self.transport else {
+            anyhow::bail!("a serving chassis reaches its bitcoind over HTTP");
+        };
+        let mut response = http
+            .post(url)
+            .basic_auth(user, Some(password))
+            .json(&body)
+            .send()
+            .await
+            .context("reaching bitcoind")?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            anyhow::bail!("bitcoind refused this chassis's credentials");
+        }
+        if response.content_length().is_some_and(|length| length as usize > max) {
+            anyhow::bail!("the reply is over {} MiB; ask for fewer blocks at once", max / (1024 * 1024));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.context("reading bitcoind's reply")? {
+            if bytes.len() + chunk.len() > max {
+                anyhow::bail!("the reply is over {} MiB; ask for fewer blocks at once", max / (1024 * 1024));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).with_context(|| format!("bitcoind answered {status} with no JSON"))
     }
 
     fn result(reply: serde_json::Value) -> Result<serde_json::Value> {
@@ -620,41 +661,112 @@ pub(crate) fn describe_bitcoin_rpc_serving() -> Option<String> {
     Some(format!("bitcoind: served over iroh: {} (from {})", parts.join(", "), std::env::var(BITCOIN_RPC_SERVE_ENV).unwrap_or_default()))
 }
 
-/// A request reduced to allowed calls only, rebuilt from method and params
-/// so nothing else in it reaches bitcoind.
-pub(crate) fn sanitize_rpc_request(body: &serde_json::Value) -> Result<serde_json::Value> {
-    fn one(call: &serde_json::Value, id: usize) -> Result<serde_json::Value> {
+/// A request reduced to allowed calls only, each rebuilt from its method
+/// and params in exactly the shape this chassis's own clients send, so
+/// nothing else reaches bitcoind: `getblock` as raw hex or verbosity 1,
+/// never 2 (about ten times larger), `getrawmempool` as bare ids. Also returns
+/// how many calls it holds, for the rate limit.
+pub(crate) fn sanitize_rpc_request(body: &serde_json::Value) -> Result<(serde_json::Value, usize)> {
+    fn param(params: &[serde_json::Value], i: usize, method: &str) -> Result<serde_json::Value> {
+        params.get(i).cloned().with_context(|| format!("{method}: missing parameter {}", i + 1))
+    }
+    fn hex_param(params: &[serde_json::Value], i: usize, method: &str, len: Option<usize>) -> Result<serde_json::Value> {
+        let value = param(params, i, method)?;
+        let text = value.as_str().with_context(|| format!("{method}: parameter {} must be hex", i + 1))?;
+        if !text.bytes().all(|b| b.is_ascii_hexdigit()) || len.is_some_and(|len| text.len() != len) {
+            anyhow::bail!("{method}: parameter {} must be hex", i + 1);
+        }
+        Ok(value)
+    }
+    fn number_param(params: &[serde_json::Value], i: usize, method: &str) -> Result<serde_json::Value> {
+        let value = param(params, i, method)?;
+        value.as_u64().with_context(|| format!("{method}: parameter {} must be a whole number", i + 1))?;
+        Ok(value)
+    }
+    /// The call rebuilt, and whether its reply is large.
+    fn one(call: &serde_json::Value, id: usize) -> Result<(serde_json::Value, bool)> {
         let method = call.get("method").and_then(|m| m.as_str()).context("a call has no method")?;
         if !RPC_SERVED_METHODS.contains(&method) {
             anyhow::bail!("{method} isn't served");
         }
-        let params = call.get("params").cloned().unwrap_or_else(|| serde_json::json!([]));
-        if !params.is_array() {
-            anyhow::bail!("{method}: params must be a list");
-        }
+        let params = match call.get("params") {
+            None => Vec::new(),
+            Some(serde_json::Value::Array(params)) => params.clone(),
+            Some(_) => anyhow::bail!("{method}: params must be a list"),
+        };
+        let (params, heavy) = match method {
+            "getblockchaininfo" => (serde_json::json!([]), false),
+            "getblockhash" => (serde_json::json!([number_param(&params, 0, method)?]), false),
+            // Raw hex (0) for scans, or 1 (header fields and transaction ids)
+            // for the wallet's birthday search; never 2, which decodes every
+            // transaction and is about ten times the size.
+            "getblock" => {
+                let verbosity = if params.get(1).and_then(|v| v.as_u64()) == Some(1) { 1 } else { 0 };
+                (serde_json::json!([hex_param(&params, 0, method, Some(64))?, verbosity]), true)
+            }
+            "getrawtransaction" => {
+                let verbose = matches!(params.get(1), Some(serde_json::Value::Bool(true)))
+                    || params.get(1).and_then(|v| v.as_u64()).is_some_and(|v| v > 0);
+                (serde_json::json!([hex_param(&params, 0, method, Some(64))?, verbose]), verbose)
+            }
+            "getrawmempool" => (serde_json::json!([false]), false),
+            "gettxspendingprevout" => {
+                let outpoints = param(&params, 0, method)?;
+                let outpoints = outpoints.as_array().context("gettxspendingprevout: parameter 1 must be a list")?;
+                if outpoints.is_empty() || outpoints.len() > RPC_SERVE_OUTPOINTS_MAX {
+                    anyhow::bail!("gettxspendingprevout: 1 to {RPC_SERVE_OUTPOINTS_MAX} outpoints");
+                }
+                let rebuilt = outpoints
+                    .iter()
+                    .map(|o| {
+                        let txid = o.get("txid").and_then(|t| t.as_str()).filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()));
+                        let vout = o.get("vout").and_then(|v| v.as_u64());
+                        match (txid, vout) {
+                            (Some(txid), Some(vout)) => Ok(serde_json::json!({ "txid": txid, "vout": vout })),
+                            _ => anyhow::bail!("gettxspendingprevout: each outpoint needs a txid and a vout"),
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (serde_json::json!([rebuilt]), false)
+            }
+            "estimatesmartfee" => (serde_json::json!([number_param(&params, 0, method)?]), false),
+            "sendrawtransaction" => (serde_json::json!([hex_param(&params, 0, method, None)?]), false),
+            _ => anyhow::bail!("{method} isn't served"),
+        };
         let id = call.get("id").cloned().unwrap_or_else(|| id.into());
-        Ok(serde_json::json!({ "jsonrpc": "1.0", "id": id, "method": method, "params": params }))
+        Ok((serde_json::json!({ "jsonrpc": "1.0", "id": id, "method": method, "params": params }), heavy))
     }
-    match body {
+    let calls: Vec<(serde_json::Value, bool)> = match body {
         serde_json::Value::Array(calls) => {
             if calls.is_empty() || calls.len() > RPC_SERVE_BATCH_MAX {
                 anyhow::bail!("a batch holds 1 to {RPC_SERVE_BATCH_MAX} calls");
             }
-            Ok(serde_json::Value::Array(calls.iter().enumerate().map(|(i, c)| one(c, i)).collect::<Result<_>>()?))
+            calls.iter().enumerate().map(|(i, c)| one(c, i)).collect::<Result<_>>()?
         }
-        serde_json::Value::Object(_) => one(body, 0),
+        serde_json::Value::Object(_) => vec![one(body, 0)?],
         _ => anyhow::bail!("not a JSON-RPC request"),
+    };
+    if calls.iter().filter(|(_, heavy)| *heavy).count() > RPC_SERVE_HEAVY_MAX {
+        anyhow::bail!("at most {RPC_SERVE_HEAVY_MAX} blocks or verbose transactions in one request");
     }
+    let count = calls.len();
+    let rebuilt = if body.is_array() {
+        serde_json::Value::Array(calls.into_iter().map(|(call, _)| call).collect())
+    } else {
+        calls.into_iter().next().map(|(call, _)| call).expect("one call")
+    };
+    Ok((rebuilt, count))
 }
 
-fn rate_limited(peer: EndpointId) -> bool {
+/// Counts `calls` against the client's per-minute allowance.
+fn rate_limited(peer: EndpointId, calls: usize) -> bool {
     static WINDOWS: OnceLock<std::sync::Mutex<HashMap<EndpointId, (Instant, u32)>>> = OnceLock::new();
     let mut windows = WINDOWS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     windows.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
     let (_, count) = windows.entry(peer).or_insert((now, 0));
-    *count += 1;
-    *count > RPC_SERVE_PER_PEER_PER_MINUTE
+    *count = count.saturating_add(calls as u32);
+    *count > RPC_SERVE_CALLS_PER_PEER_PER_MINUTE
 }
 
 async fn serve_rpc_request(peer: EndpointId, bytes: &[u8], v1: bool) -> Result<serde_json::Value> {
@@ -669,10 +781,10 @@ async fn serve_rpc_request(peer: EndpointId, bytes: &[u8], v1: bool) -> Result<s
     if !served.access.allows(&peer) {
         anyhow::bail!("this chassis doesn't serve bitcoin {network} to you");
     }
-    if rate_limited(peer) {
-        anyhow::bail!("too many requests; try again in a minute");
+    let (request, calls) = sanitize_rpc_request(envelope.get("request").context("the request has no JSON-RPC body")?)?;
+    if rate_limited(peer, calls) {
+        anyhow::bail!("too many calls; try again in a minute");
     }
-    let request = sanitize_rpc_request(envelope.get("request").context("the request has no JSON-RPC body")?)?;
     let rpc = &served.rpc;
     // Catches a URL pointing at the wrong daemon; retried until it passes.
     served
@@ -687,11 +799,7 @@ async fn serve_rpc_request(peer: EndpointId, bytes: &[u8], v1: bool) -> Result<s
         .await?;
     static SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
     let _slot = SLOTS.get_or_init(|| tokio::sync::Semaphore::new(RPC_SERVE_CONCURRENCY)).acquire().await?;
-    let reply = rpc.post(request).await?;
-    if serde_json::to_vec(&reply)?.len() > RPC_REPLY_MAX {
-        anyhow::bail!("the reply is over {} MiB; ask for fewer blocks at once", RPC_REPLY_MAX / (1024 * 1024));
-    }
-    Ok(reply)
+    rpc.post_capped(request, RPC_REPLY_MAX).await
 }
 
 /// `v1`: the connection came in on BITCOIN_RPC_V1_ALPN.
@@ -728,8 +836,9 @@ mod rpc_serve_tests {
 
     #[test]
     fn only_served_methods_pass() {
-        let ok = sanitize_rpc_request(&serde_json::json!({ "method": "getblockhash", "params": [1], "id": 7, "extra": "dropped" })).unwrap();
+        let (ok, calls) = sanitize_rpc_request(&serde_json::json!({ "method": "getblockhash", "params": [1], "id": 7, "extra": "dropped" })).unwrap();
         assert_eq!(ok, serde_json::json!({ "jsonrpc": "1.0", "id": 7, "method": "getblockhash", "params": [1] }));
+        assert_eq!(calls, 1);
         for method in ["stop", "generatetoaddress", "dumpprivkey", "sendtoaddress", "walletpassphrase", "importdescriptors"] {
             assert!(sanitize_rpc_request(&serde_json::json!({ "method": method, "params": [] })).is_err(), "{method} must be refused");
         }
@@ -738,6 +847,84 @@ mod rpc_serve_tests {
         assert!(sanitize_rpc_request(&serde_json::json!([])).is_err());
         assert!(sanitize_rpc_request(&serde_json::json!({ "method": "getblock", "params": "x" })).is_err());
         assert!(sanitize_rpc_request(&serde_json::json!("getblock")).is_err());
+    }
+
+    #[test]
+    fn served_params_are_rebuilt_and_bounded() {
+        let hash = "00".repeat(32);
+        let rebuilt = |call: serde_json::Value| sanitize_rpc_request(&call).map(|(r, _)| r["params"].clone());
+        // Blocks only as raw hex, whatever verbosity is asked for.
+        assert_eq!(rebuilt(serde_json::json!({ "method": "getblock", "params": [hash, 2] })).unwrap(), serde_json::json!([hash, 0]));
+        assert_eq!(rebuilt(serde_json::json!({ "method": "getblock", "params": [hash, true] })).unwrap(), serde_json::json!([hash, 0]));
+        // Verbosity 1 is what the birthday search reads median times from.
+        assert_eq!(rebuilt(serde_json::json!({ "method": "getblock", "params": [hash, 1] })).unwrap(), serde_json::json!([hash, 1]));
+        // Extra parameters are dropped; the mempool only as ids.
+        assert_eq!(rebuilt(serde_json::json!({ "method": "getrawmempool", "params": [true, true] })).unwrap(), serde_json::json!([false]));
+        assert_eq!(rebuilt(serde_json::json!({ "method": "getrawtransaction", "params": [hash, 2, "x"] })).unwrap(), serde_json::json!([hash, true]));
+        assert_eq!(rebuilt(serde_json::json!({ "method": "getrawtransaction", "params": [hash, false] })).unwrap(), serde_json::json!([hash, false]));
+        assert_eq!(rebuilt(serde_json::json!({ "method": "sendrawtransaction", "params": ["0200", 0.5] })).unwrap(), serde_json::json!(["0200"]));
+        // Wrong shapes are refused, not passed through.
+        assert!(rebuilt(serde_json::json!({ "method": "getblock", "params": ["not hex"] })).is_err());
+        assert!(rebuilt(serde_json::json!({ "method": "getblockhash", "params": ["1"] })).is_err());
+        assert!(rebuilt(serde_json::json!({ "method": "gettxspendingprevout", "params": [[{ "txid": hash }]] })).is_err());
+        assert_eq!(
+            rebuilt(serde_json::json!({ "method": "gettxspendingprevout", "params": [[{ "txid": hash, "vout": 1, "x": 2 }]] })).unwrap(),
+            serde_json::json!([[{ "txid": hash, "vout": 1 }]])
+        );
+        // At most RPC_SERVE_HEAVY_MAX blocks or verbose transactions a request;
+        // cheap calls up to the batch limit, each counted.
+        let blocks = |n: usize| serde_json::Value::Array((0..n).map(|_| serde_json::json!({ "method": "getblock", "params": [hash] })).collect());
+        assert!(sanitize_rpc_request(&blocks(RPC_SERVE_HEAVY_MAX)).is_ok());
+        assert!(sanitize_rpc_request(&blocks(RPC_SERVE_HEAVY_MAX + 1)).is_err());
+        let hashes = serde_json::Value::Array((0..RPC_SERVE_BATCH_MAX).map(|h| serde_json::json!({ "method": "getblockhash", "params": [h] })).collect());
+        assert_eq!(sanitize_rpc_request(&hashes).unwrap().1, RPC_SERVE_BATCH_MAX);
+    }
+
+    /// A bitcoind stand-in that answers every request with `body`, either
+    /// with a Content-Length or chunked (no length up front).
+    async fn oversized_bitcoind(body: Vec<u8>, chunked: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            if chunked {
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n").await;
+                for piece in body.chunks(64 * 1024) {
+                    if socket.write_all(format!("{:x}\r\n", piece.len()).as_bytes()).await.is_err() { return; }
+                    if socket.write_all(piece).await.is_err() { return; }
+                    if socket.write_all(b"\r\n").await.is_err() { return; }
+                }
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+            } else {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn serving_reply_cap_stops_reading() {
+        let big = format!("{{\"result\":\"{}\",\"error\":null,\"id\":0}}", "ab".repeat(1024 * 1024)).into_bytes();
+        for chunked in [false, true] {
+            let rpc = BitcoinRpc::http_for_test(&oversized_bitcoind(big.clone(), chunked).await, "u", "p");
+            let error = rpc.post_capped(serde_json::json!({ "method": "getblockchaininfo" }), 1024 * 1024).await.unwrap_err();
+            assert!(format!("{error:#}").contains("over 1 MiB"), "chunked={chunked}: {error:#}");
+        }
+        // Under the cap it parses.
+        let rpc = BitcoinRpc::http_for_test(&oversized_bitcoind(br#"{"result":1,"error":null,"id":0}"#.to_vec(), true).await, "u", "p");
+        assert_eq!(rpc.post_capped(serde_json::json!({}), 1024).await.unwrap()["result"], 1);
+    }
+
+    #[test]
+    fn rate_limit_counts_calls() {
+        let peer = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        assert!(!rate_limited(peer, RPC_SERVE_CALLS_PER_PEER_PER_MINUTE as usize));
+        assert!(rate_limited(peer, 1));
     }
 
     #[test]

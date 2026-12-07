@@ -105,8 +105,15 @@ Read this first. Several things that look like holes are deliberate.
      wallet's addresses.
    - **`any` on a serving chassis means anyone on the network.** Only
      read and broadcast calls are forwarded (`RPC_SERVED_METHODS`), so
-     the risk is load, bounded by 1,200 requests a minute per client and
-     4 at a time in all (`src/bitcoin_rpc.rs`).
+     the risk is load, bounded in `serve_rpc_request`
+     (`src/bitcoin_rpc.rs`): 6,000 calls a minute per client, 4 requests
+     at a time, at most 10 block-sized calls a request, params rebuilt to
+     fixed shapes (`sanitize_rpc_request`: no fully decoded blocks), and
+     a 64 MiB reply cap applied while bitcoind's reply streams in
+     (`post_capped`). Before this the cap was checked only after the whole
+     reply had been read and parsed, and params passed through as sent, so
+     one request could make the serving chassis hold gigabytes (found in
+     review, 2026-12-07).
 
 ## Done
 

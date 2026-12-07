@@ -117,8 +117,12 @@ its own network.
   `sendrawtransaction`, rebuilt
   from each call's method and params. Anything else (wallet calls, `stop`,
   `generatetoaddress`) refuses the whole request.
-- **Limits:** 1,200 requests a minute per client, 4 at a time in all, 100
-  calls per batch, 4 MiB per request and 64 MiB per reply.
+- **Limits:** 6,000 calls a minute per client (each call in a batch
+  counts), 4 requests at a time in all, 100 calls per batch of which at
+  most 10 return blocks or verbose transactions, 4 MiB per request, and
+  64 MiB per reply, enforced while bitcoind's reply is still being read.
+  Each call is rebuilt in the shape chassis's own clients send: blocks
+  only as raw hex or with transaction ids, never fully decoded.
 - **`any` means anyone who can reach the serving chassis.** On the public
   network that is anyone running chassis. The calls only read the chain
   or broadcast a transaction, so the risk is load, not theft; list
