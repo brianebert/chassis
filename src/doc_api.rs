@@ -336,6 +336,8 @@ pub(crate) async fn handle_generic_doc_delete(
 #[derive(Serialize)]
 pub(crate) struct NeighborsResponse {
     pub(crate) namespace: String,
+    /// The chassis answering: whose neighbors these are.
+    pub(crate) endpoint_id: String,
     pub(crate) neighbors: Vec<String>,
 }
 
@@ -379,7 +381,7 @@ pub(crate) async fn current_gossip_neighbors(
     Ok(topic.neighbors().collect())
 }
 
-pub(crate) async fn handle_generic_neighbors(gossip: &Gossip, namespace_text: &str) -> Result<Vec<u8>> {
+pub(crate) async fn handle_generic_neighbors(gossip: &Gossip, endpoint_id: EndpointId, namespace_text: &str) -> Result<Vec<u8>> {
     let namespace =
         iroh_docs::NamespaceId::from_str(namespace_text).bad_request("parsing document namespace")?;
     let neighbors = current_gossip_neighbors(gossip, namespace)
@@ -389,6 +391,7 @@ pub(crate) async fn handle_generic_neighbors(gossip: &Gossip, namespace_text: &s
         .collect();
     serde_json::to_vec_pretty(&NeighborsResponse {
         namespace: namespace.to_string(),
+        endpoint_id: endpoint_id.to_string(),
         neighbors,
     })
     .context("encoding neighbors response")
