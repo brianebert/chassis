@@ -134,13 +134,17 @@ async function networkPicker() {
   try { n = await api('network'); } catch (e) { return; }
   const select = el('select', { 'aria-label': 'Network' },
     ...n.choices.map((c) => {
-      const option = el('option', { value: c.name }, c.test_money ? 'Testnet (test money)' : 'Mainnet (real money)');
+      const option = el('option', { value: c.name }, c.label + (c.test_money ? ' (test money)' : ' (real money)'));
       if (c.name === n.network) option.selected = true;
       return option;
     }));
   const pending = n.saved && n.saved !== n.network
     ? el('p', { class: 'muted' }, 'Saved: ' + n.saved + ' from the next start. Restart chassis to switch now.')
     : '';
+  if (!n.choices.some((c) => c.name === n.network)) {
+    // Set by the job (signet, say), not one of the picker's choices.
+    select.prepend(el('option', { value: n.network, selected: '' }, n.network));
+  }
   select.addEventListener('change', () => {
     const choice = n.choices.find((c) => c.name === select.value);
     if (choice.name === n.network && !pending) return;
@@ -171,21 +175,25 @@ function confirmSwitch(n, choice, cancel) {
     }
     networkPicker();
     walletHome();
-  } }, real ? 'Switch to mainnet' : 'Switch to testnet');
+  } }, 'Switch to ' + choice.label);
   const back = el('button', { onclick: () => { cancel(); walletHome(); } }, 'Cancel');
-  const bitcoinLine = choice.bitcoin
-    ? 'Bitcoin moves to ' + choice.bitcoin + ' too, with its own addresses and balance.'
-    : 'Bitcoin stays off on ' + choice.label + '.';
+  const stellarChanges = choice.stellar_key !== n.stellar_key;
+  const regtestNote = choice.bitcoin === 'regtest'
+    ? ' Regtest is a private test chain: it works only if this chassis\'s bitcoind, or the chassis serving one, offers regtest to it.'
+    : '';
   show(el('div', { class: 'card' },
     el('p', {}, el('strong', {}, 'Switch this chassis to ' + choice.label + '?')),
     real ? el('p', { class: 'bad' }, 'Mainnet uses real money. This is a hot wallet: keep only spending money in it, and savings in a hardware or other hardened wallet.') : '',
     el('ul', {},
-      el('li', {}, real
-        ? 'Your Stellar address stays the same, but on mainnet it isn\'t opened until it receives at least 2 XLM from another wallet or an exchange.'
+      el('li', {}, !stellarChanges
+        ? 'Stellar stays on ' + choice.stellar_label + ', with the same address and balances.'
+        : real
+        ? 'Your Stellar address stays the same, but on mainnet it isn\'t open until someone sends it at least 2 XLM with a Create Account payment (another chassis\'s Send XLM does this).'
         : 'Your Stellar address stays the same, with its testnet balances.'),
-      el('li', {}, bitcoinLine),
+      el('li', {}, 'Bitcoin moves to ' + choice.bitcoin + ', with its own addresses and balance.' + regtestNote),
       el('li', {}, 'Swaps on the other network pause until you switch back. Nothing is lost.'),
-      el('li', {}, 'Apps on this chassis pay on ' + choice.label + ' after they reload. Payments waiting for approval are dropped.'),
+      stellarChanges ? el('li', {}, 'Apps on this chassis pay on ' + choice.stellar_label + ' after they reload. Payments waiting for approval are dropped.')
+        : el('li', {}, 'Payments waiting for approval are dropped.'),
       el('li', {}, n.can_restart ? 'Chassis restarts to switch, which takes a few seconds.' : 'Chassis has to be restarted to switch.')),
     choice.bitcoin_note ? el('p', { class: 'muted' }, choice.bitcoin_note) : '',
     real ? el('label', {}, checked, ' I understand this wallet will hold real money.') : '',
@@ -266,7 +274,10 @@ function stellarCard(s) {
   const balance = s.horizon_error
     ? el('span', {}, el('span', { class: 'bad' }, 'Could not reach ' + s.network_label + ': ' + s.horizon_error + ' '),
         el('button', { onclick: walletHome }, 'Retry'))
-    : !s.funded ? (s.test_money ? 'not funded yet' : 'not opened yet: send at least 2 XLM to this address from another wallet or an exchange')
+    : !s.funded ? (s.test_money ? 'not funded yet' : el('span', {}, 'not opened yet. ', el('span', { class: 'muted' },
+        'A Stellar account is opened by whoever first sends it XLM, with a Create Account payment of at least 2 XLM. ' +
+        'Many wallets do that on their own for a new address; some exchanges can\'t send to one. ' +
+        'Another chassis can open it with Send XLM on its wallet page.')))
     : s.xlm_balance + ' XLM' + (trusted ? ', ' + s.usdc_balance + ' USDC' : '');
   const copy = el('button', { onclick: async () => {
     try { await navigator.clipboard.writeText(s.account_id); copy.textContent = 'Copied'; }
@@ -292,7 +303,44 @@ function stellarCard(s) {
       status.textContent = 'Asking Friendbot for test XLM...';
       try { await api('fund'); walletHome(); } catch (e) { fail(status, e); }
     } }, 'Get test XLM'),
+    s.funded ? sendXlm(s) : '',
     status);
+}
+
+// Sends XLM. To an address with no account yet, chassis opens it with
+// Create Account instead (a plain payment would fail), which takes at
+// least 1 XLM, or 2 for an account that will hold USDC.
+function sendXlm(s) {
+  const field = 'width:100%;box-sizing:border-box;padding:6px;font:inherit;margin-top:0.5rem';
+  const to = el('input', { type: 'text', autocomplete: 'off', placeholder: 'Send to (a Stellar address, G...)', style: field });
+  const amount = el('input', { type: 'number', min: '0.0000001', step: 'any', placeholder: 'Amount in XLM', style: field });
+  const memo = el('input', { type: 'text', autocomplete: 'off', maxlength: '28', placeholder: 'Memo (optional; exchanges often need one)', style: field });
+  const status = el('p', { class: 'muted status-line' });
+  let armed = false;
+  const send = el('button', { onclick: async () => {
+    const xlm = Number(amount.value);
+    if (!to.value.trim() || !(xlm > 0)) { status.textContent = 'Enter an address and an amount of XLM.'; return; }
+    // Two clicks, so one stray click can't send.
+    if (!armed) {
+      armed = true;
+      send.textContent = 'Confirm: send ' + xlm + ' XLM' + (s.test_money ? '' : ' (real money)');
+      return;
+    }
+    send.disabled = true;
+    status.textContent = 'Sending...';
+    try {
+      const r = await api('send', { destination: to.value.trim(), xlm, memo: memo.value, real_money: !s.test_money });
+      to.value = amount.value = memo.value = '';
+      status.textContent = (r.opened ? 'Opened that account with ' : 'Sent ') + xlm + ' XLM. Transaction ' + r.hash;
+      setTimeout(walletHome, 3000);
+    } catch (e) { fail(status, e); }
+    armed = false; send.disabled = false; send.textContent = 'Send XLM';
+  } }, 'Send XLM');
+  [to, amount, memo].forEach((input) => input.addEventListener('input', () => { armed = false; send.textContent = 'Send XLM'; }));
+  return el('details', { style: 'margin-top:0.75rem' },
+    el('summary', {}, 'Send XLM'),
+    el('p', { class: 'muted' }, 'To a new address, this opens its account (at least 1 XLM; 2 if it will hold USDC).'),
+    to, amount, memo, el('p', {}, send), status);
 }
 
 function appsCard(s) {
@@ -560,8 +608,9 @@ async function loadSwaps(card, parts, quiet) {
   card.replaceChildren(...nodes);
 }
 
-// Bitcoin from the same recovery words (BIP-86 Taproot), on a test network.
-// Loaded on its own so a slow Esplora server doesn't hold up the page.
+// Bitcoin from the same recovery words (BIP-86 Taproot), read from a
+// bitcoind (this chassis's own, or one another chassis serves). Loaded on
+// its own so a slow bitcoind doesn't hold up the page.
 function sats(n) { return Number(n).toLocaleString() + ' sats'; }
 function bitcoinCard() {
   const card = el('div', { class: 'card' }, el('p', {}, el('strong', {}, 'Bitcoin')), el('p', { class: 'muted' }, 'Looking up bitcoin...'));
@@ -583,12 +632,14 @@ async function loadBitcoinNow(card) {
     fail(where, e);
     return card.replaceChildren(el('p', {}, el('strong', {}, 'Bitcoin')), where, el('button', { onclick: () => loadBitcoin(card) }, 'Retry'));
   }
+  if (b.needs_birthday) return card.replaceChildren(...birthdayForm(b, card));
   if (b.scanning) {
     // Not a .status-line: the card keeps refreshing while it reads.
     const { height, tip } = b.scanning;
     return card.replaceChildren(
       el('p', {}, el('strong', {}, 'Bitcoin'), ' ', el('span', { class: 'muted' }, b.test_money ? b.network + ' - test coins only' : 'mainnet - real bitcoin')),
-      el('p', { class: 'muted' }, 'Reading the ' + b.network + ' chain for this wallet' + (tip ? ': block ' + height.toLocaleString() + ' of ' + tip.toLocaleString() : '') + '. This carries on with the page closed.'));
+      b.problem ? el('p', { class: 'bad' }, b.problem)
+        : el('p', { class: 'muted' }, 'Reading the ' + b.network + ' chain for this wallet' + (tip ? ': block ' + height.toLocaleString() + ' of ' + tip.toLocaleString() : '') + '. This carries on with the page closed.'));
   }
   const status = el('p', { class: 'muted status-line' });
   const copy = el('button', { onclick: async () => {
@@ -624,9 +675,36 @@ async function loadBitcoinNow(card) {
     el('p', { class: 'muted' }, 'Receive address'), el('p', { class: 'mono address' }, b.address), copy,
     el('p', { class: 'muted' }, 'Balance'),
     el('p', {}, sats(b.confirmed_sats) + (b.pending_sats ? ' (+' + sats(b.pending_sats) + ' unconfirmed)' : '')),
+    b.problem ? el('p', { class: 'bad' }, 'Not up to date: ' + b.problem) : '',
     recent,
     b.spendable_sats > 0 ? el('div', {}, to, amount, send) : '',
     status);
+}
+
+// A wallet with no recorded birthday (made before chassis kept one) reads
+// the chain from the date its owner gives, instead of from the first block,
+// which on mainnet would take weeks.
+function birthdayForm(b, card) {
+  const day = (unix) => new Date(unix * 1000).toISOString().slice(0, 10);
+  const date = el('input', { type: 'date', max: day(Date.now() / 1000) });
+  if (b.suggested_birthday) date.value = day(b.suggested_birthday);
+  const status = el('p', { class: 'muted' });
+  const start = el('button', { class: 'primary', onclick: async () => {
+    if (!date.value) { status.textContent = 'Pick a date.'; return; }
+    start.disabled = true;
+    try {
+      await api('bitcoin/birthday', { since: Math.floor(Date.parse(date.value + 'T00:00:00Z') / 1000) });
+      date.value = '';
+      loadBitcoin(card);
+    } catch (e) { start.disabled = false; fail(status, e); }
+  } }, 'Read the chain from then');
+  return [
+    el('p', {}, el('strong', {}, 'Bitcoin'), ' ', el('span', { class: 'muted' }, b.test_money ? b.network + ' - test coins only' : 'mainnet - real bitcoin')),
+    el('p', {}, 'When did this wallet first receive bitcoin?'),
+    el('p', { class: 'muted' }, 'The wallet reads the ' + b.network + ' chain from that date to find its coins. Too late a date misses coins received before it' +
+      (b.suggested_birthday ? '; the date shown is when this wallet was made on this chassis, which is right unless you restored older words.' : '.')),
+    el('label', {}, date), start, status,
+  ];
 }
 
 async function approvePage() {

@@ -15,7 +15,8 @@ security-audited**:
   requests and quotes;
 - through `e065a0c` (2026-12-07): mainnet, serving several bitcoin
   networks each with its own access list, wallet birthday scans, the
-  default remote bitcoind peer and its Esplora fallback (Trust model #5),
+  default remote bitcoind peer (Trust model #5; its Esplora fallback was
+  removed after v15),
   paid publishing and the root switch (switched on in v14: Open #9),
   and the installer's `--apply-env`, `--data-dir` and launchd restart
   changes.
@@ -95,10 +96,12 @@ Read this first. Several things that look like holes are deliberate.
    - **What the peer can do.** Withhold or invent blocks and mempool
      transactions: a wrong balance, or a swap that doesn't see a redeem
      or refund in time. A chassis that needs better uses its own bitcoind.
-   - **The Esplora fallback.** When the peer doesn't answer within 8 s,
-     the wallet (not swaps) uses the network's public Esplora server
-     (`bitcoin_backend`, `src/bitcoin_wallet.rs`), which then learns the
-     wallet's addresses.
+   - **No public-server fallback.** Until v15, a peer that didn't
+     answer within 8 s sent the wallet to the network's public Esplora
+     server, which then learned the wallet's addresses. Now the wallet
+     waits for the peer (`bitcoin_backend`, `src/bitcoin_wallet.rs`), so
+     no third party learns them; the cost is that bitcoin stops while
+     the peer is away.
    - **`any` on a serving chassis means anyone on the network.** Only
      read and broadcast calls are forwarded (`RPC_SERVED_METHODS`), so
      the risk is load, bounded in `serve_rpc_request`

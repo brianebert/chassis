@@ -11,27 +11,29 @@ use super::*;
 // (Sparrow, for one) shows the same addresses from the same words and
 // passphrase, so the recovery words still cover everything.
 //
-// BDK keeps the wallet. It sees the chain through an Esplora server
-// (Blockstream's or mempool.space's), or through a bitcoind of your own
-// when BOTTOM_UP_BITCOIN_RPC_URL is set (src/bitcoin_rpc.rs) - the only way
-// to reach regtest. Either way nothing runs in the background and a
-// sleeping Mac misses nothing: every look is a fresh query. An Esplora
-// server learns this wallet's addresses; BOTTOM_UP_BITCOIN_ESPLORA_URL
-// points it at your own.
+// BDK keeps the wallet. It sees the chain only through a bitcoind
+// (src/bitcoin_rpc.rs): another chassis serving one over iroh
+// (BOTTOM_UP_BITCOIN_RPC_PEER), or your own (BOTTOM_UP_BITCOIN_RPC_URL). It
+// reads whole blocks and finds its own transactions in them, so the
+// bitcoind learns nothing about which addresses are this wallet's. There
+// is deliberately no fallback to a public Esplora server: one wallet file
+// built from two sources can't be continued (a scan's blocks no longer
+// connect to the tip an Esplora sync added), and a busy or away bitcoind
+// is better waited for than worked around.
 //
 // The wallet held in memory has only public keys. Signing derives the
 // private keys from the seed for that one transaction and drops them.
 //
-// BOTTOM_UP_BITCOIN_NETWORK picks mainnet, signet, testnet4 or regtest. It
-// must match the Stellar network (src/stellar_network.rs): mainnet with
-// mainnet, a test network with testnet. Left unset, it follows Stellar:
-// mainnet on a mainnet chassis, testnet4 otherwise.
+// The network: the wallet page's saved choice (mainnet, testnet4 or
+// regtest; src/stellar_network.rs), else BOTTOM_UP_BITCOIN_NETWORK
+// (mainnet, signet, testnet4 or regtest), which must match the Stellar
+// network: mainnet with mainnet, a test network with testnet. Left unset,
+// it follows Stellar: mainnet on a mainnet chassis, testnet4 otherwise.
 
 use std::str::FromStr;
 
-use bdk_esplora::{esplora_client, EsploraAsyncExt};
 use bdk_wallet::{
-    bitcoin::{bip32::Xpriv, secp256k1::Secp256k1, Address, Amount, BlockHash, FeeRate, Network, ScriptBuf, Transaction, Txid},
+    bitcoin::{bip32::Xpriv, secp256k1::Secp256k1, Address, Amount, BlockHash, FeeRate, Network, ScriptBuf, Transaction},
     descriptor::IntoWalletDescriptor,
     miniscript::descriptor::KeyMapWrapper,
     chain::Merge,
@@ -39,12 +41,6 @@ use bdk_wallet::{
 };
 
 pub(crate) const BITCOIN_NETWORK_ENV: &str = "BOTTOM_UP_BITCOIN_NETWORK";
-pub(crate) const BITCOIN_ESPLORA_URL_ENV: &str = "BOTTOM_UP_BITCOIN_ESPLORA_URL";
-// Addresses past the last used one to check before deciding none further on
-// were ever used (BIP-44's gap limit is 20; this wallet only ever hands out
-// the next unused one, so a small gap is enough and far fewer queries).
-const BITCOIN_STOP_GAP: usize = 10;
-const BITCOIN_PARALLEL_REQUESTS: usize = 4;
 // Confirmation target for the fee estimate, in blocks.
 const BITCOIN_FEE_TARGET_BLOCKS: u16 = 6;
 const BITCOIN_RECENT_TXS: usize = 10;
@@ -55,8 +51,6 @@ const BITCOIN_FALLBACK_FEE_RATE: f64 = 2.0;
 pub(crate) struct BitcoinNetwork {
     pub(crate) network: Network,
     pub(crate) name: &'static str,
-    /// Empty: no public Esplora server, so a bitcoind is required.
-    esplora: &'static str,
     /// bitcoind's name for the chain (getblockchaininfo), to catch a URL
     /// pointing at the wrong daemon.
     pub(crate) rpc_chain: &'static str,
@@ -72,7 +66,6 @@ pub(crate) struct BitcoinNetwork {
 const MAINNET: BitcoinNetwork = BitcoinNetwork {
     network: Network::Bitcoin,
     name: "mainnet",
-    esplora: "https://blockstream.info/api",
     rpc_chain: "main",
     explorer_tx: "https://mempool.space/tx/",
     faucet: "",
@@ -83,9 +76,6 @@ const MAINNET: BitcoinNetwork = BitcoinNetwork {
 const SIGNET: BitcoinNetwork = BitcoinNetwork {
     network: Network::Signet,
     name: "signet",
-    // Blockstream's, not mempool.space's: mempool.space was seen stalling
-    // every request from this client for minutes after one full scan.
-    esplora: "https://blockstream.info/signet/api",
     rpc_chain: "signet",
     explorer_tx: "https://blockstream.info/signet/tx/",
     faucet: "https://bitcoinsignetfaucet.com/",
@@ -95,7 +85,6 @@ const SIGNET: BitcoinNetwork = BitcoinNetwork {
 const TESTNET4: BitcoinNetwork = BitcoinNetwork {
     network: Network::Testnet4,
     name: "testnet4",
-    esplora: "https://mempool.space/testnet4/api",
     rpc_chain: "testnet4",
     explorer_tx: "https://mempool.space/testnet4/tx/",
     faucet: "https://mempool.space/testnet4/faucet",
@@ -105,7 +94,6 @@ const TESTNET4: BitcoinNetwork = BitcoinNetwork {
 const REGTEST: BitcoinNetwork = BitcoinNetwork {
     network: Network::Regtest,
     name: "regtest",
-    esplora: "",
     rpc_chain: "regtest",
     explorer_tx: "",
     faucet: "",
@@ -120,13 +108,9 @@ pub(crate) fn bitcoin_network_named(name: &str) -> Option<BitcoinNetwork> {
 }
 
 pub(crate) fn bitcoin_network() -> Result<BitcoinNetwork> {
-    bitcoin_network_for(std::env::var(BITCOIN_NETWORK_ENV).ok().as_deref(), stellar())
-}
-
-/// The bitcoin network this chassis would use on `stellar`, for the wallet
-/// page's network picker.
-pub(crate) fn bitcoin_network_for_stellar(stellar: &StellarNetworkConfig) -> Result<BitcoinNetwork> {
-    bitcoin_network_for(std::env::var(BITCOIN_NETWORK_ENV).ok().as_deref(), stellar)
+    let picked = saved_bitcoin_network();
+    let value = picked.map(str::to_string).or_else(|| std::env::var(BITCOIN_NETWORK_ENV).ok());
+    bitcoin_network_for(value.as_deref(), stellar())
 }
 
 /// A job that names its own bitcoind keeps it on either network, and
@@ -158,12 +142,6 @@ fn bitcoin_network_for(value: Option<&str>, stellar: &StellarNetworkConfig) -> R
     Ok(net)
 }
 
-fn esplora_url(net: &BitcoinNetwork) -> String {
-    std::env::var(BITCOIN_ESPLORA_URL_ENV)
-        .ok()
-        .filter(|url| !url.trim().is_empty())
-        .unwrap_or_else(|| net.esplora.to_string())
-}
 
 /// Blocks fetched and applied at a time when scanning with bitcoind.
 const RPC_SYNC_CHUNK: u32 = 100;
@@ -195,6 +173,66 @@ pub(crate) fn save_wallet_birthday(config: &WalletConfig, unix: Option<u64>) -> 
 fn wallet_birthday() -> Option<u64> {
     let config = wallet_config()?;
     std::fs::read_to_string(config.dir.join(BITCOIN_BIRTHDAY_FILE)).ok()?.trim().parse().ok()
+}
+
+/// The first block's time: no wallet is older.
+const BITCOIN_GENESIS_TIME: u64 = 1_231_006_505;
+
+/// When this chassis's wallet file was made: the wallet page offers it as
+/// the birthday of a wallet that has none (wallets made before birthdays
+/// were recorded). Right for words made here; for restored words, the
+/// owner corrects it.
+fn wallet_created_at(config: &WalletConfig) -> Option<u64> {
+    let metadata = std::fs::metadata(config.dir.join(WALLET_SEALED_FILE)).ok()?;
+    let at = metadata.created().or_else(|_| metadata.modified()).ok()?;
+    Some(at.duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+/// Sets the birthday of a wallet that has none, from the wallet page, so
+/// its first scan can start. Refused once a scan has started from block 1
+/// or from an earlier birthday (it would skip blocks already read).
+pub(crate) async fn set_bitcoin_birthday(config: &WalletConfig, since: u64) -> Result<serde_json::Value> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    if !(BITCOIN_GENESIS_TIME..=now).contains(&since) {
+        anyhow::bail!("pick a date between January 2009 and today");
+    }
+    let net = bitcoin_network()?;
+    let state = bitcoin_state().lock().await;
+    if !needs_birthday(&state, &net) {
+        anyhow::bail!("this wallet's bitcoin scan has already started");
+    }
+    save_wallet_birthday(config, Some(since))?;
+    println!("chassis wallet: bitcoin birthday set from the wallet page; scanning from then");
+    Ok(serde_json::json!({ "birthday": since }))
+}
+
+/// A first scan can't start without knowing where: every network but
+/// regtest (whose chains are short) asks the owner for a birthday rather
+/// than reading the whole chain, which on mainnet through a serving chassis
+/// would take weeks.
+#[derive(Debug)]
+pub(crate) struct NeedsBirthday;
+
+impl std::fmt::Display for NeedsBirthday {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the bitcoin wallet needs to know when it was first used before it reads the chain")
+    }
+}
+
+impl std::error::Error for NeedsBirthday {}
+
+/// True while a wallet with no birthday hasn't started its first scan.
+fn needs_birthday(state: &Option<BitcoinState>, net: &BitcoinNetwork) -> bool {
+    if net.name == REGTEST.name || wallet_birthday().is_some() {
+        return false;
+    }
+    match state.as_ref() {
+        Some(current) if current.key.1 == net.name => current.rpc_tip.is_none() && current.scan_from.is_none(),
+        _ => saved_state_path(net.name)
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_none_or(|saved| saved["rpc_tip"].is_null()),
+    }
 }
 
 /// A scan that ran out of time before reaching the tip; it carries on with
@@ -231,75 +269,39 @@ async fn first_height_since(rpc: &BitcoinRpc, since: u64, tip: u32) -> Result<u3
     Ok(low)
 }
 
-/// How this chassis sees the bitcoin chain.
-/// How long a chassis serving bitcoind over iroh gets to answer before
-/// the wallet falls back to the network's public Esplora server.
+/// How long a chassis serving bitcoind over iroh gets to answer the first
+/// call of a lookup before the wallet reports it away.
 const BITCOIN_PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
-pub(crate) enum BitcoinBackend {
-    Esplora(esplora_client::AsyncClient),
-    Rpc(BitcoinRpc),
+/// The bitcoind this chassis sees the chain through, checked to be on `net`.
+/// None configured, or the serving chassis away or busy: an error the
+/// bitcoin card shows, and the next look tries again.
+pub(crate) async fn bitcoin_backend(net: &BitcoinNetwork) -> Result<BitcoinRpc> {
+    let rpc = BitcoinRpc::from_settings()?.with_context(|| {
+        format!("bitcoin is off: this chassis has no bitcoind. Set {BITCOIN_RPC_PEER_ENV} to a chassis that serves one, or {BITCOIN_RPC_URL_ENV} and {BITCOIN_RPC_AUTH_FILE_ENV} for your own")
+    })?;
+    let chain = if rpc.is_peer() {
+        match tokio::time::timeout(BITCOIN_PEER_PROBE_TIMEOUT, rpc.chain()).await {
+            // A refusal is an answer, not an absence: say it as it is.
+            Ok(chain) => chain.map_err(|error| {
+                if format!("{error:#}").contains("refused") { error } else { error.context("waiting for the bitcoind chassis") }
+            })?,
+            Err(_) => anyhow::bail!(
+                "waiting for the bitcoind chassis: it didn't answer within {}s",
+                BITCOIN_PEER_PROBE_TIMEOUT.as_secs()
+            ),
+        }
+    } else {
+        rpc.chain().await?
+    };
+    if chain != net.rpc_chain {
+        anyhow::bail!("{BITCOIN_RPC_URL_ENV} is a {chain} bitcoind, but this chassis is on bitcoin {}: point the job at a {} bitcoind, or switch the wallet's network back", net.name, net.name);
+    }
+    Ok(rpc)
 }
 
-pub(crate) async fn bitcoin_backend(net: &BitcoinNetwork) -> Result<BitcoinBackend> {
-    let url = esplora_url(net);
-    if let Some(rpc) = BitcoinRpc::from_settings()? {
-        // A bitcoind served by another chassis can be away (asleep, or off
-        // the network); where there's a public Esplora server, the wallet
-        // carries on with that. Swaps still need the bitcoind and say so.
-        let chain = if rpc.is_peer() && !url.is_empty() {
-            match tokio::time::timeout(BITCOIN_PEER_PROBE_TIMEOUT, rpc.chain()).await {
-                Ok(Ok(chain)) => Some(chain),
-                Ok(Err(error)) => {
-                    eprintln!("bitcoind: the {BITCOIN_RPC_PEER_ENV} chassis didn't answer ({error:#}); using {url}");
-                    None
-                }
-                Err(_) => {
-                    eprintln!("bitcoind: the {BITCOIN_RPC_PEER_ENV} chassis didn't answer within {}s; using {url}", BITCOIN_PEER_PROBE_TIMEOUT.as_secs());
-                    None
-                }
-            }
-        } else {
-            Some(rpc.chain().await?)
-        };
-        if let Some(chain) = chain {
-            if chain != net.rpc_chain {
-                anyhow::bail!("{BITCOIN_RPC_URL_ENV} is a {chain} bitcoind, but this chassis is on bitcoin {}: point the job at a {} bitcoind, or switch the wallet's network back", net.name, net.name);
-            }
-            return Ok(BitcoinBackend::Rpc(rpc));
-        }
-    }
-    if url.is_empty() {
-        anyhow::bail!("{} has no public Esplora server: set {BITCOIN_RPC_URL_ENV} and {BITCOIN_RPC_AUTH_FILE_ENV}", net.name);
-    }
-    Ok(BitcoinBackend::Esplora(
-        esplora_client::Builder::new(&url).timeout(20).build_async().context("building the Esplora client")?,
-    ))
-}
-
-impl BitcoinBackend {
-    pub(crate) async fn broadcast(&self, tx: &Transaction) -> Result<Txid> {
-        match self {
-            Self::Esplora(client) => {
-                client.broadcast(tx).await.context("broadcasting the transaction")?;
-                Ok(tx.compute_txid())
-            }
-            Self::Rpc(rpc) => rpc.broadcast(tx).await.context("broadcasting the transaction"),
-        }
-    }
-
-    async fn fee_rate_sat_vb(&self) -> f64 {
-        let estimate = match self {
-            Self::Esplora(client) => client
-                .get_fee_estimates()
-                .await
-                .ok()
-                .and_then(|estimates| esplora_client::convert_fee_rate(BITCOIN_FEE_TARGET_BLOCKS as usize, estimates))
-                .map(f64::from),
-            Self::Rpc(rpc) => rpc.fee_rate(BITCOIN_FEE_TARGET_BLOCKS).await,
-        };
-        estimate.unwrap_or(BITCOIN_FALLBACK_FEE_RATE).max(1.0)
-    }
+async fn fee_rate_sat_vb(rpc: &BitcoinRpc) -> f64 {
+    rpc.fee_rate(BITCOIN_FEE_TARGET_BLOCKS).await.unwrap_or(BITCOIN_FALLBACK_FEE_RATE).max(1.0)
 }
 
 pub(crate) fn fee_rate_from_sat_vb(sat_vb: f64) -> FeeRate {
@@ -365,6 +367,30 @@ fn saved_state_path(network: &str) -> Option<PathBuf> {
     wallet_config().map(|config| config.dir.join(format!("bitcoin-{network}.json")))
 }
 
+/// Why a saved wallet can't be continued with bitcoind, if it can't: it
+/// holds blocks a bitcoind scan didn't apply, which an Esplora sync (before
+/// chassis used bitcoind only) put there. The next block from bitcoind
+/// would never connect to them.
+fn mixed_chain(saved: &SavedBitcoinState) -> Option<String> {
+    let applied = saved.rpc_tip.map_or(0, |(height, _)| height);
+    let highest = saved
+        .changeset
+        .local_chain
+        .blocks
+        .iter()
+        .filter(|(_, hash)| hash.is_some())
+        .map(|(height, _)| *height)
+        .max()
+        .unwrap_or(0);
+    if highest > applied {
+        return Some(format!("it holds block {highest}, but bitcoind only gave it up to block {applied}"));
+    }
+    if saved.scanned && saved.rpc_tip.is_none() {
+        return Some("an Esplora server scanned it".to_string());
+    }
+    None
+}
+
 impl BitcoinState {
     fn fresh(key: (String, &'static str), seed: &wallet::Seed, net: &BitcoinNetwork) -> Result<Self> {
         let mut wallet = watch_only_wallet(seed, net)?;
@@ -392,6 +418,10 @@ impl BitcoinState {
         if saved.account != key.0 || saved.network != key.1 {
             return None;
         }
+        if let Some(reason) = mixed_chain(&saved) {
+            eprintln!("chassis wallet: discarding the saved bitcoin {} wallet ({reason}); rescanning from the wallet's birthday", net.name);
+            return None;
+        }
         let [(receive, _), (change, _)] = descriptors_with_keys(seed, net).ok()?;
         let loaded = Wallet::load()
             .descriptor(KeychainKind::External, Some(receive))
@@ -416,8 +446,8 @@ impl BitcoinState {
     /// it. A failed save only costs a rescan after the next restart.
     fn persist(&mut self) {
         // Saved even with nothing staged: the bitcoind tip and `scanned` can
-        // move on their own (blocks whose checkpoints an Esplora sync already
-        // added stage nothing), and skipping the save meant reading those
+        // move on their own (blocks with nothing of this wallet's in them
+        // can stage nothing), and skipping the save meant reading those
         // blocks again after every restart.
         if let Some(staged) = self.wallet.take_staged() {
             self.changeset.merge(staged);
@@ -454,15 +484,22 @@ fn bitcoin_state() -> &'static tokio::sync::Mutex<Option<BitcoinState>> {
 /// waits on a scan.
 static SCAN_PROGRESS: std::sync::Mutex<Option<(&'static str, u32, u32)>> = std::sync::Mutex::new(None);
 static LAST_STATUS: std::sync::Mutex<Option<(&'static str, serde_json::Value)>> = std::sync::Mutex::new(None);
+/// Why the last lookup failed, if it did (the bitcoind chassis away, say),
+/// so a page answered while the next lookup runs still says what's wrong.
+static LAST_PROBLEM: std::sync::Mutex<Option<(&'static str, String)>> = std::sync::Mutex::new(None);
+
+fn note_problem(network: &'static str, problem: Option<String>) {
+    if let Ok(mut last) = LAST_PROBLEM.lock() {
+        *last = problem.map(|problem| (network, problem));
+    }
+}
 /// How long a status request waits for the lookup before answering from
 /// what it saw last.
 const BITCOIN_STATUS_WAIT: Duration = Duration::from_secs(5);
 
 /// Whether the wallet has read the chain from bitcoind up to some tip: in
 /// memory, or (nothing in memory yet) in its saved state, read without the
-/// seed. A wallet scanned only with Esplora (before a peer was set, or while
-/// it was unreachable) hasn't, so the background scanner still reads blocks
-/// for it.
+/// seed.
 fn rpc_scan_finished(state: &Option<BitcoinState>, network: &str) -> bool {
     match state.as_ref() {
         Some(current) if current.key.1 == network => current.scanned && current.rpc_tip.is_some(),
@@ -484,11 +521,16 @@ fn busy_bitcoin_status(net: &BitcoinNetwork) -> serde_json::Value {
     if let Some((_, status)) = LAST_STATUS.lock().ok().and_then(|last| last.clone()).filter(|(name, _)| *name == net.name) {
         let mut status = status;
         status["updating"] = serde_json::json!(true);
+        if let Some((_, problem)) = LAST_PROBLEM.lock().ok().and_then(|p| p.clone()).filter(|(name, _)| *name == net.name) {
+            status["problem"] = problem.into();
+        }
         return status;
     }
     let progress = SCAN_PROGRESS.lock().ok().and_then(|p| *p).filter(|(name, _, _)| *name == net.name);
+    let problem = LAST_PROBLEM.lock().ok().and_then(|p| p.clone()).filter(|(name, _)| *name == net.name).map(|(_, p)| p);
     serde_json::json!({
         "network": net.name,
+        "problem": problem,
         "scanning": progress.map(|(_, height, tip)| serde_json::json!({ "height": height, "tip": tip })).unwrap_or(serde_json::json!({})),
         "explorer_tx": net.explorer_tx,
         "faucet": net.faucet,
@@ -496,18 +538,16 @@ fn busy_bitcoin_status(net: &BitcoinNetwork) -> serde_json::Value {
     })
 }
 
-/// Brings the in-memory wallet up to date with the chain. Esplora: a full
-/// scan the first time (finds every address ever used from these words),
-/// then just the addresses already known. bitcoind: every block since the
-/// last one applied - the first time, from the wallet's birthday if it has
-/// one, else from block 1 - then the mempool. With a `deadline`, a bitcoind
-/// scan that hasn't reached the tip by then stops with `StillScanning`; its
-/// progress is kept.
+/// Brings the in-memory wallet up to date with the chain: every block since
+/// the last one applied - the first time, from the wallet's birthday (or
+/// block 1 on regtest) - then the mempool. With a `deadline`, a scan that
+/// hasn't reached the tip by then stops with `StillScanning`; its progress
+/// is kept. A wallet with no birthday stops with `NeedsBirthday`.
 async fn synced<'a>(
     state: &'a mut Option<BitcoinState>,
     seed: &wallet::Seed,
     net: &BitcoinNetwork,
-    backend: &BitcoinBackend,
+    rpc: &BitcoinRpc,
     deadline: Option<Instant>,
 ) -> Result<&'a mut Wallet> {
     let key = (wallet_account_id(seed), net.name);
@@ -518,97 +558,83 @@ async fn synced<'a>(
         });
     }
     let current = state.as_mut().expect("just set");
-    match backend {
-        BitcoinBackend::Esplora(client) => {
-            if current.scanned {
-                let request = current.wallet.start_sync_with_revealed_spks();
-                let update = client.sync(request, BITCOIN_PARALLEL_REQUESTS).await.context("syncing with the Esplora server")?;
-                current.wallet.apply_update(update).context("applying the bitcoin sync")?;
-                current.persist();
-            } else {
-                let request = current.wallet.start_full_scan();
-                let update = client
-                    .full_scan(request, BITCOIN_STOP_GAP, BITCOIN_PARALLEL_REQUESTS)
-                    .await
-                    .context("scanning with the Esplora server")?;
-                current.wallet.apply_update(update).context("applying the bitcoin scan")?;
-                current.scanned = true;
-                current.persist();
-            }
-        }
-        BitcoinBackend::Rpc(rpc) => {
-            let (tip, _) = rpc.tip().await?;
-            if let Some((height, hash)) = current.rpc_tip {
-                if height > tip || rpc.block_hash(height).await? != hash {
-                    // The chain changed under the last block applied: start over.
-                    println!("chassis wallet: bitcoin chain reorganized below height {height}; rescanning");
-                    *current = BitcoinState::fresh(key, seed, net)?;
-                }
-            }
-            // In chunks, each applied as soon as it arrives: the scan can
-            // outlast the page's request (which the host cancels after
-            // HOST_REQUEST_TIMEOUT), and progress kept in the shared state
-            // lets the next request carry on instead of starting over -
-            // which, once the chain took longer than one request to read
-            // through a serving chassis, meant it never finished.
-            let mut from = match (current.rpc_tip, current.scan_from) {
-                (Some((height, _)), _) => height + 1,
-                (None, Some(start)) => start,
-                (None, None) => {
-                    let start = match wallet_birthday() {
-                        Some(birthday) => {
-                            let start = first_height_since(rpc, birthday.saturating_sub(BITCOIN_BIRTHDAY_MARGIN_SECS), tip).await?.max(1);
-                            println!("chassis wallet: scanning bitcoin {} from block {start}, the wallet's birthday", net.name);
-                            start
-                        }
-                        None => 1,
-                    };
-                    current.scan_from = Some(start);
-                    start
-                }
-            };
-            // At least one chunk per call, even past the deadline (the
-            // birthday search can use it all up), so every call progresses.
-            // Over iroh, one batch at a time: a chunk is read whole before
-            // the deadline is looked at, and a serving chassis is slower.
-            let chunk = if rpc.is_peer() { rpc.batch_size() as u32 } else { RPC_SYNC_CHUNK };
-            let mut first_chunk = true;
-            while from <= tip {
-                note_scan_progress(net.name, from - 1, tip);
-                if !first_chunk && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    return Err(StillScanning { height: from - 1, tip }.into());
-                }
-                first_chunk = false;
-                let to = (from + chunk - 1).min(tip);
-                for (height, block) in rpc.blocks(from, to).await? {
-                    let follows = match current.rpc_tip {
-                        Some((last, _)) => last + 1 == height,
-                        None => height == 1,
-                    };
-                    if follows {
-                        current.wallet.apply_block(&block, height).context("applying a block")?;
-                    } else {
-                        // The first block of a scan from the birthday: joined
-                        // to the only block the wallet has, genesis.
-                        let base = current.wallet.latest_checkpoint().block_id();
-                        current
-                            .wallet
-                            .apply_block_connected_to(&block, height, base)
-                            .map_err(|error| anyhow::anyhow!("applying block {height}: {error}"))?;
-                    }
-                    current.rpc_tip = Some((height, block.block_hash()));
-                }
-                // Saved chunk by chunk, so a restart mid-scan resumes too.
-                current.persist();
-                from = to + 1;
-            }
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-            let mempool = rpc.mempool().await?;
-            current.wallet.apply_unconfirmed_txs(mempool.into_iter().map(|tx| (tx, now)));
-            current.scanned = true;
-            current.persist();
+    let (tip, _) = rpc.tip().await?;
+    if let Some((height, hash)) = current.rpc_tip {
+        if height > tip || rpc.block_hash(height).await? != hash {
+            // The chain changed under the last block applied: start over.
+            println!("chassis wallet: bitcoin chain reorganized below height {height}; rescanning");
+            *current = BitcoinState::fresh(key.clone(), seed, net)?;
         }
     }
+    // In chunks, each applied as soon as it arrives: the scan can
+    // outlast the page's request (which the host cancels after
+    // HOST_REQUEST_TIMEOUT), and progress kept in the shared state
+    // lets the next request carry on instead of starting over -
+    // which, once the chain took longer than one request to read
+    // through a serving chassis, meant it never finished.
+    let mut from = match (current.rpc_tip, current.scan_from) {
+        (Some((height, _)), _) => height + 1,
+        (None, Some(start)) => start,
+        (None, None) => {
+            let start = match wallet_birthday() {
+                Some(birthday) => {
+                    let start = first_height_since(rpc, birthday.saturating_sub(BITCOIN_BIRTHDAY_MARGIN_SECS), tip).await?.max(1);
+                    println!("chassis wallet: scanning bitcoin {} from block {start}, the wallet's birthday", net.name);
+                    start
+                }
+                None if net.name == REGTEST.name => 1,
+                None => return Err(NeedsBirthday.into()),
+            };
+            current.scan_from = Some(start);
+            start
+        }
+    };
+    // At least one chunk per call, even past the deadline (the
+    // birthday search can use it all up), so every call progresses.
+    // Over iroh, one batch at a time: a chunk is read whole before
+    // the deadline is looked at, and a serving chassis is slower.
+    let chunk = if rpc.is_peer() { rpc.batch_size() as u32 } else { RPC_SYNC_CHUNK };
+    let mut first_chunk = true;
+    while from <= tip {
+        note_scan_progress(net.name, from - 1, tip);
+        if !first_chunk && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(StillScanning { height: from - 1, tip }.into());
+        }
+        first_chunk = false;
+        let to = (from + chunk - 1).min(tip);
+        for (height, block) in rpc.blocks(from, to).await? {
+            let follows = match current.rpc_tip {
+                Some((last, _)) => last + 1 == height,
+                None => height == 1,
+            };
+            let applied = if follows {
+                current.wallet.apply_block(&block, height).map_err(|error| anyhow::anyhow!("{error}"))
+            } else {
+                // The first block of a scan from the birthday: joined
+                // to the only block the wallet has, genesis.
+                let base = current.wallet.latest_checkpoint().block_id();
+                current.wallet.apply_block_connected_to(&block, height, base).map_err(|error| anyhow::anyhow!("{error}"))
+            };
+            if let Err(error) = applied {
+                // The saved chain and bitcoind's no longer agree, and no
+                // later block will connect either: start again, rather than
+                // fail the same way on every look.
+                eprintln!("chassis wallet: bitcoin block {height} doesn't connect to the saved wallet ({error}); rescanning from the wallet's birthday");
+                *current = BitcoinState::fresh(key, seed, net)?;
+                current.persist();
+                anyhow::bail!("the saved bitcoin wallet didn't match the chain, so it's reading the chain again from the wallet's birthday");
+            }
+            current.rpc_tip = Some((height, block.block_hash()));
+        }
+        // Saved chunk by chunk, so a restart mid-scan resumes too.
+        current.persist();
+        from = to + 1;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let mempool = rpc.mempool().await?;
+    current.wallet.apply_unconfirmed_txs(mempool.into_iter().map(|tx| (tx, now)));
+    current.scanned = true;
+    current.persist();
     Ok(&mut current.wallet)
 }
 
@@ -628,6 +654,7 @@ pub(crate) async fn bitcoin_status(seed: &wallet::Seed) -> Result<serde_json::Va
     let seed = *seed;
     let mut lookup = tokio::spawn(async move {
         let result = bitcoin_status_now(&seed, net).await;
+        note_problem(net.name, result.as_ref().err().map(|error| format!("{error:#}")));
         LOOKING.store(false, Ordering::Release);
         result
     });
@@ -646,14 +673,23 @@ pub(crate) async fn bitcoin_status(seed: &wallet::Seed) -> Result<serde_json::Va
 }
 
 async fn bitcoin_status_now(seed: &wallet::Seed, net: BitcoinNetwork) -> Result<serde_json::Value> {
-    let backend = bitcoin_backend(&net).await?;
     let mut state = bitcoin_state().lock().await;
-    // A bitcoind wallet's first scan is the background scanner's job; the
-    // page only reports how far it has got.
-    if matches!(backend, BitcoinBackend::Rpc(_)) {
-        if !rpc_scan_finished(&state, net.name) {
-            return Ok(busy_bitcoin_status(&net));
-        }
+    if needs_birthday(&state, &net) {
+        let suggested = wallet_config().and_then(wallet_created_at);
+        return Ok(serde_json::json!({
+            "network": net.name,
+            "needs_birthday": true,
+            "suggested_birthday": suggested,
+            "explorer_tx": net.explorer_tx,
+            "faucet": net.faucet,
+            "test_money": net.test_money,
+        }));
+    }
+    let backend = bitcoin_backend(&net).await?;
+    // The first scan is the background scanner's job; the page only
+    // reports how far it has got.
+    if !rpc_scan_finished(&state, net.name) {
+        return Ok(busy_bitcoin_status(&net));
     }
     let wallet = match synced(&mut state, seed, &net, &backend, Some(Instant::now() + BITCOIN_REQUEST_SCAN_BUDGET)).await {
         Ok(wallet) => wallet,
@@ -723,7 +759,7 @@ pub(crate) async fn bitcoin_pay_to_script(
     let backend = bitcoin_backend(&net).await?;
     let fee_rate = fee_rate_from_sat_vb(match fee_rate {
         Some(rate) => rate,
-        None => backend.fee_rate_sat_vb().await,
+        None => fee_rate_sat_vb(&backend).await,
     });
     let mut state = bitcoin_state().lock().await;
     let wallet = synced(&mut state, seed, &net, &backend, Some(Instant::now() + BITCOIN_REQUEST_SCAN_BUDGET)).await?;
@@ -817,11 +853,18 @@ async fn scan_in_background(seed: &mut Option<wallet::Seed>) -> Result<bool> {
     let net = bitcoin_network()?;
     {
         let state = bitcoin_state().lock().await;
-        if rpc_scan_finished(&state, net.name) {
+        if rpc_scan_finished(&state, net.name) || needs_birthday(&state, &net) {
             return Ok(false);
         }
     }
-    let backend = bitcoin_backend(&net).await?;
+    let backend = match bitcoin_backend(&net).await {
+        Ok(backend) => backend,
+        Err(error) => {
+            note_problem(net.name, Some(format!("{error:#}")));
+            return Err(error);
+        }
+    };
+    note_problem(net.name, None);
     if seed.is_none() {
         *seed = Some(load_wallet_seed(config).await?);
     }
@@ -833,6 +876,8 @@ async fn scan_in_background(seed: &mut Option<wallet::Seed>) -> Result<bool> {
             Ok(false)
         }
         Err(error) if error.downcast_ref::<StillScanning>().is_some() => Ok(true),
+        // The wallet page asks the owner; nothing to do until then.
+        Err(error) if error.downcast_ref::<NeedsBirthday>().is_some() => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -915,30 +960,41 @@ mod tests {
         assert!(address.starts_with("tb1p"), "{address}");
     }
 
-    // Talks to the default signet Esplora server, with a throwaway random seed:
-    // cargo test --release live_signet -- --ignored --nocapture
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
-    async fn live_signet() {
-        let phrase = wallet::new_phrase().unwrap();
-        let seed = wallet::seed_from_phrase(&phrase, "").unwrap();
-        let status = bitcoin_status(&seed).await.unwrap();
-        println!("{status:#}");
-        assert_eq!(status["network"], "signet");
-        assert_eq!(status["confirmed_sats"], 0);
-        // A second look syncs only the known addresses.
-        let again = bitcoin_status(&seed).await.unwrap();
-        assert_eq!(again["address"], status["address"]);
-        // An empty wallet can't pay: the builder must say so, nothing is broadcast.
-        let to = status["address"].as_str().unwrap();
-        let error = bitcoin_send(&seed, to, 1_000, None).await.unwrap_err();
-        println!("send from an empty wallet: {error:#}");
-        assert!(format!("{error:#}").to_lowercase().contains("insufficient"), "{error:#}");
-        // A mainnet address is refused before anything is built.
-        let error = bitcoin_send(&seed, "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr", 1_000, None).await.unwrap_err();
-        println!("mainnet address: {error:#}");
+    // 4919's mainnet file, 2026-12-07: a bitcoind scan had applied blocks
+    // up to 5470 when an Esplora sync added the tip, 979204. Block 5471
+    // then never connected. Such a file is discarded, not continued.
+    #[test]
+    fn a_chain_from_two_sources_is_discarded() {
+        let seed = abandon_about_seed();
+        let key = (wallet_account_id(&seed), REGTEST.name);
+        let state = BitcoinState::fresh(key.clone(), &seed, &REGTEST).unwrap();
+        let saved = |rpc_tip: Option<u32>, scanned: bool, extra: Option<u32>| {
+            let mut changeset = state.changeset.clone();
+            let hash = |n: u32| BlockHash::from_byte_array([n as u8 + 1; 32]);
+            if let Some(height) = rpc_tip {
+                changeset.local_chain.blocks.insert(height, Some(hash(height)));
+            }
+            if let Some(height) = extra {
+                changeset.local_chain.blocks.insert(height, Some(hash(height)));
+            }
+            SavedBitcoinState {
+                account: key.0.clone(),
+                network: key.1.to_string(),
+                scanned,
+                rpc_tip: rpc_tip.map(|height| (height, hash(height))),
+                changeset,
+            }
+        };
+        // Only blocks bitcoind gave it: kept.
+        assert!(mixed_chain(&saved(Some(5470), false, None)).is_none());
+        assert!(mixed_chain(&saved(Some(5470), true, None)).is_none());
+        assert!(mixed_chain(&saved(None, false, None)).is_none());
+        // A tip past what bitcoind applied, or an Esplora-only scan: discarded.
+        assert!(mixed_chain(&saved(Some(5470), true, Some(979204))).is_some());
+        assert!(mixed_chain(&saved(None, true, None)).is_some());
+        assert!(mixed_chain(&saved(None, false, Some(165181))).is_some());
+        assert!(BitcoinState::from_saved(saved(Some(5470), true, Some(979204)), &key, &seed, &REGTEST).is_none());
     }
-
 
     #[test]
     fn mainnet_is_refused() {
