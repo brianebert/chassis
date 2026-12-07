@@ -258,26 +258,25 @@ pub(crate) async fn landing_page(
         .unwrap_or_default();
     // Which Stellar network the fee is paid on, and a warning when this
     // chassis's wallet is on another one (it can't pay from here).
-    let network_note = list
+    let pricing_network = list
         .as_ref()
         .and_then(|list| list.pricing.as_ref())
-        .and_then(|pricing| pricing.network_config().ok())
+        .and_then(|pricing| pricing.network_config().ok());
+    let network_note = pricing_network.as_ref().map(|network| format!(" on {}", network.label)).unwrap_or_default();
+    let mismatch_note = pricing_network
+        .as_ref()
+        .filter(|network| network.key != crate::stellar().key)
         .map(|network| {
-            if network.key == crate::stellar().key {
-                format!(" on {}", network.label)
-            } else {
-                format!(
-                    " on {}. This chassis's wallet is on {}, so it can't publish until it runs on {}",
-                    network.label,
-                    crate::stellar().label,
-                    network.label
-                )
-            }
+            format!(
+                " This chassis's wallet is on {}, so it can't publish until it runs on {}.",
+                crate::stellar().label,
+                network.label
+            )
         })
         .unwrap_or_default();
     let publish_note = match (paid_mode, minimum_fee) {
         (true, Some(minimum)) => format!(
-            "<p><small>Publishing is paid from this chassis's wallet: at least ${minimum:.2} in USDC{network_note}, and again for each update.{period_note} The list is ordered by each app's latest payment.</small></p>"
+            "<p><small>Publishing is paid from this chassis's wallet: at least ${minimum:.2} in USDC{network_note}, and again for each update.{period_note} The list is ordered by each app's latest payment.{mismatch_note}</small></p>"
         ),
         (true, None) => "<p><small>Publishing isn't open yet: the root has no price.</small></p>".to_string(),
         _ => String::new(),
