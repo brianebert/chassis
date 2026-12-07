@@ -40,8 +40,8 @@ different, separately identified app, not an impersonation.
 ## Paying from an external wallet
 
 Payments are USDC on the chassis's Stellar network: testnet by default,
-or mainnet with `BOTTOM_UP_STELLAR_NETWORK=mainnet`, where the money is
-real. Without the chassis wallet,
+or mainnet, where the money is real. The owner picks it on the wallet
+page ([below](#switching-networks)). Without the chassis wallet,
 the payer's page pays with the payer's own Stellar wallet (Freighter, or
 any wallet that can sign without submitting) and hands chassis the
 signed transaction. `GET /payment/networks` gives the network, the
@@ -137,6 +137,42 @@ as `payment/verify/stellar`, so the receipt is identical.
   are never stored, so the words are shown once, at creation, and can't
   be shown again.
 
+### Switching networks
+
+The wallet page has a network picker, Testnet or Mainnet, like any other
+wallet's. Mainnet asks the owner to confirm it will hold real money. The
+choice is saved in `DATA_DIR/wallet/network` and takes precedence over
+`BOTTOM_UP_STELLAR_NETWORK`, which is only the default for a chassis whose
+owner has never picked.
+
+chassis reads its network once, at startup, because payments, receipts,
+the publishing fee and swaps all depend on it. So a switch saves the
+choice and restarts chassis: under launchd or systemd it's back on the
+new network in a few seconds and the wallet page reloads. A chassis
+started by hand can't restart itself; the page says the choice is saved
+and takes effect at the next start.
+
+- **The same words, other accounts.** The Stellar address is the same
+  on both networks, with separate balances; on mainnet it isn't opened
+  until it receives 2 XLM. Bitcoin follows: mainnet with mainnet,
+  testnet4 with testnet, each with its own addresses and balance.
+- **Swaps** started on the other network pause until you switch back.
+- **Pay requests** waiting for approval are dropped by the restart.
+- **A job that pins bitcoin** (`BOTTOM_UP_BITCOIN_NETWORK`, or
+  `BOTTOM_UP_BITCOIN_RPC_URL` naming a bitcoind on one network) isn't
+  changed by the picker, since chassis can't edit its job's settings. The
+  picker says so beforehand, and the bitcoin card says why bitcoin is off.
+
+**Apps loaded before a switch** still show the old network until they
+reload. `payment-widget.js` sends the network its page loaded with on
+`wallet/pay/<item-id>`, and chassis refuses a request for another network
+with `409` ("this chassis switched to …; reload the page to pay"). The
+widget also checks `GET /payment/networks` before paying with an external
+Stellar wallet, when its page comes back into view, and every minute,
+and shows a Reload banner instead of paying on a network its user wasn't
+shown. A page that calls `wallet/pay` by hand should send `{network}` the
+same way and reload on `409`.
+
 `payment-widget.js` already does all of this and offers the wallet first
 when available. `/create-app` offers it first too, through
 `/create-app/pay/wallet`. The wallet uses the chassis's Stellar network,
@@ -161,7 +197,7 @@ Namespace-scoped, mounted like the routes in
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `payment/verify/stellar/<item-id>` | Body `{xdr, destination?, min_amount?}`. Submits and verifies a Stellar USDC payment against this namespace's own `pricing/<item-id>`. Returns the receipt ([above](#paying-from-an-external-wallet)) |
-| GET | `wallet/available` | Whether the chassis wallet can pay for this app: `{available, wallet_origin?}`. Answers only on the app's own origin (per-app origins on) |
-| POST | `wallet/pay/<item-id>` | Ask the chassis wallet to pay this app's own `pricing/<item-id>` (Stellar destination required). Must carry the app's own `Origin`. Returns `{request_id, approve_url, status_path}`; the user approves at `approve_url` |
+| GET | `wallet/available` | Whether the chassis wallet can pay for this app: `{available, wallet_origin?, networks?}`, `networks` being the payment network key, e.g. `["stellar-testnet"]`. Answers only on the app's own origin (per-app origins on) |
+| POST | `wallet/pay/<item-id>` | Ask the chassis wallet to pay this app's own `pricing/<item-id>` (Stellar destination required). Body `{network?}`: the network key the page loaded with; `409` if the chassis has since [switched networks](#switching-networks). Must carry the app's own `Origin`. Returns `{request_id, approve_url, status_path}`; the user approves at `approve_url` |
 | GET | `wallet/requests/<id>` | That pay request's state: `pending`, `processing`, `paid` (with `receipt`, same shape as `payment/verify`), `rejected` or `failed` (with `error`) |
 | GET/HEAD | `pricing` | Form for setting `pricing/<item-id>` - the same `blob` + `doc` writes as above, served regardless of write access (read-only message if this chassis lacks it) |

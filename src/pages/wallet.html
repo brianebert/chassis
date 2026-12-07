@@ -24,10 +24,13 @@
   .swap-block { border-top: 1px solid var(--line); padding-top: 0.75rem; margin-top: 0.75rem; }
   .swap-block summary { cursor: pointer; }
   .swap-urgent { border-left: 3px solid var(--bad); padding-left: 0.75rem; margin: 0.5rem 0 1rem; }
+  .netpick { margin: -1rem 0 1.5rem; font-size: 0.9rem; }
+  .netpick select { font: inherit; padding: 2px 4px; }
   [hidden] { display: none !important; }
 </style>
 <h1>Chassis wallet</h1>
 <p class="net" id="net">Keys stay inside this chassis.</p>
+<div class="netpick" id="netpick" hidden></div>
 <div id="main"><p class="muted">Loading...</p></div>
 <script>
 'use strict';
@@ -118,6 +121,91 @@ function showNetwork(s) {
   document.getElementById('net').textContent = s.test_money
     ? s.network_label + ' and bitcoin test networks - test money only. Keys stay inside this chassis.'
     : s.network_label + ' and bitcoin mainnet - real money. Keep only spending money here; savings belong in a hardware or other hardened wallet. Keys stay inside this chassis.';
+}
+
+// The network picker: like any wallet's, but chassis reads its network once
+// at startup, so a switch saves the choice and restarts chassis (launchd
+// or systemd bring it straight back). Run by hand, it's saved for the next
+// start instead.
+const netpick = document.getElementById('netpick');
+
+async function networkPicker() {
+  let n;
+  try { n = await api('network'); } catch (e) { return; }
+  const select = el('select', { 'aria-label': 'Network' },
+    ...n.choices.map((c) => {
+      const option = el('option', { value: c.name }, c.test_money ? 'Testnet (test money)' : 'Mainnet (real money)');
+      if (c.name === n.network) option.selected = true;
+      return option;
+    }));
+  const pending = n.saved && n.saved !== n.network
+    ? el('p', { class: 'muted' }, 'Saved: ' + n.saved + ' from the next start. Restart chassis to switch now.')
+    : '';
+  select.addEventListener('change', () => {
+    const choice = n.choices.find((c) => c.name === select.value);
+    if (choice.name === n.network && !pending) return;
+    confirmSwitch(n, choice, () => { select.value = n.network; });
+  });
+  netpick.replaceChildren(el('label', { style: 'margin:0' }, 'Network ', select), pending);
+  netpick.hidden = false;
+}
+
+function confirmSwitch(n, choice, cancel) {
+  clearInterval(homeTimer);
+  const status = el('p', { class: 'muted' });
+  const real = !choice.test_money;
+  const checked = el('input', { type: 'checkbox' });
+  const go = el('button', { class: 'primary', onclick: async () => {
+    if (real && !checked.checked) { status.textContent = 'Tick the box first.'; return; }
+    go.disabled = true;
+    status.textContent = 'Saving...';
+    let r;
+    try { r = await api('network', { network: choice.name, real_money: real }); }
+    catch (e) { go.disabled = false; return fail(status, e); }
+    if (r.restarting) return waitForNetwork(choice);
+    if (r.switching) {
+      return show(el('div', { class: 'card' },
+        el('p', {}, 'Saved: ', el('strong', {}, choice.label), ' from the next start.'),
+        el('p', { class: 'muted' }, 'This chassis was started by hand, not by launchd or systemd, so it can\'t restart itself. Restart it to switch.'),
+        el('button', { onclick: () => { networkPicker(); walletHome(); } }, 'Back to the wallet')));
+    }
+    networkPicker();
+    walletHome();
+  } }, real ? 'Switch to mainnet' : 'Switch to testnet');
+  const back = el('button', { onclick: () => { cancel(); walletHome(); } }, 'Cancel');
+  const bitcoinLine = choice.bitcoin
+    ? 'Bitcoin moves to ' + choice.bitcoin + ' too, with its own addresses and balance.'
+    : 'Bitcoin stays off on ' + choice.label + '.';
+  show(el('div', { class: 'card' },
+    el('p', {}, el('strong', {}, 'Switch this chassis to ' + choice.label + '?')),
+    real ? el('p', { class: 'bad' }, 'Mainnet uses real money. This is a hot wallet: keep only spending money in it, and savings in a hardware or other hardened wallet.') : '',
+    el('ul', {},
+      el('li', {}, real
+        ? 'Your Stellar address stays the same, but on mainnet it isn\'t opened until it receives at least 2 XLM from another wallet or an exchange.'
+        : 'Your Stellar address stays the same, with its testnet balances.'),
+      el('li', {}, bitcoinLine),
+      el('li', {}, 'Swaps on the other network pause until you switch back. Nothing is lost.'),
+      el('li', {}, 'Apps on this chassis pay on ' + choice.label + ' after they reload. Payments waiting for approval are dropped.'),
+      el('li', {}, n.can_restart ? 'Chassis restarts to switch, which takes a few seconds.' : 'Chassis has to be restarted to switch.')),
+    choice.bitcoin_note ? el('p', { class: 'muted' }, choice.bitcoin_note) : '',
+    real ? el('label', {}, checked, ' I understand this wallet will hold real money.') : '',
+    go, back, status));
+}
+
+// The old chassis answers until it exits, so wait for the new one to say
+// it's on the chosen network.
+async function waitForNetwork(choice) {
+  netpick.hidden = true;
+  document.getElementById('net').textContent = 'Switching to ' + choice.label + '...';
+  const note = el('p', { class: 'muted' }, 'Chassis is restarting on ' + choice.label + '. This page reloads when it\'s back.');
+  show(el('div', { class: 'card' }, el('p', {}, el('strong', {}, 'Switching to ' + choice.label + '...')), note));
+  const deadline = Date.now() + 120000;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const n = await api('network').catch(() => null);
+    if (n && n.network === choice.name) return location.reload();
+  }
+  note.replaceChildren(el('span', { class: 'bad' }, 'Chassis hasn\'t come back on ' + choice.label + ' after two minutes. Check its log, then reload this page.'));
 }
 
 // The Stellar, bitcoin and apps cards redraw every HOME_REFRESH_MS, the
@@ -610,5 +698,5 @@ addEventListener('pagehide', () => {
   }
 });
 
-approveId ? approvePage() : walletHome();
+if (approveId) approvePage(); else { networkPicker(); walletHome(); }
 </script>

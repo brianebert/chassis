@@ -22,6 +22,7 @@ pub(crate) async fn handle_app_wallet_request(
     method: &str,
     route_namespace: &str,
     document_path: &str,
+    body: &[u8],
 ) -> (&'static str, Vec<u8>) {
     let (Some(_), Some(local)) = (wallet_config(), local) else {
         return if document_path == "/wallet/available" {
@@ -60,12 +61,15 @@ pub(crate) async fn handle_app_wallet_request(
                 value["request_id"] = id.into();
                 ("200 OK", json_body(value))
             }
-            _ => json_error("404 Not Found", "no such pay request (they expire after 15 minutes)"),
+            _ => json_error("404 Not Found", "no such pay request (they expire after 15 minutes, and don't survive chassis restarting or switching networks)"),
         };
     }
     if let Some(item_id) = document_path.strip_prefix("/wallet/pay/") {
         if method != "POST" {
             return json_error("405 Method Not Allowed", "POST only");
+        }
+        if let Some(refusal) = pay_network_refusal(body) {
+            return json_error("409 Conflict", refusal);
         }
         // The browser sets Origin and page script can't forge it: this is
         // what stops one app from spending in another app's name.
@@ -125,6 +129,22 @@ pub(crate) async fn handle_app_wallet_request(
         );
     }
     json_error("404 Not Found", "no such wallet route")
+}
+
+/// Why a pay request can't go ahead on this network, if it can't. The
+/// payment widget sends the network its page loaded with; a page loaded
+/// before the owner switched networks is refused instead of paying on a
+/// network its user didn't see. Requests without `network` (older widgets,
+/// hand-written pages) are still served.
+pub(crate) fn pay_network_refusal(body: &[u8]) -> Option<String> {
+    if NETWORK_SWITCHING.load(Ordering::Relaxed) {
+        return Some("this chassis is restarting onto another network; reload the page to pay".to_string());
+    }
+    let request: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let sent = request.get("network").and_then(|v| v.as_str())?;
+    (sent != stellar().key).then(|| {
+        format!("this chassis switched to {}; reload the page to pay", stellar().label)
+    })
 }
 
 pub(crate) struct WalletOriginResponse {
@@ -190,6 +210,65 @@ pub(crate) async fn handle_wallet_origin_request(
     }
 }
 
+/// GET-like with no `network`: what this chassis runs on, what's saved for
+/// the next start, and what each choice would mean for bitcoin. With
+/// `network`: saves it and, under launchd or systemd, restarts chassis onto
+/// it. Mainnet needs `real_money: true`, which the page sends only after
+/// the owner confirms.
+fn wallet_network(config: &WalletConfig, request: &serde_json::Value) -> Result<serde_json::Value> {
+    let supervisor = self_restart_supervisor();
+    let saved = read_saved_stellar_network(&config.dir);
+    let describe = |net: &StellarNetworkConfig| {
+        let bitcoin = bitcoin_network_for_stellar(net);
+        serde_json::json!({
+            "name": net.name,
+            "key": net.key,
+            "label": net.label,
+            "test_money": net.test_money,
+            "bitcoin": bitcoin.as_ref().ok().map(|b| b.name),
+            "bitcoin_note": match bitcoin {
+                Err(error) => Some(format!("{error:#}")),
+                Ok(_) => bitcoin_rpc_url_note(),
+            },
+        })
+    };
+    let Some(wanted) = request.get("network").and_then(|v| v.as_str()) else {
+        return Ok(serde_json::json!({
+            "network": stellar().name,
+            "source": stellar_network_source().as_str(),
+            "saved": saved.map(|net| net.name),
+            "environment": std::env::var(STELLAR_NETWORK_ENV).ok().filter(|v| !v.trim().is_empty()),
+            "can_restart": supervisor.is_some(),
+            "choices": [describe(&STELLAR_TESTNET), describe(&STELLAR_MAINNET)],
+        }));
+    };
+    let target = match wanted.trim() {
+        "testnet" => STELLAR_TESTNET,
+        "mainnet" => STELLAR_MAINNET,
+        other => anyhow::bail!("{other:?} is not a network: pick testnet or mainnet"),
+    };
+    if !target.test_money && request.get("real_money").and_then(|v| v.as_bool()) != Some(true) {
+        anyhow::bail!("switching to mainnet needs confirming that this wallet will hold real money");
+    }
+    save_stellar_network(&config.dir, &target)?;
+    println!("network switch: the wallet page saved Stellar {} for the next start", target.name);
+    let switching = target.name != stellar().name;
+    let restarting = switching && supervisor.is_some();
+    if restarting {
+        // After this response has gone out.
+        let name = target.name;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            request_network_switch_restart(name);
+        });
+    }
+    Ok(serde_json::json!({
+        "saved": target.name,
+        "switching": switching,
+        "restarting": restarting,
+    }))
+}
+
 pub(crate) async fn wallet_api(
     endpoint: &Endpoint,
     config: &'static WalletConfig,
@@ -200,7 +279,11 @@ pub(crate) async fn wallet_api(
         .timeout(Duration::from_secs(20))
         .build()
         .context("building HTTP client")?;
+    if NETWORK_SWITCHING.load(Ordering::Relaxed) && !matches!(route, "status" | "network") {
+        anyhow::bail!("chassis is restarting onto another network; try again in a moment");
+    }
     match route {
+        "network" => wallet_network(config, request),
         "status" => {
             if !wallet_exists(config) {
                 return Ok(serde_json::json!({
@@ -357,7 +440,7 @@ pub(crate) async fn wallet_api(
             let request_snapshot = wallet_requests()
                 .get(id)
                 .cloned()
-                .context("no such pay request (they expire after 15 minutes)")?;
+                .context("no such pay request (they expire after 15 minutes, and don't survive chassis restarting or switching networks)")?;
             // /create-app is chassis's own page, not an app, so it needs no
             // standing permission - only the per-payment approval.
             let connected = request_snapshot.create_app
@@ -473,3 +556,41 @@ async fn swap_task(task: tokio::task::JoinHandle<Result<serde_json::Value>>) -> 
 /// (one app's pay request, opened as a popup by payment-widget.js). Every
 /// app-supplied string is rendered with textContent, never as HTML.
 pub(crate) const WALLET_PAGE: &str = include_str!("pages/wallet.html");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pay_requests_from_a_page_on_the_old_network_are_refused() {
+        // Tests run on the default network, testnet.
+        assert_eq!(stellar().key, "stellar-testnet");
+        assert!(pay_network_refusal(br#"{"network":"stellar-testnet"}"#).is_none());
+        assert!(pay_network_refusal(b"{}").is_none());
+        assert!(pay_network_refusal(b"").is_none());
+        let refusal = pay_network_refusal(br#"{"network":"stellar-mainnet"}"#).unwrap();
+        assert!(refusal.contains("switched to Stellar testnet"), "{refusal}");
+    }
+
+    #[test]
+    fn mainnet_needs_confirming() {
+        let dir = std::env::temp_dir().join(format!("chassis-network-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = WalletConfig { dir: dir.clone(), key_store: WalletKeyStore::File };
+        let error = wallet_network(&config, &serde_json::json!({ "network": "mainnet" })).unwrap_err();
+        assert!(format!("{error:#}").contains("real money"));
+        assert_eq!(read_saved_stellar_network(&dir), None);
+        assert!(wallet_network(&config, &serde_json::json!({ "network": "pubnet" })).is_err());
+        // Testnet is what tests run on, so saving it switches nothing and
+        // restarts nothing.
+        let saved = wallet_network(&config, &serde_json::json!({ "network": "testnet" })).unwrap();
+        assert_eq!(saved["switching"], false);
+        assert_eq!(saved["restarting"], false);
+        assert_eq!(read_saved_stellar_network(&dir), Some(STELLAR_TESTNET));
+        let current = wallet_network(&config, &serde_json::json!({})).unwrap();
+        assert_eq!(current["network"], "testnet");
+        assert_eq!(current["saved"], "testnet");
+        assert_eq!(current["choices"].as_array().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

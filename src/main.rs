@@ -129,9 +129,10 @@ fn main() -> Result<()> {
 }
 
 async fn real_main() -> Result<()> {
-    // Settles the Stellar network first, so a bad
-    // BOTTOM_UP_STELLAR_NETWORK stops startup instead of a later request.
-    let _ = stellar();
+    // Settles the Stellar network first (the wallet page's saved choice,
+    // else BOTTOM_UP_STELLAR_NETWORK), so a bad setting stops startup
+    // instead of a later request.
+    init_stellar(&runtime_dir(&repo_root()?));
     // Opt-in via RUST_LOG (e.g. RUST_LOG=iroh_docs=debug): with no filter set,
     // this initializes to nothing and prints nothing, so it's a no-op by
     // default. Without this, iroh/iroh-docs/iroh-gossip's own internal

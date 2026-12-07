@@ -2,8 +2,10 @@
 
 The chassis wallet holds bitcoin as well as Stellar USDC, and two chassis
 can swap one for the other directly, over iroh, with no exchange in
-between. Both sides use test networks by default; with
-`BOTTOM_UP_STELLAR_NETWORK=mainnet` both use mainnet, with real money.
+between. Both sides use test networks by default; a chassis switched to
+mainnet on its wallet page (see
+[PAYMENTS.md](PAYMENTS.md#switching-networks)) uses mainnet for both,
+with real money.
 For the wallet itself (its
 words, where its key is stored, paying apps) see
 [PAYMENTS.md](PAYMENTS.md#the-chassis-wallet).
