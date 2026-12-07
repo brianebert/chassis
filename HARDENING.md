@@ -8,10 +8,19 @@ The core trust model and HTTP hardening were audited against commit
 `4860cda` (2026-11-16). Later Done entries track the code that introduced
 them: signed releases at `0cfcdca` (2026-11-18), payment redemption at
 `1704108` (2026-11-22), and swaps at `a246105` (2026-11-22), documented at
-`69f5aa1`. Swap changes since then, through `6362435` (2026-11-29), are
-**reconciled here but not security-audited**: bitcoind over iroh, per-offer
-windows and their limits, bitcoin fee bumps, the saved bitcoin wallet state,
-and requests and quotes. Function names
+`69f5aa1`. Everything after that is **reconciled here but not
+security-audited**:
+- through `6362435` (2026-11-29): bitcoind over iroh, per-offer windows
+  and their limits, bitcoin fee bumps, the saved bitcoin wallet state, and
+  requests and quotes;
+- through `e065a0c` (2026-12-07): mainnet, serving several bitcoin
+  networks each with its own access list, wallet birthday scans, the
+  default remote bitcoind peer and its Esplora fallback (Trust model #5),
+  paid publishing and the root switch (built, not switched on: Open #9),
+  and the installer's `--apply-env`, `--data-dir` and launchd restart
+  changes.
+
+Function names
 are given instead of line numbers so this stays findable as files move.
 
 ## Trust model
@@ -61,6 +70,14 @@ Read this first. Several things that look like holes are deliberate.
      only remedy for abuse is rotating to a new root namespace and
      shipping a new installer.
 
+   Paid publishing (PUBLISHING-DESIGN.md) replaces this registry once a
+   root names a publications document (`publications.ticket`): that root
+   is writable only by its publishers, a listing needs a Stellar payment
+   checked against Horizon (`check_payment`, `src/publishing.rs`) and a
+   signature by the app namespace's write secret, and a name belongs to
+   whoever paid for it first, not whoever paid most or wrote last. Built,
+   not yet switched on (Open #9).
+
 3. **Write capabilities are bearer secrets.** Whoever holds a document's
    write ticket can write it, from anywhere, forever (see 2). Never paste
    one where it could be shared, and rotate the namespace if one leaks.
@@ -69,6 +86,27 @@ Read this first. Several things that look like holes are deliberate.
    connect through an authenticated iroh-services relay, and the installer
    includes the key so a new chassis can reach the fleet. Anyone can use that
    relay with it; the cost of abuse falls on the relay's account.
+
+5. **A wallet trusts its bitcoind for chain data, and installs default to
+   the project's.** The installer sets `BOTTOM_UP_BITCOIN_RPC_PEER` to a
+   chassis serving the project's bitcoind (`install-chassis.sh`,
+   `BITCOIN_RPC_PEER`), unless the job sets its own
+   `BOTTOM_UP_BITCOIN_RPC_URL`.
+   - **What the peer learns.** The wallet reads whole blocks, so the peer
+     doesn't learn its addresses; it learns roughly when the wallet was
+     made (where its first scan starts), every transaction it broadcasts,
+     and the outpoints a swap asks about (`gettxspendingprevout`).
+   - **What the peer can do.** Withhold or invent blocks and mempool
+     transactions: a wrong balance, or a swap that doesn't see a redeem
+     or refund in time. A chassis that needs better uses its own bitcoind.
+   - **The Esplora fallback.** When the peer doesn't answer within 8 s,
+     the wallet (not swaps) uses the network's public Esplora server
+     (`bitcoin_backend`, `src/bitcoin_wallet.rs`), which then learns the
+     wallet's addresses.
+   - **`any` on a serving chassis means anyone on the network.** Only
+     read and broadcast calls are forwarded (`RPC_SERVED_METHODS`), so
+     the risk is load, bounded by 1,200 requests a minute per client and
+     4 at a time in all (`src/bitcoin_rpc.rs`).
 
 ## Done
 
@@ -245,3 +283,15 @@ Most important first.
    - **A mergeable data model.** Store independent entries per file or
      item so iroh-docs' per-key last-writer-wins is correct by itself.
      The most work, and the only option that needs no coordination.
+
+9. **Paid publishing and the root switch are built but not switched on
+   or audited.** Payment checks, name holding, listing periods and the
+   switch to a new root (`ROOT_SUCCESSORS`, `src/presence.rs`) have run
+   only on test chassis. Review them before a release fills in the new
+   root.
+
+10. **The installer's trust anchors are only as good as the release.**
+    The root ticket and the default bitcoind peer are constants in a
+    downloaded script. The binary's signature is checked on update; the
+    script is trusted because it comes from the same release, so a
+    compromised release or GitHub account changes both.

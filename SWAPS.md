@@ -8,7 +8,9 @@ For the wallet itself (its
 words, where its key is stored, paying apps) see
 [PAYMENTS.md](PAYMENTS.md#the-chassis-wallet).
 
-> **Experimental and test-network only.** A swap taker can lose its bitcoin
+> **Experimental. Tested only on regtest and Stellar testnet; mainnet runs
+> the same code, untested, with real money: start with small amounts.**
+> A swap taker can lose its bitcoin
 > to a maker running modified code if the taker's chassis is offline from
 > the maker's redeem until the escrow's reclaim time. Read
 > [Staying online](#staying-online) before accepting a swap.
@@ -25,8 +27,10 @@ How swaps are implemented, for anyone changing the code, is in
 ## The bitcoin wallet
 
 - **Keys:** the same recovery words and passphrase as the Stellar account
-  give a standard BIP-86 Taproot wallet (`m/86'/1'/0'/0/*` to receive,
-  `m/86'/1'/0'/1/*` for change). Any BIP-86 wallet, Sparrow for one,
+  give a standard BIP-86 Taproot wallet: coin type 0 on mainnet
+  (`m/86'/0'/0'/0/*` to receive, `m/86'/0'/0'/1/*` for change) and coin
+  type 1 on the test networks (`m/86'/1'/0'/0/*` and `m/86'/1'/0'/1/*`).
+  Any BIP-86 wallet, Sparrow for one,
   shows the same addresses from the same words, so the words still cover
   everything. The wallet in memory holds only public keys; signing derives
   the private key for one transaction and drops it.
@@ -34,8 +38,7 @@ How swaps are implemented, for anyone changing the code, is in
   `BOTTOM_UP_BITCOIN_NETWORK`. It must match the Stellar network: mainnet
   with mainnet, a test network with Stellar testnet; chassis refuses a
   mix. Unset, it follows Stellar: mainnet on a mainnet chassis, otherwise
-  testnet4. Mainnet derives at `m/86'/0'/…` (coin type 0), the test
-  networks at `m/86'/1'/…`, as other BIP-86 wallets do.
+  testnet4.
 - **Swaps on mainnet** need a mainnet bitcoind, here or over iroh, like
   any network but signet and testnet4's Esplora. Swap messages carry the
   bitcoin network, so a mainnet chassis never swaps with a test one.
