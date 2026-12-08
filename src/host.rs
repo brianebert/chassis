@@ -773,6 +773,7 @@ pub(crate) async fn handle_empty_host_request(
             &presence_peers,
             &provider,
             root_namespace,
+            local.as_ref(),
             &body,
         )
         .await;

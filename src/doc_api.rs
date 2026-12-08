@@ -520,6 +520,7 @@ pub(crate) async fn handle_publish_app(
     presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
     root_namespace: Option<iroh_docs::NamespaceId>,
+    local: Option<&LocalRequest>,
     body: &[u8],
 ) -> Result<Vec<u8>> {
     let root_namespace =
@@ -527,7 +528,7 @@ pub(crate) async fn handle_publish_app(
     // A root with a publications document is written only by its
     // publishers: publishing is paid and recorded there instead.
     if root_has_publications(docs, root_namespace).await {
-        return handle_paid_publish(store, endpoint, docs, gossip, presence_peers, provider, body).await;
+        return handle_paid_publish(store, endpoint, docs, gossip, presence_peers, provider, local, body).await;
     }
     let request: PublishAppRequest =
         serde_json::from_slice(body).bad_request("parsing publish-app request")?;

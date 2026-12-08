@@ -293,9 +293,12 @@ USDC; how the list is built is in
 several calls to `POST /apps`:
 
 1. `{namespace, name?, description?, amount?}` answers
-   `{status: "approve", request_id, amount}`, and the owner approves the
-   payment in the chassis wallet's approval window. `amount` (USD) defaults
-   to the minimum fee; more raises the app's place in the list.
+   `{status: "approve", request_id, amount, approve_url}`. Open
+   `approve_url` (`http://wallet.localhost:<port>/approve/<request_id>`)
+   in a popup, where the owner approves the payment in the chassis
+   wallet's approval window. `amount` (USD) defaults to the minimum fee;
+   more raises the app's place in the list. Chassis before v18 don't
+   return `approve_url`; build it as shown.
 2. `{namespace, request_id}` answers `{status: "waiting", request_id}`
    until the payment is made, then `{status: "published", name, tx}`.
    Pay requests expire after 15 minutes.

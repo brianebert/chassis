@@ -19,7 +19,13 @@ security-audited**:
   removed after v15),
   paid publishing and the root switch (switched on in v14: Open #9),
   and the installer's `--apply-env`, `--data-dir` and launchd restart
-  changes.
+  changes;
+- through `c09228c` (2026-12-08): the wallet's network picker and
+  restart-on-switch, bitcoin from bitcoind only (the Esplora fallback
+  removed), bitcoind-over-iroh reply limits enforced while streaming,
+  calls rebuilt from their parameters and paced under each client's call
+  limit, raw-byte block replies, block-filter scans, and publish and
+  withdraw refusals as 400.
 
 Function names
 are given instead of line numbers so this stays findable as files move.

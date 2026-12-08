@@ -1197,6 +1197,7 @@ pub(crate) async fn handle_paid_publish(
     gossip: &Gossip,
     presence_peers: &SharedPresencePeers,
     provider: &SharedProviderInfo,
+    local: Option<&LocalRequest>,
     body: &[u8],
 ) -> Result<Vec<u8>> {
     let request: PaidPublishRequest = serde_json::from_slice(body).bad_request("parsing publish-app request")?;
@@ -1350,7 +1351,12 @@ pub(crate) async fn handle_paid_publish(
                 memo_hash: Some(memo),
             },
         );
-        return reply(serde_json::json!({ "status": "approve", "request_id": id, "amount": amount }));
+        let mut answer = serde_json::json!({ "status": "approve", "request_id": id, "amount": amount });
+        // Where the owner approves it: the wallet's own origin on this port.
+        if let Some(local) = local {
+            answer["approve_url"] = format!("{}/approve/{id}", wallet_origin_url(&local.port)).into();
+        }
+        return reply(answer);
     };
 
     // Check the payment ourselves before recording it.

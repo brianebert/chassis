@@ -390,7 +390,7 @@ pub(crate) async fn landing_page(
       let result = await post(body);
       if (result.status !== 'approve') return result;
       const wallet = 'http://wallet.localhost' + (location.port ? ':' + location.port : '');
-      window.open(wallet + '/approve/' + result.request_id, 'chassis-wallet-approve', 'width=520,height=760');
+      window.open(result.approve_url || wallet + '/approve/' + result.request_id, 'chassis-wallet-approve', 'width=520,height=760');
       const payload = Object.assign({{}}, body, {{ request_id: result.request_id }});
       for (;;) {{
         await new Promise((resolve) => setTimeout(resolve, 2000));
