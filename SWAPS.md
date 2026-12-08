@@ -55,7 +55,8 @@ How swaps are implemented, for anyone changing the code, is in
   Chassis installed with `install-chassis.sh` get `BOTTOM_UP_BITCOIN_RPC_PEER`
   set to the project's bitcoind chassis by default (and `--update` adds it
   to existing installs that don't set `BOTTOM_UP_BITCOIN_RPC_URL`). The
-  wallet reads whole blocks and picks out its own transactions, so the
+  wallet checks each block's filter, or the whole block where the
+  bitcoind keeps no filters, against its own addresses itself, so the
   bitcoind never learns which addresses are the wallet's. There is no
   public-server fallback (chassis used Esplora through v15): when the
   bitcoind chassis is away or busy, the bitcoin card says so and the
@@ -160,7 +161,8 @@ its own network.
   chassis record when (`bitcoin-birthday` in the wallet directory), and the
   scan starts a day before that, so a new wallet reads a few hundred
   blocks, not the whole chain. Restored words scan from the "first used"
-  date given when restoring, or from block 1 if none was given. The scan
+  date given when restoring; if none was given, the bitcoin card asks for
+  one before scanning (on regtest the scan starts at block 1). The scan
   runs in the background whether or not the wallet page is open; the page
   shows its progress. After that the wallet keeps its place (see
   [The bitcoin wallet](#the-bitcoin-wallet)) and reads only new blocks.
@@ -168,9 +170,13 @@ its own network.
 - **The wallet page never waits on the chain.** Its lookup runs on its
   own; after 5 seconds the page gets the last balance (or the scan's
   progress) and the next refresh sees the result.
-- **Speed is the serving chassis's uplink.** Mainnet blocks are about 4 MB
-  each as JSON hex; through the project's bitcoind chassis they
-  arrive at about 1 MB/s, about 20 blocks a minute.
+- **Speed depends on the path.** With filters, a scan reads about 20 KB
+  per block plus the few blocks that match: through the project's
+  bitcoind chassis, about 800 blocks a minute on mainnet. Without them,
+  every block arrives whole and speed is the serving chassis's uplink:
+  about 1.6 MB a block as raw bytes (v17 on both sides), or twice that
+  as JSON hex with an older serving chassis, at about 1 MB/s from the
+  project's bitcoind chassis.
 - **The mempool is read a little at a time:** at most once a minute, only
   transactions new since the last read, and, the first time, none if there
   are more than 1,000 (mainnet's holds tens of thousands). An unconfirmed

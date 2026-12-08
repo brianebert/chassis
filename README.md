@@ -23,9 +23,14 @@ More at [chassis.engineering](https://chassis.engineering).
   whoever reaches its HTTP port, so it listens only on loopback: its
   security boundary is this machine plus the browser-origin controls in
   [HARDENING.md](HARDENING.md#trust-model).
-- **A shared root document** lists running chassis (`presence/`) and
-  published apps (`apps/<name>`, each signed by the app's own write key),
-  so a new chassis finds the network and its apps on its own.
+- **Three shared documents** let a new chassis find the network and its
+  apps on its own. The root, which only its publishers write, holds the
+  publication fee, the app libraries, apps published before v14
+  (`grandfathered/<name>`) and the tickets of the other two. Every chassis
+  writes those two: the presence document lists running chassis, and
+  the publications document lists apps published by paying the fee
+  (each entry signed by the app's own write key). See
+  [PUBLISHING-DESIGN.md](PUBLISHING-DESIGN.md).
 - **Networking is iroh**: QUIC connections with hole punching and relay
   fallback, iroh-gossip for live updates, iroh-docs for document sync and
   iroh-blobs for content.
@@ -42,12 +47,14 @@ tar -xzf /tmp/chassis-macos.tar.gz -C /tmp
 ```
 
 > **What the installer grants.** It joins your chassis to the public
-> network with a root ticket that has *write* access to the shared root
-> document, the same ticket every installer ships, and it writes a
-> shared, public relay key. Anyone with the installer can write the root
-> document. See [HARDENING.md, trust model #2 and #4](HARDENING.md#trust-model)
-> for what that does and doesn't expose, and read `install-chassis.sh`
-> before running it.
+> network with a *read* ticket for the root document, the same ticket
+> every installer ships, and it writes a shared, public relay key.
+> Through the root, every chassis can write the presence and publications
+> documents, so anyone with the installer can add entries to them; only
+> the publishers can write the root. See
+> [HARDENING.md, trust model #2 and #4](HARDENING.md#trust-model) for what
+> that does and doesn't expose, and read `install-chassis.sh` before
+> running it.
 
 The installer runs chassis under `launchd` on port 4919. Open
 [http://localhost:4919/](http://localhost:4919/) to see the apps.

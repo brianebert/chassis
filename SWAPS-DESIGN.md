@@ -646,7 +646,14 @@ before birthdays were kept) stops with `NeedsBirthday` instead of reading
 from block 1, except on regtest; the bitcoin card asks for a date,
 pre-filled with the sealed seed file's creation time (`wallet_created_at`),
 and `bitcoin/birthday` (`set_bitcoin_birthday`) saves it, refused once a
-scan has started.
+scan has started. The first block scanned is the first whose median time
+past is a day before the birthday (`first_height_since`, a binary search
+over `getblock`), joined to genesis (`apply_block_connected_to`). A request
+reads for at most 15 s and the page shows the progress (`StillScanning`);
+`spawn_bitcoin_scanner` carries an unfinished first scan on in 10 s slices,
+holding the seed only until it reaches the tip. Measured on testnet4
+through the mini, reading whole blocks: the birthday search took about
+40 s, then about 340 blocks to the tip.
 
 **Pacing.** A serving chassis allows each client 6,000 calls a minute
 (`rate_limited`). A scan from a birthday on testnet4 or mainnet's small
@@ -1167,28 +1174,16 @@ and windows too short for median-time-past lag on public networks.
 The redeem and refund are now replaced with a higher fee until they
 confirm (Bitcoin fee bumps, above).
 
-- **Restored words with no date scan from block 1** with a bitcoind
-  backend, reading the whole chain once (about 165,000 blocks on testnet4,
-  hours over iroh). Words made on a chassis record their birthday
-  (`bitcoin-birthday`, written by `create`; `restore` takes an optional
-  `since`), and the first scan starts at the first block whose median time
-  past is a day before it (`first_height_since`, a binary search over
-  `getblock`), joining that block to genesis
-  (`apply_block_connected_to`). Scans apply 100 blocks at a time
-  (`RPC_SYNC_CHUNK`); a request reads for at most 15 s and the page shows
-  the progress (`StillScanning`), and `spawn_bitcoin_scanner` carries an
-  unfinished first scan on in 10 s slices, holding the seed only until it
-  reaches the tip. After that the wallet keeps its place across restarts
-  (below). Measured on testnet4 through the mini: the birthday search took
-  about 40 s, then about 340 blocks to the tip.
-- **Mainnet scans are bound by the serving chassis's uplink.** Every block
-  arrives whole, as JSON hex (about 4 MB on mainnet), to find the few
-  transactions a wallet cares about. At about 1 MB/s from the mini, a new
-  wallet's first scan (about 140 blocks from its birthday) takes several
-  minutes, and a chassis that was off for a day reads about 150 blocks.
-  Sending raw bytes instead of hex would halve it; compact block filters
-  (BIP 157/158) or a serving chassis that indexes scripts would avoid
-  reading whole blocks at all.
+- **Without a filter index, mainnet scans are bound by the uplink.** A
+  bitcoind without `blockfilterindex=1`, or a serving chassis older than
+  v17, sends every block whole (about 1.6 MB on mainnet as raw bytes,
+  twice that as JSON hex from the older serving chassis) to find
+  the few transactions a wallet cares about. At about 1 MB/s from the
+  mini, that was 10 to 15 blocks a minute: a two-month-old wallet's first
+  scan took about 10 hours. The project's bitcoinds keep the index, so
+  this applies to other bitcoinds and to the hours an index takes to
+  build. With filters, 4919 scanned about 800 mainnet blocks a minute
+  (2026-12-08).
 - **The saved wallet state grows with the chain.** BDK keeps a checkpoint
   for every block applied, so `bitcoin-<network>.json` holds one per block
   (about 2,400 on the regtest chain: 185 KB for a wallet with 4
