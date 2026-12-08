@@ -89,10 +89,13 @@ Read this first. Several things that look like holes are deliberate.
    chassis serving the project's bitcoind (`install-chassis.sh`,
    `BITCOIN_RPC_PEER`), unless the job sets its own
    `BOTTOM_UP_BITCOIN_RPC_URL`.
-   - **What the peer learns.** The wallet reads whole blocks, so the peer
-     doesn't learn its addresses; it learns roughly when the wallet was
-     made (where its first scan starts), every transaction it broadcasts,
-     and the outpoints a swap asks about (`gettxspendingprevout`).
+   - **What the peer learns.** The wallet reads whole blocks, or block
+     filters that it matches locally, so the peer doesn't learn its
+     addresses. It learns roughly when the wallet was made (where its
+     first scan starts), every transaction it broadcasts, the outpoints a
+     swap asks about (`gettxspendingprevout`), and, when scanning by
+     filter, which blocks the wallet fetched whole: those hold its
+     transactions, or matched falsely.
    - **What the peer can do.** Withhold or invent blocks and mempool
      transactions: a wrong balance, or a swap that doesn't see a redeem
      or refund in time. A chassis that needs better uses its own bitcoind.

@@ -714,6 +714,35 @@ loaded the saved state and caught up on the blocks since.
   `install-chassis.sh` sets `BOTTOM_UP_BITCOIN_RPC_PEER` to the mini's
   serving chassis by default.
 
+**Block filters** (`scan_with_filters`). Where the bitcoind keeps BIP 158
+filters (`blockfilterindex=1`), a scan reads `RPC_FILTER_CHUNK` (500)
+blocks at a time as hashes and filters (`block_hashes`, `block_filters`,
+100 calls a request), matches each filter against every script the wallet
+watches (`watched_scripts`: addresses handed out plus BDK's lookahead),
+fetches whole only the blocks that match (`block`, checked against its
+hash), and refreshes the scripts after each, since a payment can move the
+lookahead on. The chunk's last block is then applied as a header alone
+(`block_header`, an empty block), so the wallet's chain reaches the tip
+without the block; every applied block joins the wallet's latest
+checkpoint (`apply_scanned_block`). A bitcoind with no index ("Index is
+not enabled"), or a serving chassis that refuses `getblockfilter`, marks
+that bitcoind (`note_filters_unavailable`) and the scan reads whole blocks
+as before, rechecking after `FILTER_RECHECK` (30 minutes). Measured on a
+scratch regtest chain served over iroh: 151 blocks with one payment to the
+wallet cost 151 filters, one whole block and one header. A filter can match
+falsely (about 1 in 784,931 per script), which costs one block, never a
+missed payment. The filters come from the same bitcoind as the blocks, so
+trust is unchanged: the filter headers aren't checked against other peers.
+
+**Raw bytes over iroh** (`encode_binary_reply`, `decode_reply`). Requests
+carry `"binary": true`; a serving chassis that understands it answers with
+`CHB1`, the JSON's length, the JSON with each hex result of 1,024
+characters or more replaced by `{"chassis_bin": [offset, length]}`, then
+the raw bytes. The client restores the hex, so nothing past
+`post_over_iroh` changed. Older serving chassis ignore the field and
+answer in JSON, which `decode_reply` still reads. Blocks cross the link at
+half the size.
+
 The calls swaps make: `getblockchaininfo` (tip height and median time
 past), `getblockhash` and `getblock` (scanning for the lock's spender),
 `gettxspendingprevout` (the lock's spender in the mempool, one call;
