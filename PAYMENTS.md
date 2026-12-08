@@ -220,3 +220,27 @@ Namespace-scoped, mounted like the routes in
 | POST | `wallet/pay/<item-id>` | Ask the chassis wallet to pay this app's own `pricing/<item-id>` (Stellar destination required). Body `{network?}`: the network key the page loaded with; `409` if the chassis has since [switched networks](#switching-networks). Must carry the app's own `Origin`. Returns `{request_id, approve_url, status_path}`; the user approves at `approve_url` |
 | GET | `wallet/requests/<id>` | That pay request's state: `pending`, `processing`, `paid` (with `receipt`, same shape as `payment/verify`), `rejected` or `failed` (with `error`) |
 | GET/HEAD | `pricing` | Form for setting `pricing/<item-id>` - the same `blob` + `doc` writes as above, served regardless of write access (read-only message if this chassis lacks it) |
+
+### Wallet page routes
+
+The wallet page (`http://wallet.localhost:<port>/`) calls these. Every
+call is `POST /api/<route>` with a JSON body and `Origin:
+http://wallet.localhost:<port>`; another origin gets 403. Failures come back
+as `{error}` with 400; a chassis with no wallet configured gets 404 and the
+wrong method 405. While chassis is restarting onto another network, every
+route but `status` and `network` is refused. The bitcoin and swap routes
+are in [SWAPS.md](SWAPS.md#routes).
+
+| Route | Request | Response |
+|---|---|---|
+| `status` | `{}` | `{exists, network, network_label, test_money}`, and for an existing wallet also `account_id`, `funded` (`null` when Horizon couldn't be asked, with `horizon_error`), `xlm_balance`, `usdc_balance`, `usdc_issuer`, `usdc_faucet`, `usdc_topup` and `connected_apps: [{namespace, name, origin, connected_at}]` |
+| `network` | `{}` to read; `{network, real_money?}` to switch (`mainnet`, `testnet4` or `regtest`; mainnet needs `real_money: true`) | Read: `{network, stellar_key, source, saved, can_restart, choices: [{name, label, stellar_key, stellar_label, bitcoin, test_money, bitcoin_note}]}`. Switch: `{saved, switching, restarting}`; see [Switching networks](#switching-networks) |
+| `create` | `{passphrase?}` | `{account_id, phrase, funded, usdc_trusted, fund_error?, trust_error?}`. `phrase` is the 24 words, returned this once only. On testnet the account is funded by Friendbot and trusts USDC |
+| `restore` | `{phrase, passphrase?, since?}` (`since`: Unix time the words were first used, where the bitcoin scan starts) | As `create`, without `phrase` |
+| `fund` | `{}` | `{funded, usdc_trusted}`: opens the account with Friendbot (testnet) and adds the USDC trustline ("Add USDC" on mainnet, once the account is open) |
+| `topup` | `{}` | `{usdc_added, hash}`: swaps the wallet's XLM for test USDC. Testnet only |
+| `send` | `{destination, xlm, memo?, real_money?}` (`memo`: text, at most 28 bytes; on mainnet `real_money: true` is required) | `{hash, opened, network}`; `opened` is true when the destination had no account and the payment opened it ([Opening a mainnet account](#opening-a-mainnet-account)) |
+| `disconnect` | `{namespace}` | `{disconnected}`: the app may no longer request payments without asking again |
+| `request/<id>` | `{}` | A pay request for the approval window: its state as `wallet/requests/<id>`, plus `request_id`, `app_name`, `app_origin`, `item_id`, `description`, `amount_usd`, `asset`, `destination`, `connected`, `wallet_exists`, `network_label`, `test_money`, `usdc_balance`, `pays_with` (`USDC` or `XLM`) and, paying with XLM, `quote_xlm` and `max_xlm` (or `quote_error`) |
+| `request/<id>/approve` | `{connect?}` (`connect: true` also allows the app to request payments from now on; needed the first time) | `{status: "processing"}`; the result shows in `request/<id>` |
+| `request/<id>/reject` | `{}` | `{status: "rejected"}` |

@@ -310,7 +310,10 @@ current does.
 
 A root without `publications.ticket` (a private or test root) is treated
 as publicly writable: publishing writes `apps/<name>` into it directly
-(`src/directory.rs`), with no payment.
+(`src/directory.rs`), with no payment. `POST /apps` then takes
+`{namespace, name?, description?}` and answers `{name, namespace,
+description?}`; `POST /apps/<name>/delete` removes the `apps/<name>` entry,
+only if this chassis wrote it (iroh-docs' same-author rule).
 
 
 ## Running a root

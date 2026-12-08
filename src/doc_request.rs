@@ -544,6 +544,11 @@ impl<T, E: std::fmt::Display> BadRequestContext<T> for std::result::Result<T, E>
     }
 }
 
+/// A refusal the caller can act on (400), with `message` as the reason.
+pub(crate) fn refused(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(BadRequest(message.into()))
+}
+
 /// The HTTP status for a failed request: 403 for a refused delete, 400 for a
 /// malformed request, otherwise 500.
 pub(crate) fn error_status(error: &anyhow::Error) -> &'static str {
@@ -602,6 +607,13 @@ mod error_status_tests {
         assert_eq!(error_status(&refused), "403 Forbidden");
         let internal = anyhow::anyhow!("disk full").context("storing blob");
         assert_eq!(error_status(&internal), "500 Internal Server Error");
+    }
+
+    #[test]
+    fn refusals_are_400() {
+        let refusal = refused("the fee is at least 0.02 USDC");
+        assert_eq!(error_status(&refusal), "400 Bad Request");
+        assert_eq!(refusal.to_string(), "the fee is at least 0.02 USDC");
     }
 }
 

@@ -47,10 +47,10 @@ in assuming a normal client/server API:
 - **Documents can point at other documents.** Every entry is still a
   `{hash, size}` blob pointer, but the blob it points to can hold
   `{namespace, ticket}` JSON naming another document. This is how chassis
-  builds collections with no
-  special-cased directory service: the apps registry is a document whose
-  entries point at other documents (the apps themselves); a chat app's
-  `topics/<name>` entries point at one document per topic. If you need
+  builds collections with no special-cased directory service: the
+  network's root names its presence and publications documents, each
+  publication entry carries a read ticket for the app it lists, and a chat
+  app's `topics/<name>` entries point at one document per topic. If you need
   "many of these," mint one document per item and keep pointers to them
   in a parent document, rather than inventing your own indexing scheme.
 
@@ -157,11 +157,15 @@ full mint-or-join pattern.
 
 **Charging for something:** see [PAYMENTS.md](PAYMENTS.md).
 
-**Chat or payments, if you're building inside the `create-app` sandbox**:
-ready-made, already-styled components (`chat-widget.js`, `payment-widget.js`)
-ship alongside the site's own files - prefer them over hand-writing either
-feature. They aren't part of chassis itself, so if you're building outside
-that sandbox, the raw patterns above are what you have.
+**Ready-made libraries:** `fauxql.js` (SQL over a document, see
+[FAUXQL.md](FAUXQL.md)), `chat-widget.js` and `payment-widget.js` (styled
+chat and payment components). Prefer them over hand-writing those
+features. They live under `libs/` in the network's root, and an app
+carries its own copy: the [upload page](#the-api) adds any of the three
+that `index.html` loads with `<script src>` but the upload leaves out,
+and the create-app sandbox ships them with the site. The master copies
+are in `clients/` in the chassis repository; an app that ships its own
+copy keeps it.
 
 ## Per-app origins
 
@@ -199,8 +203,7 @@ label (`nobody.news` becomes `nobody-news`). Browsers resolve
 - **Asset paths follow the same rule as API calls.** A relative
   `src`/`href` like `app.js` resolves against the page's directory, so it
   is right in every mounting in [URLs](#urls). What breaks is anything
-  built from `window.location.origin` or a guessed path depth. This has
-  broken real apps three separate times.
+  built from `window.location.origin` or a guessed path depth.
 - **A production reverse proxy in front of chassis can have its own,
   separate allowlist of which paths it forwards.** A file chassis itself
   serves correctly can still 404 at the public domain if whatever's
@@ -233,6 +236,10 @@ It is off unless the chassis is configured for Tenki, in one of two ways:
   the key and forwards this chassis's sandbox calls for it, after checking
   this chassis's endpoint id against its own allowlist
   (`BOTTOM_UP_TENKI_PROXY_WHITELIST_FILE`). No Tenki key on this chassis.
+  The proxying chassis answers `POST /tenki-proxy/<method>` over HTTP: a
+  JSON envelope signed with the caller's endpoint key, checked against
+  the allowlist, then forwarded to Tenki. Anywhere without
+  `BOTTOM_UP_TENKI_PROXY_WHITELIST_FILE` it answers 400.
 
 `GET /create-app/whitelist-status` reports which applies:
 `{mode: "direct" | "proxied" | "disabled", endpoint_id, whitelisted}`.
@@ -259,13 +266,13 @@ also answer on app origins:
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| GET/HEAD | `/` | - | The chassis's landing page (HTML): published apps, imported-but-unpublished apps, an add/import form. On an app's own origin, `/` is that app; see below |
+| GET/HEAD | `/` | - | The chassis's landing page (HTML): the network's Published apps (the publishers' apps first, then by latest amount paid, with days left; Publish update, Renew and Withdraw for apps this chassis can write), imported-but-unpublished apps, an add/import form. On an app's own origin, `/` is that app; see below |
 | GET/HEAD | `/stats.json` | - | Live stats snapshot, including transport byte-rate history. For people, not a stable contract |
 | GET/HEAD | `/stats-chart.html` | - | Live chart of transport rates (HTML) |
 | GET/HEAD | `/root-namespace` | - | `{namespace}`: the root document this chassis joined, or `null` if it runs on its own |
-| POST | `/doc?name=&ticket=&listed=&skip_shape_detection=` | Query only. With `ticket`, imports that document (read or write) under `name`; without, creates a new empty one. `listed` defaults to true (shown on the landing page); pass `listed=0` to keep it off | `{name, namespace, read_ticket, write_ticket?}` |
-| POST | `/apps` | `{namespace, name?, description?}`. Publishes (or re-publishes, e.g. to edit `description`) an already-imported namespace into the root document's registry, where every chassis finds it | `{name, namespace, description?}` |
-| POST | `/apps/<name>/delete` | - | `{name, deleted}`. Removes the registry entry. Only this chassis's own entry can be removed (the same author rule as `doc/<key>/delete`). Chassis that already hold the app keep it, demoted to Imported |
+| POST | `/doc?name=&ticket=&listed=&skip_shape_detection=` | Query only. With `ticket` (a doc ticket or an app ticket), imports that document (read or write) under `name`; without, creates a new empty one. `listed` defaults to true (shown on the landing page); pass `listed=0` to keep it off. `skip_shape_detection` (any value) skips waiting to see whether an imported document is an app, which takes several seconds for one that isn't; set it when you know it isn't (a chat topic, a data document) | `{name, namespace, read_ticket, write_ticket?}` |
+| POST | `/apps` | `{namespace, name?, description?, amount?, renew?, description_only?, request_id?}` | `{status, ...}`; see [Publishing](#publishing) |
+| POST | `/apps/<name>/delete` | - | `{name, deleted}`. Withdraws a published app: writes a withdrawal signed with the app's write key into the publications document, so its payments stop counting and the name is free. Free; needs this chassis to hold the app's write ticket; refused (400) for apps the publishers list. Chassis that already hold the app keep it, under Imported |
 | POST | `/imports/<namespace>/delete` | - | `{namespace, forgotten}`. Forgets a not-yet-published namespace on *this chassis only*; no author rule, since it can't affect any other chassis |
 | GET/HEAD | `/upload-app` | - | The Import app from files page (HTML). Only on the bare loopback origin with per-app origins on; 404 elsewhere, including through a proxy |
 | POST | `/upload-app` | `{name, files: [{path, content_base64}]}`. `index.html` is required; at most 50 files, plain names (letters, digits, `.`, `-`, `_`; no leading dot), and the request at most 8 MiB. A new name becomes a new app in Imported, with `topics.watch` and a private chat topic as for create-app. An existing Imported app this chassis can write is updated in place. Refused: a read-only import, a document that isn't an app, a published app, and a name another chassis published | `{name, namespace, updated, files, collection}`, or `{error}` with 400 |
@@ -276,6 +283,37 @@ also answer on app origins:
 
 A session is started by paying for it; those routes are in
 [PAYMENTS.md](PAYMENTS.md#routes).
+
+### Publishing
+
+Publishing lists an app for public sharing. A chassis can write in the
+network's Published list, paid from the chassis wallet in Stellar mainnet
+USDC; how the list is built is in
+[PUBLISHING-DESIGN.md](PUBLISHING-DESIGN.md#publishing-an-app). It takes
+several calls to `POST /apps`:
+
+1. `{namespace, name?, description?, amount?}` answers
+   `{status: "approve", request_id, amount}`, and the owner approves the
+   payment in the chassis wallet's approval window. `amount` (USD) defaults
+   to the minimum fee; more raises the app's place in the list.
+2. `{namespace, request_id}` answers `{status: "waiting", request_id}`
+   until the payment is made, then `{status: "published", name, tx}`.
+   Pay requests expire after 15 minutes.
+
+- **Nothing to pay:** a version already paid for, or an app the
+  publishers list, answers `{status: "published", name, charged: false,
+  note}` at step 1.
+- **`renew: true`** pays again for the version already listed, to extend
+  its listing.
+- **`description_only: true`** saves `description` as the app's
+  `app.description` and answers `{status: "saved", name}`, never paying.
+- **Refusals** are plain text: the name is held or reserved by another
+  app, the wallet is on a different network from the fee, there is no
+  chassis wallet, the amount is below the minimum, the payment was
+  declined or failed, or the pay request expired. Each comes back as 400
+  with the reason; 500 means a fault in chassis.
+
+Withdrawing is `POST /apps/<name>/delete`, above.
 
 **Namespace-scoped routes**, one set per document. Each answers at three
 places: `/<path>` on the app's own origin, `/<name>/<path>` if the

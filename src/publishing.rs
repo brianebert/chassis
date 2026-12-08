@@ -1206,11 +1206,11 @@ pub(crate) async fn handle_paid_publish(
     let app_info = snapshot
         .doc_namespace
         .get(&namespace.to_string())
-        .context("namespace is not known locally on this chassis; create or import it via /doc first")?;
+        .ok_or_else(|| refused("namespace is not known locally on this chassis; create or import it via /doc first"))?;
     let write_ticket_text = app_info
         .write_ticket
         .as_ref()
-        .context("this chassis does not hold write access to that namespace")?;
+        .ok_or_else(|| refused("this chassis does not hold write access to that namespace"))?;
     let Capability::Write(secret) = DocTicket::from_str(write_ticket_text)
         .context("parsing stored write ticket")?
         .capability
@@ -1219,7 +1219,7 @@ pub(crate) async fn handle_paid_publish(
     };
     let name = request.name.clone().unwrap_or_else(|| app_info.name.clone());
     if name.is_empty() || name.contains('/') {
-        anyhow::bail!("app name must be non-empty and must not contain '/'");
+        return Err(refused("app name must be non-empty and must not contain '/'"));
     }
     let app_doc = docs
         .open(namespace)
@@ -1241,13 +1241,13 @@ pub(crate) async fn handle_paid_publish(
     let pricing = list
         .pricing
         .clone()
-        .context("the root has no readable pricing/publish, so nothing can be published yet")?;
+        .ok_or_else(|| refused("the root has no readable pricing/publish, so nothing can be published yet"))?;
     let collection = get_doc_entry_hash(&app_doc, "app.collection")
         .await
-        .context("the app has no app.collection to publish")?;
+        .map_err(|error| refused(format!("the app has no app.collection to publish: {error:#}")))?;
     if let Some(holder) = list.by_name(&name) {
         if holder.namespace != namespace.to_string() {
-            anyhow::bail!("the name {name:?} is held by another app; withdraw-and-republish only frees it for its holder");
+            return Err(refused(format!("the name {name:?} is held by another app; withdraw-and-republish only frees it for its holder")));
         }
         if holder.grandfathered {
             return reply(serde_json::json!({
@@ -1269,10 +1269,10 @@ pub(crate) async fn handle_paid_publish(
     }
     if let Some(held) = list.held_name(&name) {
         if held.namespace != namespace.to_string() {
-            anyhow::bail!(
+            return Err(refused(format!(
                 "the name {name:?} is reserved for the app that held it until {}, so its owner can renew",
                 format_unix_date(held.held_until)
-            );
+            )));
         }
     }
     let memo = publication_memo(&name, namespace, collection);
@@ -1288,13 +1288,13 @@ pub(crate) async fn handle_paid_publish(
             let state = wallet_requests()
                 .get(id)
                 .map(|request| request.state.clone())
-                .context("no such pay request (they expire after 15 minutes)")?;
+                .ok_or_else(|| refused("no such pay request (they expire after 15 minutes)"))?;
             match state {
                 WalletRequestState::Pending | WalletRequestState::Processing => {
                     return reply(serde_json::json!({ "status": "waiting", "request_id": id }));
                 }
-                WalletRequestState::Rejected => anyhow::bail!("the payment was declined in the wallet"),
-                WalletRequestState::Failed { error } => anyhow::bail!("the payment failed: {error}"),
+                WalletRequestState::Rejected => return Err(refused("the payment was declined in the wallet")),
+                WalletRequestState::Failed { error } => return Err(refused(format!("the payment failed: {error}"))),
                 WalletRequestState::Paid { receipt } => Some(
                     receipt["tx_hash"]
                         .as_str()
@@ -1313,11 +1313,11 @@ pub(crate) async fn handle_paid_publish(
         // Pay.
         let network = pricing.network_config()?;
         if network.key != stellar().key {
-            anyhow::bail!(
+            return Err(refused(format!(
                 "publishing here is paid on {}, but this chassis's wallet is on {}",
                 network.label,
                 stellar().label
-            );
+            )));
         }
         if pricing.asset_issuer != stellar().usdc_issuer {
             anyhow::bail!("pricing/publish names a USDC issuer the chassis wallet doesn't pay with");
@@ -1325,12 +1325,12 @@ pub(crate) async fn handle_paid_publish(
         wallet::decode_stellar_account_id(&pricing.destination)
             .context("pricing/publish's destination is not a valid Stellar account")?;
         if wallet_config().is_none() {
-            anyhow::bail!("publishing is paid from the chassis wallet, and this chassis has no wallet");
+            return Err(refused("publishing is paid from the chassis wallet, and this chassis has no wallet"));
         }
         let minimum = pricing.current_minimum().context("pricing/publish has no prices")?;
         let amount = request.amount.unwrap_or(minimum);
         if !amount.is_finite() || wallet::to_stroops(amount)? < wallet::to_stroops(minimum)? {
-            anyhow::bail!("the fee is at least {minimum} USDC");
+            return Err(refused(format!("the fee is at least {minimum} USDC")));
         }
         let id = hex::encode(&wallet::generate_entropy()?[..16]);
         wallet_requests().insert(
@@ -1357,7 +1357,8 @@ pub(crate) async fn handle_paid_publish(
     let facts = fetch_tx_facts(&http, &horizon, &tx)
         .await?
         .context("Horizon doesn't know the payment yet; try again shortly")?;
-    check_payment(&facts, &pricing, &memo).context("the payment doesn't publish this app")?;
+    check_payment(&facts, &pricing, &memo)
+        .map_err(|error| refused(format!("the payment doesn't publish this app: {error:#}")))?;
     let proof = secret.sign(&publication_message(&name, namespace, collection));
     let read_ticket = app_doc
         .share(ShareMode::Read, AddrInfoOptions::RelayAndAddresses)
@@ -1466,7 +1467,7 @@ pub(crate) async fn handle_paid_withdraw(
         return Ok(false);
     };
     if app.grandfathered {
-        anyhow::bail!("{name} is listed by the root's publishers; only they can remove it");
+        return Err(refused(format!("{name} is listed by the root's publishers; only they can remove it")));
     }
     let tx = app.latest_tx.clone().context("published app has no payment")?;
     let namespace = iroh_docs::NamespaceId::from_str(&app.namespace).context("parsing app namespace")?;
@@ -1475,7 +1476,7 @@ pub(crate) async fn handle_paid_withdraw(
         .doc_namespace
         .get(&app.namespace)
         .and_then(|doc| doc.write_ticket.clone())
-        .context("this chassis does not hold write access to that app")?;
+        .ok_or_else(|| refused("this chassis does not hold write access to that app"))?;
     let Capability::Write(secret) = DocTicket::from_str(&write_ticket_text)
         .context("parsing stored write ticket")?
         .capability

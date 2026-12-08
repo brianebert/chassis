@@ -422,6 +422,7 @@ uses 403, a missing wallet or route uses 404, and the wrong method uses 405.
 | Route | Request | Response |
 |---|---|---|
 | `bitcoin` | `{}` | `{network, address, address_index, confirmed_sats, pending_sats, spendable_sats, recent: [{txid, net_sats, confirmed_at}], explorer_tx, faucet}` |
+| `bitcoin/birthday` | `{since}`: Unix time the wallet was first used | `{birthday}`; refused once the wallet's first scan has started. The bitcoin card asks for it when a wallet has none |
 | `bitcoin/send` | `{address, sats, fee_rate?}` (`fee_rate` in sat/vB; estimated when omitted) | `{txid, fee_sats, explorer_tx}` |
 | `swap/list` | `{}` | `{endpoint_id, window_secs, window_choices, swaps: [...]}`; see [The swap list](#the-swap-list) |
 | `swap/offer` | `{peer, btc_sats, usdc, window_secs?}`: the taker chassis's endpoint id, the bitcoin wanted in sats, the USDC offered, and the swap window in seconds (this chassis's default when omitted; refused outside the network's limits) | The new swap, or `{pending: true}` if it takes over 20 seconds (it keeps running; `swap/list` shows the result) |
