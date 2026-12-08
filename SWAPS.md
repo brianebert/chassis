@@ -126,9 +126,10 @@ for before forwarding to it. It still answers `chassis/bitcoin-rpc/1`
 its own network.
 
 - **The credentials stay on the serving chassis.** It forwards only
-  `getblockchaininfo`, `getblockhash`, `getblock`, `getrawtransaction`,
-  `getrawmempool`, `gettxspendingprevout`, `estimatesmartfee` and
-  `sendrawtransaction`, rebuilt
+  `getblockchaininfo`, `getblockhash`, `getblock`, `getblockheader`,
+  `getblockfilter`, `getrawtransaction`, `getrawmempool`,
+  `gettxspendingprevout`, `estimatesmartfee` and `sendrawtransaction`,
+  rebuilt
   from each call's method and params. Anything else (wallet calls, `stop`,
   `generatetoaddress`) refuses the whole request.
 - **Limits:** 6,000 calls a minute per client (each call in a batch
@@ -137,6 +138,20 @@ its own network.
   64 MiB per reply, enforced while bitcoind's reply is still being read.
   Each call is rebuilt in the shape chassis's own clients send: blocks
   only as raw hex or with transaction ids, never fully decoded.
+- **Blocks travel as raw bytes.** bitcoind returns a block as hex, twice
+  its size. A client (v17 on) asks the serving chassis to send long hex
+  results as raw bytes instead, and turns them back into hex itself; a
+  serving chassis that predates this just answers in JSON.
+- **Block filters.** With `blockfilterindex=1` in a bitcoind's
+  `bitcoin.conf`, the wallet scans by BIP 158 filter: it reads each
+  block's filter (about 20 KB on mainnet, against about 1.6 MB for the
+  block), checks it locally against its addresses, and fetches only the
+  blocks that may hold one of its transactions. A first mainnet scan
+  that read every block for hours takes minutes. Without the index (or
+  through a serving chassis older than v17), the wallet says so in its
+  log and reads whole blocks, checking again every 30 minutes; likewise
+  while bitcoind is still building the index, which it does once and which
+  takes hours on mainnet.
 - **`any` means anyone who can reach the serving chassis.** On the public
   network that is anyone running chassis. The calls only read the chain
   or broadcast a transaction, so the risk is load, not theft; list

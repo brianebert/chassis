@@ -39,6 +39,9 @@ const RPC_IROH_BATCH: usize = 10;
 /// on its way while one is read. More bought nothing on a link-limited path
 /// and queued replies long enough to trip RPC_FIRST_BYTE_TIMEOUT.
 const RPC_IROH_IN_FLIGHT: usize = 2;
+/// getblockhash and getblockfilter calls in one request: within a serving
+/// chassis's RPC_SERVE_BATCH_MAX, and about 2 MB of mainnet filters.
+const RPC_FILTER_BATCH: usize = 100;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const RPC_IROH_TIMEOUT: Duration = Duration::from_secs(120);
 /// See BitcoinRpc::mempool.
@@ -55,6 +58,8 @@ pub(crate) const RPC_SERVED_METHODS: &[&str] = &[
     "gettxspendingprevout",
     "estimatesmartfee",
     "sendrawtransaction",
+    "getblockheader",
+    "getblockfilter",
 ];
 const RPC_REQUEST_MAX: usize = 4 * 1024 * 1024;
 const RPC_REPLY_MAX: usize = 64 * 1024 * 1024;
@@ -289,6 +294,55 @@ impl BitcoinRpc {
         Ok(blocks)
     }
 
+    /// The hashes of blocks `from..=to`, in batches.
+    pub(crate) async fn block_hashes(&self, from: u32, to: u32) -> Result<Vec<BlockHash>> {
+        let mut hashes = Vec::new();
+        let heights: Vec<u32> = (from..=to).collect();
+        for group in heights.chunks(RPC_FILTER_BATCH) {
+            let calls: Vec<_> = group.iter().map(|h| ("getblockhash", serde_json::json!([h]))).collect();
+            for hash in self.batch(&calls).await? {
+                hashes.push(hash.as_str().context("getblockhash didn't return a hash")?.parse().context("parsing a block hash")?);
+            }
+        }
+        Ok(hashes)
+    }
+
+    /// The BIP 158 basic filters of these blocks, in order. An error
+    /// `is_filter_unavailable` recognizes means the bitcoind keeps none
+    /// (no blockfilterindex) or the serving chassis predates them.
+    pub(crate) async fn block_filters(&self, hashes: &[BlockHash]) -> Result<Vec<Vec<u8>>> {
+        let mut filters = Vec::new();
+        for group in hashes.chunks(RPC_FILTER_BATCH) {
+            let calls: Vec<_> = group.iter().map(|h| ("getblockfilter", serde_json::json!([h.to_string(), "basic"]))).collect();
+            for reply in self.batch(&calls).await? {
+                let filter = reply["filter"].as_str().context("getblockfilter has no filter")?;
+                filters.push(hex::decode(filter).context("getblockfilter's filter isn't hex")?);
+            }
+        }
+        Ok(filters)
+    }
+
+    /// One whole block, checked against its hash.
+    pub(crate) async fn block(&self, hash: &BlockHash) -> Result<Block> {
+        let raw = self.call("getblock", serde_json::json!([hash.to_string(), 0])).await?;
+        let block: Block = deserialize_hex(raw.as_str().context("getblock didn't return hex")?).context("decoding a block")?;
+        if block.block_hash() != *hash {
+            anyhow::bail!("bitcoind returned a different block than {hash}");
+        }
+        Ok(block)
+    }
+
+    /// A block's header, checked against its hash.
+    pub(crate) async fn block_header(&self, hash: &BlockHash) -> Result<bdk_wallet::bitcoin::block::Header> {
+        let raw = self.call("getblockheader", serde_json::json!([hash.to_string(), false])).await?;
+        let header: bdk_wallet::bitcoin::block::Header =
+            deserialize_hex(raw.as_str().context("getblockheader didn't return hex")?).context("decoding a block header")?;
+        if header.block_hash() != *hash {
+            anyhow::bail!("bitcoind returned a different header than {hash}");
+        }
+        Ok(header)
+    }
+
     pub(crate) async fn block_hash(&self, height: u32) -> Result<BlockHash> {
         let hash = self.call("getblockhash", serde_json::json!([height])).await?;
         hash.as_str().context("getblockhash didn't return a hash")?.parse().context("parsing a block hash")
@@ -494,6 +548,86 @@ async fn rpc_exchange(connection: &iroh::endpoint::Connection, envelope: &[u8]) 
     Ok(bytes)
 }
 
+/// Whether an error from `block_filters` means filters can't be had here
+/// (as opposed to a passing failure): bitcoind without blockfilterindex
+/// ("Index is not enabled") or still building it, or a serving chassis that
+/// doesn't serve getblockfilter yet.
+pub(crate) fn is_filter_unavailable(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("Index is not enabled")
+        || text.contains("still in the process of being indexed")
+        || text.contains("getblockfilter isn't served")
+        || text.contains("Method not found")
+}
+
+// ---- Raw bytes over iroh -------------------------------------------------
+//
+// bitcoind sends a block as hex, twice its size. A client that asks
+// (`"binary": true` in its request envelope) gets each long hex result -
+// whole blocks, raw transactions - as raw bytes after a JSON header instead:
+// BINARY_REPLY_MAGIC, the JSON's length (4 bytes, big-endian), the JSON with
+// each such result replaced by {"chassis_bin": [offset, length]}, then the
+// bytes. The client turns them back into hex, so nothing past
+// `post_over_iroh` changes. A serving chassis that predates this ignores the
+// field and answers in JSON, which the client still reads.
+
+const BINARY_REPLY_MAGIC: &[u8; 4] = b"CHB1";
+/// Results shorter than this stay hex: not worth it.
+const BINARY_MIN_HEX: usize = 1024;
+
+/// Encodes a JSON-RPC reply (one call's, or a batch's) with its long hex
+/// results as raw bytes.
+pub(crate) fn encode_binary_reply(mut reply: serde_json::Value) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut convert = |item: &mut serde_json::Value| {
+        let Some(text) = item.get("result").and_then(|r| r.as_str()) else { return };
+        if text.len() < BINARY_MIN_HEX || text.len() % 2 != 0 {
+            return;
+        }
+        let Ok(raw) = hex::decode(text) else { return };
+        item["result"] = serde_json::json!({ "chassis_bin": [bytes.len(), raw.len()] });
+        bytes.extend_from_slice(&raw);
+    };
+    match &mut reply {
+        serde_json::Value::Array(items) => items.iter_mut().for_each(&mut convert),
+        item => convert(item),
+    }
+    let json = serde_json::to_vec(&reply).unwrap_or_default();
+    let mut out = Vec::with_capacity(8 + json.len() + bytes.len());
+    out.extend_from_slice(BINARY_REPLY_MAGIC);
+    out.extend_from_slice(&(json.len() as u32).to_be_bytes());
+    out.extend_from_slice(&json);
+    out.extend_from_slice(&bytes);
+    out
+}
+
+/// Reads a reply from a serving chassis: plain JSON, or the binary form,
+/// whose raw results become hex again.
+pub(crate) fn decode_reply(bytes: &[u8]) -> Result<serde_json::Value> {
+    let Some(rest) = bytes.strip_prefix(BINARY_REPLY_MAGIC.as_slice()) else {
+        return serde_json::from_slice(bytes).context("the bitcoind chassis's reply isn't JSON");
+    };
+    let len = u32::from_be_bytes(rest.get(..4).context("a binary reply too short")?.try_into()?) as usize;
+    let json = rest.get(4..4 + len).context("a binary reply shorter than its header says")?;
+    let raw = &rest[4 + len..];
+    let mut reply: serde_json::Value = serde_json::from_slice(json).context("a binary reply's header isn't JSON")?;
+    let mut restore = |item: &mut serde_json::Value| -> Result<()> {
+        let Some(span) = item.get("result").and_then(|r| r.get("chassis_bin")).and_then(|b| b.as_array()) else { return Ok(()) };
+        let (offset, length) = match (span.first().and_then(|v| v.as_u64()), span.get(1).and_then(|v| v.as_u64())) {
+            (Some(offset), Some(length)) => (offset as usize, length as usize),
+            _ => anyhow::bail!("a binary result's span isn't two numbers"),
+        };
+        let slice = raw.get(offset..offset.checked_add(length).context("a binary span overflows")?).context("a binary span past the end")?;
+        item["result"] = hex::encode(slice).into();
+        Ok(())
+    };
+    match &mut reply {
+        serde_json::Value::Array(items) => items.iter_mut().try_for_each(&mut restore)?,
+        item => restore(item)?,
+    }
+    Ok(reply)
+}
+
 /// The most calls this chassis sends a serving chassis in a minute: under
 /// what a serving chassis allows (RPC_SERVE_CALLS_PER_PEER_PER_MINUTE), so a
 /// fast scan (small early blocks go quickly) waits its turn instead of
@@ -526,7 +660,7 @@ async fn pace_calls(peer: EndpointId, calls: u32) {
 async fn post_over_iroh(peer: EndpointId, network: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
     let endpoint = RPC_ENDPOINT.get().context("the iroh endpoint isn't up yet")?;
     pace_calls(peer, body.as_array().map_or(1, |calls| calls.len().max(1)) as u32).await;
-    let envelope = serde_json::to_vec(&serde_json::json!({ "network": network, "request": body }))?;
+    let envelope = serde_json::to_vec(&serde_json::json!({ "network": network, "request": body, "binary": true }))?;
     let (connection, kept) = rpc_connection(endpoint, peer, false).await?;
     let bytes = match rpc_exchange(&connection, &envelope).await {
         Ok(bytes) => bytes,
@@ -540,7 +674,7 @@ async fn post_over_iroh(peer: EndpointId, network: &str, body: &serde_json::Valu
         .with_context(|| format!("asking the bitcoind chassis {}", peer.fmt_short()))?,
         Err(error) => return Err(error.context(format!("asking the bitcoind chassis {}", peer.fmt_short()))),
     };
-    let reply: serde_json::Value = serde_json::from_slice(&bytes).context("the bitcoind chassis's reply isn't JSON")?;
+    let reply = decode_reply(&bytes)?;
     if let Some(error) = reply.get("chassis_error").and_then(|e| e.as_str()) {
         anyhow::bail!("the bitcoind chassis {} refused: {error}", peer.fmt_short());
     }
@@ -760,6 +894,12 @@ pub(crate) fn sanitize_rpc_request(body: &serde_json::Value) -> Result<(serde_js
                 (serde_json::json!([rebuilt]), false)
             }
             "estimatesmartfee" => (serde_json::json!([number_param(&params, 0, method)?]), false),
+            // 80 bytes, as hex.
+            "getblockheader" => (serde_json::json!([hex_param(&params, 0, method, Some(64))?, false]), false),
+            // A block's BIP 158 filter, about 20 KB on mainnet. Needs
+            // blockfilterindex=1 on the bitcoind; without it bitcoind says so
+            // and the client reads whole blocks instead.
+            "getblockfilter" => (serde_json::json!([hex_param(&params, 0, method, Some(64))?, "basic"]), false),
             "sendrawtransaction" => (serde_json::json!([hex_param(&params, 0, method, None)?]), false),
             _ => anyhow::bail!("{method} isn't served"),
         };
@@ -799,7 +939,8 @@ fn rate_limited(peer: EndpointId, calls: usize) -> bool {
     *count > RPC_SERVE_CALLS_PER_PEER_PER_MINUTE
 }
 
-async fn serve_rpc_request(peer: EndpointId, bytes: &[u8], v1: bool) -> Result<serde_json::Value> {
+/// The reply's bytes: JSON, or the binary form when the client asked.
+async fn serve_rpc_request(peer: EndpointId, bytes: &[u8], v1: bool) -> Result<Vec<u8>> {
     let envelope: serde_json::Value = serde_json::from_slice(bytes).context("not JSON")?;
     let envelope = if v1 { serde_json::json!({ "network": bitcoin_network()?.name, "request": envelope }) } else { envelope };
     let network = envelope.get("network").and_then(|n| n.as_str()).context("the request doesn't name a bitcoin network")?;
@@ -829,7 +970,11 @@ async fn serve_rpc_request(peer: EndpointId, bytes: &[u8], v1: bool) -> Result<s
         .await?;
     static SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
     let _slot = SLOTS.get_or_init(|| tokio::sync::Semaphore::new(RPC_SERVE_CONCURRENCY)).acquire().await?;
-    rpc.post_capped(request, RPC_REPLY_MAX).await
+    let reply = rpc.post_capped(request, RPC_REPLY_MAX).await?;
+    if envelope.get("binary").and_then(|b| b.as_bool()) == Some(true) {
+        return Ok(encode_binary_reply(reply));
+    }
+    Ok(serde_json::to_vec(&reply)?)
 }
 
 /// `v1`: the connection came in on BITCOIN_RPC_V1_ALPN.
@@ -851,8 +996,10 @@ impl iroh::protocol::ProtocolHandler for BitcoinRpcProtocol {
                     Ok(bytes) => serve_rpc_request(peer, &bytes, v1).await,
                     Err(error) => Err(anyhow::anyhow!("reading the request: {error}")),
                 };
-                let reply = reply.unwrap_or_else(|error| serde_json::json!({ "chassis_error": format!("{error:#}") }));
-                let _ = send.write_all(&serde_json::to_vec(&reply).unwrap_or_default()).await;
+                let reply = reply.unwrap_or_else(|error| {
+                    serde_json::to_vec(&serde_json::json!({ "chassis_error": format!("{error:#}") })).unwrap_or_default()
+                });
+                let _ = send.write_all(&reply).await;
                 let _ = send.finish();
             });
         }
@@ -863,6 +1010,45 @@ impl iroh::protocol::ProtocolHandler for BitcoinRpcProtocol {
 #[cfg(test)]
 mod rpc_serve_tests {
     use super::*;
+
+    #[test]
+    fn binary_replies_round_trip() {
+        let block_hex = "ab".repeat(2000);
+        let batch = serde_json::json!([
+            { "id": 0, "result": block_hex, "error": null },
+            { "id": 1, "result": "00ff", "error": null },
+            { "id": 2, "result": { "filter": "0102" }, "error": null },
+            { "id": 3, "result": "cd".repeat(600), "error": null },
+        ]);
+        let encoded = encode_binary_reply(batch.clone());
+        assert!(encoded.starts_with(BINARY_REPLY_MAGIC));
+        // The block travels as 2,000 bytes, not 4,000 characters.
+        assert!(encoded.len() < 2000 + 1200 + 300, "{}", encoded.len());
+        assert_eq!(decode_reply(&encoded).unwrap(), batch);
+        let single = serde_json::json!({ "id": 0, "result": block_hex, "error": null });
+        assert_eq!(decode_reply(&encode_binary_reply(single.clone())).unwrap(), single);
+        // Plain JSON, from a serving chassis that predates this, still reads.
+        assert_eq!(decode_reply(&serde_json::to_vec(&batch).unwrap()).unwrap(), batch);
+        // A span past the end is refused, not read.
+        let mut bad = encode_binary_reply(serde_json::json!({ "id": 0, "result": block_hex }));
+        bad.truncate(bad.len() - 10);
+        assert!(decode_reply(&bad).is_err());
+    }
+
+    #[test]
+    fn filter_calls_are_rebuilt() {
+        let hash = "00".repeat(32);
+        let (call, calls) = sanitize_rpc_request(&serde_json::json!({ "method": "getblockfilter", "params": [hash, "extended"], "id": 1 })).unwrap();
+        assert_eq!(call["params"], serde_json::json!([hash, "basic"]));
+        assert_eq!(calls, 1);
+        let (call, _) = sanitize_rpc_request(&serde_json::json!({ "method": "getblockheader", "params": [hash, true] })).unwrap();
+        assert_eq!(call["params"], serde_json::json!([hash, false]));
+        assert!(sanitize_rpc_request(&serde_json::json!({ "method": "getblockfilter", "params": ["xyz"] })).is_err());
+        assert!(is_filter_unavailable(&anyhow::anyhow!("getblockfilter: Index is not enabled for filtertype basic")));
+        assert!(is_filter_unavailable(&anyhow::anyhow!("the bitcoind chassis x refused: getblockfilter isn't served")));
+        assert!(is_filter_unavailable(&anyhow::anyhow!("Filter not found. Block filters are still in the process of being indexed.")));
+        assert!(!is_filter_unavailable(&anyhow::anyhow!("no answer in 20s")));
+    }
 
     #[test]
     fn only_served_methods_pass() {

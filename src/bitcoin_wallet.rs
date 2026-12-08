@@ -33,7 +33,7 @@ use super::*;
 use std::str::FromStr;
 
 use bdk_wallet::{
-    bitcoin::{bip32::Xpriv, secp256k1::Secp256k1, Address, Amount, BlockHash, FeeRate, Network, ScriptBuf, Transaction},
+    bitcoin::{bip32::Xpriv, secp256k1::Secp256k1, Address, Amount, BlockHash, FeeRate, Network, ScriptBuf, Transaction, Block},
     descriptor::IntoWalletDescriptor,
     miniscript::descriptor::KeyMapWrapper,
     chain::Merge,
@@ -591,9 +591,10 @@ async fn synced<'a>(
     };
     // At least one chunk per call, even past the deadline (the
     // birthday search can use it all up), so every call progresses.
-    // Over iroh, one batch at a time: a chunk is read whole before
-    // the deadline is looked at, and a serving chassis is slower.
-    let chunk = if rpc.is_peer() { rpc.batch_size() as u32 } else { RPC_SYNC_CHUNK };
+    // With block filters, a chunk is RPC_FILTER_CHUNK blocks' filters and
+    // only the blocks that match; without, whole blocks, and over iroh one
+    // batch at a time: a chunk is read whole before the deadline is looked
+    // at, and a serving chassis is slower.
     let mut first_chunk = true;
     while from <= tip {
         note_scan_progress(net.name, from - 1, tip);
@@ -601,30 +602,25 @@ async fn synced<'a>(
             return Err(StillScanning { height: from - 1, tip }.into());
         }
         first_chunk = false;
+        if filters_usable(rpc) {
+            let to = (from + RPC_FILTER_CHUNK - 1).min(tip);
+            match scan_with_filters(current, rpc, from, to).await {
+                Ok(()) => {
+                    current.persist();
+                    from = to + 1;
+                    continue;
+                }
+                Err(error) if is_filter_unavailable(&error) => {
+                    println!("chassis wallet: no block filters from this bitcoind ({error:#}); reading whole blocks");
+                    note_filters_unavailable(rpc);
+                }
+                Err(error) => return Err(reset_if_disconnected(current, &key, seed, net, error)),
+            }
+        }
+        let chunk = if rpc.is_peer() { rpc.batch_size() as u32 } else { RPC_SYNC_CHUNK };
         let to = (from + chunk - 1).min(tip);
         for (height, block) in rpc.blocks(from, to).await? {
-            let follows = match current.rpc_tip {
-                Some((last, _)) => last + 1 == height,
-                None => height == 1,
-            };
-            let applied = if follows {
-                current.wallet.apply_block(&block, height).map_err(|error| anyhow::anyhow!("{error}"))
-            } else {
-                // The first block of a scan from the birthday: joined
-                // to the only block the wallet has, genesis.
-                let base = current.wallet.latest_checkpoint().block_id();
-                current.wallet.apply_block_connected_to(&block, height, base).map_err(|error| anyhow::anyhow!("{error}"))
-            };
-            if let Err(error) = applied {
-                // The saved chain and bitcoind's no longer agree, and no
-                // later block will connect either: start again, rather than
-                // fail the same way on every look.
-                eprintln!("chassis wallet: bitcoin block {height} doesn't connect to the saved wallet ({error}); rescanning from the wallet's birthday");
-                *current = BitcoinState::fresh(key, seed, net)?;
-                current.persist();
-                anyhow::bail!("the saved bitcoin wallet didn't match the chain, so it's reading the chain again from the wallet's birthday");
-            }
-            current.rpc_tip = Some((height, block.block_hash()));
+            apply_scanned_block(current, &block, height).map_err(|error| reset_if_disconnected(current, &key, seed, net, error))?;
         }
         // Saved chunk by chunk, so a restart mid-scan resumes too.
         current.persist();
@@ -636,6 +632,124 @@ async fn synced<'a>(
     current.scanned = true;
     current.persist();
     Ok(&mut current.wallet)
+}
+
+/// Blocks whose filters one step of a filter scan reads.
+const RPC_FILTER_CHUNK: u32 = 500;
+
+/// A block failed to connect to the saved wallet: marks the error so
+/// `reset_if_disconnected` starts the wallet over.
+#[derive(Debug)]
+struct Disconnected(String);
+
+impl std::fmt::Display for Disconnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for Disconnected {}
+
+/// Applies one block from bitcoind to the wallet and moves the scan's place
+/// to it: straight on from the last block applied, or (the first block of a
+/// scan from the birthday, a block a filter picked out, or a header marking
+/// a chunk's end) joined to the wallet's latest checkpoint.
+fn apply_scanned_block(current: &mut BitcoinState, block: &Block, height: u32) -> Result<()> {
+    let follows = match current.rpc_tip {
+        Some((last, _)) => last + 1 == height,
+        None => height == 1,
+    };
+    let applied = if follows {
+        current.wallet.apply_block(block, height).map_err(|error| error.to_string())
+    } else {
+        let base = current.wallet.latest_checkpoint().block_id();
+        current.wallet.apply_block_connected_to(block, height, base).map_err(|error| error.to_string())
+    };
+    applied.map_err(|error| Disconnected(format!("block {height}: {error}")))?;
+    current.rpc_tip = Some((height, block.block_hash()));
+    Ok(())
+}
+
+/// The saved chain and bitcoind's no longer agree, and no later block
+/// will connect either: start again, rather than fail the same way on
+/// every look. Other errors pass through.
+fn reset_if_disconnected(
+    current: &mut BitcoinState,
+    key: &(String, &'static str),
+    seed: &wallet::Seed,
+    net: &BitcoinNetwork,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let Some(disconnected) = error.downcast_ref::<Disconnected>() else { return error };
+    eprintln!("chassis wallet: bitcoin {disconnected} doesn't connect to the saved wallet; rescanning from the wallet's birthday");
+    match BitcoinState::fresh(key.clone(), seed, net) {
+        Ok(fresh) => {
+            *current = fresh;
+            current.persist();
+            anyhow::anyhow!("the saved bitcoin wallet didn't match the chain, so it's reading the chain again from the wallet's birthday")
+        }
+        Err(fresh_error) => fresh_error,
+    }
+}
+
+/// Every script the wallet watches: addresses handed out and the lookahead
+/// past them.
+fn watched_scripts(wallet: &Wallet) -> Vec<ScriptBuf> {
+    wallet.spk_index().inner().all_spks().values().cloned().collect()
+}
+
+/// Reads blocks `from..=to` through their BIP 158 filters: each block's
+/// filter (about 20 KB on mainnet) says whether it might hold one of the
+/// wallet's scripts, and only those blocks are fetched whole. A block that
+/// pays the wallet can reveal addresses past the lookahead, so the scripts
+/// are refreshed after each block applied. The chunk's last block is then
+/// recorded by its header alone, so the wallet knows the chain got there.
+async fn scan_with_filters(current: &mut BitcoinState, rpc: &BitcoinRpc, from: u32, to: u32) -> Result<()> {
+    let hashes = rpc.block_hashes(from, to).await?;
+    let filters = rpc.block_filters(&hashes).await?;
+    let mut scripts = watched_scripts(&current.wallet);
+    for (offset, (hash, filter)) in hashes.iter().zip(&filters).enumerate() {
+        let height = from + offset as u32;
+        let matched = bdk_wallet::bitcoin::bip158::BlockFilter::new(filter)
+            .match_any(hash, scripts.iter().map(|script| script.as_bytes()))
+            .map_err(|error| anyhow::anyhow!("reading block {height}'s filter: {error}"))?;
+        if !matched {
+            continue;
+        }
+        let block = rpc.block(hash).await?;
+        apply_scanned_block(current, &block, height)?;
+        scripts = watched_scripts(&current.wallet);
+    }
+    if current.rpc_tip.map(|(height, _)| height) != Some(to) {
+        let last = hashes.last().context("no blocks in the chunk")?;
+        let header = rpc.block_header(last).await?;
+        apply_scanned_block(current, &Block { header, txdata: Vec::new() }, to)?;
+    }
+    Ok(())
+}
+
+/// Bitcoinds found to keep no filters, and when: their scans read whole
+/// blocks, and look again after FILTER_RECHECK (an index can be added).
+static FILTERS_UNAVAILABLE: std::sync::Mutex<Option<HashMap<String, Instant>>> = std::sync::Mutex::new(None);
+const FILTER_RECHECK: Duration = Duration::from_secs(30 * 60);
+
+fn filters_usable(rpc: &BitcoinRpc) -> bool {
+    let key = format!("{rpc:?}");
+    let mut map = FILTERS_UNAVAILABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    match map.get(&key) {
+        Some(at) if at.elapsed() < FILTER_RECHECK => false,
+        Some(_) => {
+            map.remove(&key);
+            true
+        }
+        None => true,
+    }
+}
+
+fn note_filters_unavailable(rpc: &BitcoinRpc) {
+    let mut map = FILTERS_UNAVAILABLE.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(HashMap::new).insert(format!("{rpc:?}"), Instant::now());
 }
 
 /// GET-like status for the wallet page: the next unused receive address,
