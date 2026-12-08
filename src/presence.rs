@@ -467,7 +467,7 @@ pub(crate) struct RootJoin {
 /// instead, whether the old one comes from `BOTTOM_UP_ROOT_TICKET` (as
 /// installed launchd jobs have it) or from `ROOT_NAMESPACE_FILE`. Filled in
 /// by the release that moves the fleet to a publishers-only root
-/// (PUBLISHING-DESIGN.md, "Moving to the new root").
+/// (PUBLISHING-DESIGN.md, "Replaced roots").
 pub(crate) const ROOT_SUCCESSORS: &[(&str, &str)] = &[
     // The shared public root (writable by every chassis) -> the
     // publishers-only root, read-only to everyone else (v14, 2026-12-07).

@@ -153,10 +153,18 @@ curl -fsS -H 'Content-Type: application/json' -d "$COLLECTION" $CHASSIS/hello/do
 ```
 
 Every chassis holding the document picks up the change. So far that's only
-yours: to list the app in the shared registry so other chassis find it,
-publish it from your chassis's landing page (`POST /apps` in
-[API.md](API.md#the-api)). A page's own JavaScript calls the same routes
-relative to itself; [API.md](API.md#urls) has the helpers.
+yours. A page's own JavaScript calls the same routes relative to itself;
+[API.md](API.md#urls) has the helpers.
+
+To list the app in the network's Published list so other chassis find it,
+publish it from your chassis's landing page. Publishing is paid: at least
+$0.02 in mainnet USDC from the chassis wallet, for 30 days, and each
+update or renewal pays again. Installs start on testnet, so first switch
+the wallet to mainnet on the wallet page, open its Stellar account and
+fund it with XLM and USDC ([PAYMENTS.md](PAYMENTS.md#opening-a-mainnet-account)); then approve the
+payment when the landing page asks. Until then the app works on your
+chassis and on any chassis you share its ticket with. How listing works:
+[PUBLISHING-DESIGN.md](PUBLISHING-DESIGN.md).
 
 ## Build from source
 

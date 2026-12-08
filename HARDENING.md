@@ -44,7 +44,7 @@ Read this first. Several things that look like holes are deliberate.
    front (see Done).
 
 2. **Every chassis writes two shared documents; only publishers write the
-   root.** Since v14 the installer ships a *read* ticket for the root
+   root.** The installer ships a *read* ticket for the root
    (`e134863b…`, `ROOT_TICKET` in `install-chassis.sh`), which holds the
    publication fee, the libraries, the grandfathered apps and the tickets
    of two documents every chassis can write: the publications document
@@ -68,12 +68,11 @@ Read this first. Several things that look like holes are deliberate.
    - **Revocation.** Write capabilities can't be revoked in iroh-docs; the
      remedy is a new document named from the root.
 
-   Before v14 the installer shipped *write* access to a shared root
-   (`28f7400e…`), where any writer could point a published name at their
-   own app (last writer wins). That root is abandoned: chassis on v14 move
-   off it (`ROOT_SUCCESSORS`, `src/presence.rs`), and nothing new reads
-   it, but chassis still on older releases do, and anyone can still write
-   it.
+   The previous shared root (`28f7400e…`) gave every chassis write
+   access. Current releases move off it (`ROOT_SUCCESSORS`,
+   `src/presence.rs`) and nothing current reads it, but anyone can still
+   write it, so chassis on releases before v14 see whatever is written
+   there.
 
 3. **Write capabilities are bearer secrets.** Whoever holds a document's
    write ticket can write it, from anywhere, forever (see 2). Never paste
@@ -144,9 +143,9 @@ Read this first. Several things that look like holes are deliberate.
   build left world-readable the next time they write it. Tests:
   `provider::tests`.
 - **Request framing is unambiguous or refused.** chassis only
-  understands `Content-Length` bodies. It used to treat a chunked body as
-  empty and an unparseable `Content-Length` as zero, the classic setup for
-  request smuggling behind a proxy. Now, before any body is read
+  understands `Content-Length` bodies, so anything else is refused rather
+  than guessed at (treating a chunked body as empty is the classic setup
+  for request smuggling behind a proxy). Before any body is read
   (`read_request_headers` / `request_body_length`, `src/host.rs`):
   - any `Transfer-Encoding` header gets 400, whatever its value and
     whatever else the request says;
@@ -280,8 +279,9 @@ Most important first.
    collection, `POST /collection` with `base`, then set `app.collection`.
    There is no compare-and-swap, so two writers (two tabs, or two chassis
    holding the same write capability) can start from the same base, and
-   the second write silently drops the first's change. The same
-   last-writer-wins rule decides `apps/<name>` races in the root document.
+   the second write silently drops the first's change. (Published names
+   aren't decided this way: the earliest valid payment holds a name, see
+   [PUBLISHING-DESIGN.md](PUBLISHING-DESIGN.md#names-withdrawal-and-descriptions).)
    Options, cheapest first:
    - **One writer per document.** Keep each write capability on one chassis;
      an in-process mutex then fully fixes the same-chassis case.
@@ -292,11 +292,10 @@ Most important first.
      item so iroh-docs' per-key last-writer-wins is correct by itself.
      The most work, and the only option that needs no coordination.
 
-9. **Paid publishing and the root switch are switched on (v14) but not
-   audited.** Payment checks, name holding, listing periods and the
-   switch to a new root (`ROOT_SUCCESSORS`, `src/presence.rs`) were tested
-   on test chassis and rehearsed on throwaways before the release; no real
-   mainnet publication payment had been made through it yet.
+9. **Paid publishing isn't audited.** Payment checks, name holding,
+   listing periods and the move to a successor root (`ROOT_SUCCESSORS`,
+   `src/presence.rs`) are tested on test chassis and throwaway roots, not
+   reviewed by anyone outside the project.
 
 10. **The installer's trust anchors are only as good as the release.**
     The root ticket and the default bitcoind peer are constants in a

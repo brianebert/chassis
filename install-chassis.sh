@@ -240,7 +240,7 @@ ensure_plist_env() {
     fi
   done
   # A job still joined to a replaced public root moves to the current one
-  # (PUBLISHING-DESIGN.md, "Moving to the new root"). Only an exact old
+  # (PUBLISHING-DESIGN.md, "Replaced roots"). Only an exact old
   # public ticket is swapped: a job pointed at any other root keeps it.
   local current_root replaced
   current_root="$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:BOTTOM_UP_ROOT_TICKET" "$plist" 2>/dev/null || true)"
