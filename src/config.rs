@@ -125,8 +125,6 @@ pub(crate) const HOST_MAX_CONCURRENT_CONNECTIONS: usize = 256;
 pub(crate) const ON_DEMAND_STALL_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const DEFAULT_APP_COLLECTION_HASH: &str =
     "55fdcd9242b25a2b8ae9943e32407995ba5adffcbd030595f1e7d41009bde0c4";
-pub(crate) const DEFAULT_CKEDITOR_HASH: &str =
-    "7fdc9cbd4e91adea8315239a3cbc61a5367a06a8c180f3480f57846dbaab575b";
 // Reserved so a registered document can never shadow a fixed top-level route
 // (those are matched before the by-name lookup, so a colliding name would
 // just be permanently unreachable rather than causing a conflict).

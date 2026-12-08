@@ -322,12 +322,6 @@ only if this chassis wrote it (iroh-docs' same-author rule).
   Publishers need it only to change the root (prices, libraries,
   grandfathered apps, replacing the presence or publications document),
   not for anyone to publish, so 4939 doesn't have to be online.
-- **`tools/root-setup.py`** creates a root and its publications document
-  on a running chassis through its own HTTP routes, and writes
-  `pricing/publish`, `publications.ticket`, `presence.ticket`, `libs/` and
-  `grandfathered/`. Both write tickets go to a mode-600 file, never
-  printed. Use it against a throwaway chassis and test names for anything
-  but the real root.
 - **Horizon** is configurable (`BOTTOM_UP_STELLAR_HORIZON_URL`), defaulting
   to SDF's public server for the network.
 

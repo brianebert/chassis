@@ -187,9 +187,6 @@ async fn real_main() -> Result<()> {
     if args.get(1).map(String::as_str) == Some("present") {
         return present_from_collections(&store, &args[2..]).await;
     }
-    if args.get(1).map(String::as_str) == Some("build-app") {
-        return build_app_collection(&repo_root, &store, args.get(2).map(String::as_str)).await;
-    }
     if args.get(1).map(String::as_str) == Some("doc-index-set-app") {
         let namespace = args
             .get(2)
@@ -229,7 +226,7 @@ async fn real_main() -> Result<()> {
     }
 
     anyhow::bail!(
-        "usage: bottom_up [doc-index-import <ticket> | relay-check <endpoint-id> [docs|blobs|gossip|raw-alpn] | doc-index-set-app <namespace> [hash] | doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash> | build-app [ckeditor-hash] | present [app root pages addr] | watch-namespace-directory <directory-doc-ticket> <key-prefix> | create-root-document | create-document | build-app-from-dir <dir>]"
+        "usage: bottom_up [doc-index-import <ticket> | relay-check <endpoint-id> [docs|blobs|gossip|raw-alpn] | doc-index-set-app <namespace> [hash] | doc-index-set-entries <namespace> <app-hash> <root-page-hash> <pages-hash> | present [app root pages addr] | watch-namespace-directory <directory-doc-ticket> <key-prefix> | create-root-document | create-document | build-app-from-dir <dir>]"
     )
 }
 

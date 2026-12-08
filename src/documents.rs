@@ -34,51 +34,8 @@ pub(crate) async fn present_from_collections(store: &FsStore, args: &[String]) -
     Ok(())
 }
 
-pub(crate) async fn build_app_collection(
-    repo_root: &Path,
-    store: &FsStore,
-    ckeditor_hash: Option<&str>,
-) -> Result<()> {
-    let ckeditor_hash = Hash::from_str(ckeditor_hash.unwrap_or(DEFAULT_CKEDITOR_HASH))
-        .context("parsing ckeditor hash")?;
-    store.get_bytes(ckeditor_hash).await.context(
-        "ckeditor blob is not local; pass a local ckeditor blob hash or import the app first",
-    )?;
-
-    let index_bytes = tokio::fs::read(repo_root.join("migration/tss-iroh/hierarchy_index.html"))
-        .await
-        .context("reading hierarchy_index.html")?;
-    let styles_bytes = tokio::fs::read(repo_root.join("migration/tss-iroh/hierarchy_styles.css"))
-        .await
-        .context("reading hierarchy_styles.css")?;
-    let client_bytes = tokio::fs::read(repo_root.join("migration/tss-iroh/collection_client.js"))
-        .await
-        .context("reading collection_client.js")?;
-
-    let mut collection = Collection::default();
-    let index_hash = add_raw_blob(store, Bytes::from(index_bytes), "index.html").await?;
-    let styles_hash = add_raw_blob(store, Bytes::from(styles_bytes), "styles.css").await?;
-    let client_hash = add_raw_blob(store, Bytes::from(client_bytes), "client.js").await?;
-    collection.push("index.html".to_string(), index_hash);
-    collection.push("styles.css".to_string(), styles_hash);
-    collection.push("client.js".to_string(), client_hash);
-    collection.push("ckeditor.js".to_string(), ckeditor_hash);
-    let app_hash = store_collection_hash(store, collection, "app").await?;
-    store
-        .as_ref()
-        .sync_db()
-        .await
-        .context("syncing app collection build")?;
-    println!("app collection hash: {app_hash}");
-    verify_collection(store, app_hash, "app").await?;
-    Ok(())
-}
-
-/// Like `build_app_collection`, but reads all four files directly from an
-/// arbitrary directory instead of the hardcoded migration/tss-iroh paths
-/// and a pre-known ckeditor blob hash - for building an app.collection from
-/// a self-contained app repo (e.g. one that vendors its own ckeditor.js)
-/// rather than bottom_up's own built-in tss-shaped presenter.
+/// Builds an app.collection from the four files in `source_dir`
+/// (index.html, styles.css, client.js, ckeditor.js) and prints its hash.
 pub(crate) async fn build_app_collection_from_dir(store: &FsStore, source_dir: &Path) -> Result<()> {
     let index_bytes = tokio::fs::read(source_dir.join("index.html"))
         .await
@@ -266,8 +223,7 @@ pub(crate) async fn create_root_document(repo_root: &Path, store: &FsStore) -> R
     let write_ticket_path = bottom_up_dir.join("root-write-ticket.txt");
     write_private_file(&write_ticket_path, write_ticket.to_string().as_bytes())?;
     println!(
-        "\nroot write ticket saved to {} (mode 600) for the publishers; keep a copy offline.\n\
-         tools/root-setup.py sets up a publishers-only root (pricing, libraries, publications) on a running chassis.",
+        "\nroot write ticket saved to {} (mode 600) for the publishers; keep a copy offline.",
         write_ticket_path.display()
     );
     Ok(())
