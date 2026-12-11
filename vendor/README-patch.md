@@ -63,14 +63,25 @@ never waits on it, unlike the earlier `spawn_blocking`-based version of
 this patch, which could make a graceful `kill -INT` restart itself hang
 for a chosen duration once a hang had occurred.
 
+Which code still reaches this patched copy: iroh itself uses netwatch 0.20
+with netdev 0.48, and netdev 0.48 compiles the Wi-Fi query only with its
+non-default `apple-wifi-extra` feature. Nothing in chassis's dependency
+tree turns that feature on (`cargo tree -e features -i netdev@0.48.1`), so
+iroh's own interface monitoring never makes the call. This patched 0.45
+copy is still used by iroh-services 1.0, through portmapper and netwatch
+0.19, which do make it. netdev 0.48's `get_wifi_transmit_rate`
+(`src/os/macos/wifi.rs`) is still unbounded, so if anything ever enables
+`apple-wifi-extra`, it needs the same patch.
+
 Root cause is upstream, in `netdev`. Draft issue at
 `vendor/upstream-issues/netdev-wifi-transmit-rate-hang.md`, not yet filed.
 This is a local mitigation until that's fixed there.
 
 Applied via `[patch.crates-io]` in `../Cargo.toml`. To drop this patch once
+nothing uses netdev 0.45 (iroh-services moves past netwatch 0.19) or
 upstream ships an equivalent fix: remove its line from the
-`[patch.crates-io]` block, delete `vendor/netdev-0.45.0/`, bump the
-`netdev`/`iroh` versions, and confirm `cargo build` still resolves cleanly.
+`[patch.crates-io]` block, delete `vendor/netdev-0.45.0/`, and confirm
+`cargo build` still resolves cleanly.
 
 ## 2. iroh-gossip: disconnect a peer that never became active
 

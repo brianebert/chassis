@@ -707,7 +707,12 @@ loaded the saved state and caught up on the blocks since.
   back to the relay. The stall is handled by `rpc_exchange`: a reply must
   start within `RPC_FIRST_BYTE_TIMEOUT` (20 s; the serving chassis answers
   once bitcoind has, in milliseconds), else `post_over_iroh` drops the kept
-  connection and sends the request once more on a new one. Measured from a
+  connection and sends the request once more on a new one. The rest of the
+  reply is read with repeated `read()` calls, refused past `RPC_REPLY_MAX`
+  and bounded by `RPC_IROH_TIMEOUT`; not with `read_to_end()`, which from
+  noq 1.7 fails with "closed stream" when the first `read()` already
+  reached the end of the stream, as it does for any short reply
+  (n0-computer/noq#945). Measured from a
   laptop to the mini: direct within seconds, then about 1 to 1.3 MB/s,
   the same as SSH over that path (the mini's uplink is the limit). Four
   block requests in flight gained nothing there and, with replies queued

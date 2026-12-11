@@ -538,12 +538,23 @@ async fn rpc_exchange(connection: &iroh::endpoint::Connection, envelope: &[u8]) 
     let (mut recv, mut bytes, ended) = tokio::time::timeout(RPC_FIRST_BYTE_TIMEOUT, started)
         .await
         .map_err(|_| anyhow::anyhow!("no answer in {}s", RPC_FIRST_BYTE_TIMEOUT.as_secs()))??;
+    // The rest with read(), not read_to_end(): from noq 1.7, read_to_end()
+    // after a read() that already reached the end of the stream fails with
+    // "closed stream" instead of returning nothing.
     if !ended {
-        let rest = tokio::time::timeout(RPC_IROH_TIMEOUT, recv.read_to_end(RPC_REPLY_MAX.saturating_sub(bytes.len())))
+        let rest = async {
+            let mut chunk = vec![0u8; 64 * 1024];
+            while let Some(n) = recv.read(&mut chunk).await.context("reading the bitcoind chassis's reply")? {
+                if bytes.len() + n > RPC_REPLY_MAX {
+                    anyhow::bail!("the bitcoind chassis's reply is over {} MiB", RPC_REPLY_MAX / (1024 * 1024));
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            anyhow::Ok(())
+        };
+        tokio::time::timeout(RPC_IROH_TIMEOUT, rest)
             .await
-            .map_err(|_| anyhow::anyhow!("the reply took more than {}s", RPC_IROH_TIMEOUT.as_secs()))?
-            .context("reading the bitcoind chassis's reply")?;
-        bytes.extend_from_slice(&rest);
+            .map_err(|_| anyhow::anyhow!("the reply took more than {}s", RPC_IROH_TIMEOUT.as_secs()))??;
     }
     Ok(bytes)
 }
