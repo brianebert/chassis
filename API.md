@@ -185,7 +185,9 @@ label (`nobody.news` becomes `nobody-news`). Browsers resolve
   document).
 - **Old prefixed paths still work.** `/<name>/...` and
   `/documents/<ns>/...` still answer for fetches. A navigation to them
-  redirects to the root form on the app's own origin.
+  redirects to the root form on the app's own origin. A path in folders
+  that matches one of the app's own files (`/assets/logo.png`) is that
+  file, even when its first folder has another app's name.
 - **Storage is per app.** localStorage, cookies and IndexedDB are
   this app's alone. Data an app saved before this was on
   `127.0.0.1:<port>` and stays there, so the app doesn't see it on its
@@ -275,7 +277,7 @@ also answer on app origins:
 | POST | `/apps/<name>/delete` | - | `{name, deleted}`. Withdraws a published app: writes a withdrawal signed with the app's write key into the publications document, so its payments stop counting and the name is free. Free; needs this chassis to hold the app's write ticket; refused (400) for apps the publishers list. Chassis that already hold the app keep it, under Imported |
 | POST | `/imports/<namespace>/delete` | - | `{namespace, forgotten}`. Forgets a not-yet-published namespace on *this chassis only*; no author rule, since it can't affect any other chassis |
 | GET/HEAD | `/upload-app` | - | The Import app from files page (HTML). Only on the bare loopback origin with per-app origins on; 404 elsewhere, including through a proxy |
-| POST | `/upload-app` | `{name, files: [{path, content_base64}]}`. `index.html` is required; at most 50 files, plain names (letters, digits, `.`, `-`, `_`; no leading dot), and the request at most 8 MiB. A new name becomes a new app in Imported, with `topics.watch` and a private chat topic as for create-app. An existing Imported app this chassis can write is updated in place. Refused: a read-only import, a document that isn't an app, a published app, and a name another chassis published | `{name, namespace, updated, files, collection}`, or `{error}` with 400 |
+| POST | `/upload-app` | `{name, files: [{path, content_base64}]}`. `index.html` is required; at most 50 files, and the request at most 8 MiB. A `path` is a file name, or names joined by `/` for files in folders (`assets/logo.png`): each name uses letters, digits, `.`, `-` and `_`, can't start with a dot, and is at most 100 characters; the whole path is at most 200. A top-level folder can't be named `blob`, `collection`, `create-app`, `documents` or `wallet`. A new name becomes a new app in Imported, with `topics.watch` and a private chat topic as for create-app. An existing Imported app this chassis can write is updated in place. Refused: a read-only import, a document that isn't an app, a published app, and a name another chassis published | `{name, namespace, updated, files, collection}`, or `{error}` with 400 |
 | GET/HEAD | `/create-app` | - | The [Create app](#create-app) chat UI (HTML) |
 | GET/HEAD | `/create-app/whitelist-status` | - | `{mode, endpoint_id, whitelisted}`; see [Create app](#create-app) |
 | GET/HEAD | `/create-app/<id>/status` | - | `{status, preview_url, namespace, name, error, ...}`. `status` is one of `verifying_payment`, `launching`, `ready` (preview up), `publishing`, `published`, `budget_exhausted`, `stopped`, `failed`. 404 for an unknown id |
@@ -335,4 +337,4 @@ always. `<path>` below is the part after that mount:
 | GET/HEAD | `collection/<hash>` | - | `{hash, entries: [{name, hash}, ...]}` |
 | GET/HEAD | `blob/<hash>[/<name>]` | - | The raw bytes. With `<name>`, `Content-Type` follows its extension |
 | GET/HEAD | (empty) or `index.html` | - | The app's `index.html`, from the collection `app.collection` points at |
-| GET/HEAD | `<bare-asset-name>` | - | Any other single-segment file from `app.collection` (`.css`, `.js`, images, etc.). |
+| GET/HEAD | `<file>` | - | Any other file from `app.collection` (`.css`, `.js`, images, etc.), by its name, or its path for a file in folders (`assets/logo.png`). Not under a top-level `blob`, `collection`, `create-app`, `documents` or `wallet` folder |

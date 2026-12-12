@@ -225,7 +225,9 @@ CSS and JavaScript that calls its own chassis's HTTP API.
 
 To install one you wrote, use **Import app from files** on the landing
 page: pick `index.html` and its other files (by convention `<app>.css`
-and `<app>.js`), and they become an app under Imported, ready to publish.
+and `<app>.js`), or the app's folder with `index.html` at its top (files
+in subfolders keep their paths, like `assets/logo.png`), and they become
+an app under Imported, ready to publish.
 The page exists only on a chassis with per-app origins on
 (`BOTTOM_UP_APP_ORIGINS=1`), which the installer and the `.pkg` set. A
 chassis built from source without it can install an app the way the

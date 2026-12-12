@@ -19,6 +19,7 @@ pub(crate) const UPLOAD_APP_PAGE: &str = include_str!("pages/upload_app.html");
 /// MAX_HOST_BODY_BYTES (8 MB, about 6 MB of files once base64-encoded).
 const UPLOAD_MAX_FILES: usize = 50;
 const UPLOAD_MAX_NAME: usize = 100;
+const UPLOAD_MAX_PATH: usize = 200;
 
 #[derive(Deserialize)]
 struct UploadRequest {
@@ -32,17 +33,29 @@ struct UploadFile {
     content_base64: String,
 }
 
-/// A file name the app collection can serve: one plain path segment, no
-/// hidden files, nothing that could climb out of the app.
+/// A file path the app collection can serve: a plain name, or names
+/// joined by `/` for files in folders (`assets/logo.png`). No hidden files
+/// or folders, nothing that could climb out of the app, and no folder the
+/// chassis routes itself.
 pub(crate) fn upload_file_name_problem(name: &str) -> Option<String> {
-    if name.is_empty() || name.len() > UPLOAD_MAX_NAME {
-        return Some(format!("file name {name:?} must be 1 to {UPLOAD_MAX_NAME} characters"));
+    if name.is_empty() || name.len() > UPLOAD_MAX_PATH {
+        return Some(format!("file path {name:?} must be 1 to {UPLOAD_MAX_PATH} characters"));
     }
-    if name.starts_with('.') {
-        return Some(format!("file name {name:?} can't start with a dot"));
+    for segment in name.split('/') {
+        if segment.is_empty() || segment.len() > UPLOAD_MAX_NAME {
+            return Some(format!("{name:?}: each name in a path must be 1 to {UPLOAD_MAX_NAME} characters"));
+        }
+        if segment.starts_with('.') {
+            return Some(format!("{name:?}: file and folder names can't start with a dot"));
+        }
+        if !segment.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+            return Some(format!("{name:?}: file and folder names may only use letters, digits, '.', '-' and '_'"));
+        }
     }
-    if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
-        return Some(format!("file name {name:?} may only use letters, digits, '.', '-' and '_'"));
+    if let Some((folder, _)) = name.split_once('/') {
+        if APP_RESERVED_FOLDERS.contains(&folder) {
+            return Some(format!("{name:?}: a top-level folder can't be named {folder:?}; chassis uses that path itself"));
+        }
     }
     None
 }
@@ -192,11 +205,25 @@ mod tests {
 
     #[test]
     fn upload_file_names() {
-        for good in ["index.html", "my_app.css", "my-app.js", "icon.png"] {
+        for good in ["index.html", "my_app.css", "my-app.js", "icon.png", "assets/logo.png", "a/b/c.js", "blob.js", "img/blob/x.png"] {
             assert!(upload_file_name_problem(good).is_none(), "{good}");
         }
-        for bad in ["", ".env", "../index.html", "a/b.js", "a b.js", "app.js?x", &"x".repeat(101)] {
+        let long_path = format!("{}/{}/x", "a".repeat(100), "b".repeat(100));
+        for bad in [
+            "", ".env", "../index.html", "a/../b.js", "./a.js", "a//b.js", "a/", "/a.js", "a/.git/x", "a b.js",
+            "app.js?x", "a\\b.js", "blob/x.png", "documents/x", "wallet/a.js", &"x".repeat(101), &long_path,
+        ] {
             assert!(upload_file_name_problem(bad).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn served_file_paths() {
+        for good in ["index.html", "assets/logo.png", "a/b/c.js", "blob.js"] {
+            assert!(app_file_path_ok(good), "{good}");
+        }
+        for bad in ["", "a/", "a//b.js", "../x", "a/./b.js", "a/../b.js", "blob/x", "documents/ns/x", "create-app/x"] {
+            assert!(!app_file_path_ok(bad), "{bad}");
         }
     }
 

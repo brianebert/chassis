@@ -20,8 +20,8 @@
 <body>
 <p><a class="btn-link" id="backLink" href="/">back to apps</a></p>
 <h2>Import app from files</h2>
-<p class="hint">Pick your app's files: <code>index.html</code>, and by convention <code>app_name.css</code> and <code>app_name.js</code>. Images and other files can come too. They become an app on this chassis, listed under Imported apps; publish it from there when you're ready.</p>
-<p class="hint">Refer to the other files from <code>index.html</code> by plain relative names (<code>app_name.js</code>, not <code>/app_name.js</code>), so the app works wherever it's served from.</p>
+<p class="hint">Pick your app's files: <code>index.html</code>, and by convention <code>app_name.css</code> and <code>app_name.js</code>. Images and other files can come too. Or pick the app's folder: <code>index.html</code> must be at its top, and files in its subfolders keep their paths (<code>assets/logo.png</code>). Hidden files such as <code>.DS_Store</code> are left out. The files become an app on this chassis, listed under Imported apps; publish it from there when you're ready.</p>
+<p class="hint">Refer to the other files from <code>index.html</code> by relative paths (<code>app_name.js</code> or <code>assets/logo.png</code>, not <code>/app_name.js</code>), so the app works wherever it's served from. Top-level folders can't be named <code>blob</code>, <code>collection</code>, <code>create-app</code>, <code>documents</code> or <code>wallet</code>: chassis uses those paths itself.</p>
 <p class="hint">Uploading again under the same name updates that app: it keeps its namespace and its data, but the files you upload replace all of its files, so include every file it needs. Only an unpublished app this chassis can write is updated; published apps and read-only imports are refused.</p>
 <p class="hint">Ready-made libraries - <code>fauxql.js</code> for tables and SQL, <code>chat-widget.js</code>, <code>payment-widget.js</code> - come from the network's root document. Load one from <code>index.html</code> with a plain relative name (<code>&lt;script src="fauxql.js"&gt;&lt;/script&gt;</code>) and leave it out of your files: this page adds the root's copy to the upload, and the app keeps that version until you upload again. A copy you include yourself wins. Chassis serves only the files an app was uploaded with. See <code>FAUXQL.md</code>, <code>PAYMENTS.md</code> and <code>APP-DATA.md</code> in the chassis repository.</p>
 
@@ -30,6 +30,8 @@
   <input type="text" id="appName" autocomplete="off" required>
   <label for="files">Files</label>
   <input type="file" id="files" multiple>
+  <label for="folder">or a folder</label>
+  <input type="file" id="folder" webkitdirectory>
   <ul id="fileList"></ul>
   <div id="checks"></div>
   <p><button type="submit" id="uploadButton" disabled>import app</button></p>
@@ -48,12 +50,31 @@ document.getElementById('backLink').href = pathPrefix() + '/';
 
 const nameInput = document.getElementById('appName');
 const filesInput = document.getElementById('files');
+const folderInput = document.getElementById('folder');
 const fileList = document.getElementById('fileList');
 const checks = document.getElementById('checks');
 const button = document.getElementById('uploadButton');
 const statusLine = document.getElementById('status');
 const MAX_BYTES = 6 * 1024 * 1024;
 const NAME_OK = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$/;
+const MAX_FILES = 50;
+const RESERVED_FOLDERS = ['blob', 'collection', 'create-app', 'documents', 'wallet'];
+// The files to upload, from whichever picker was used last:
+// [{path, file}], path relative to the app's top ('assets/logo.png').
+let picked = [];
+let skipped = 0;
+
+// The server's rule for a file path, repeated so the page can say why
+// before sending.
+function pathProblem(path) {
+  if (path.length > 200) return 'paths can be at most 200 characters';
+  for (const segment of path.split('/')) {
+    if (!NAME_OK.test(segment)) return 'file and folder names may only use letters, digits, ".", "-" and "_", and can\'t start with a dot';
+  }
+  const folder = path.includes('/') ? path.split('/')[0] : null;
+  if (folder && RESERVED_FOLDERS.includes(folder)) return 'a top-level folder can\'t be named "' + folder + '"';
+  return null;
+}
 let blocking = true;
 // Library files this upload takes from the root document's libs/ because
 // index.html loads them and the picked files don't include them:
@@ -105,43 +126,52 @@ function line(text, cls) {
 // Checks what can be checked before sending: the server repeats the
 // blocking ones.
 async function review() {
-  const files = [...filesInput.files];
+  const files = picked;
   fileList.textContent = '';
   checks.textContent = '';
   blocking = false;
   added = [];
   let total = 0;
-  for (const f of files) {
-    total += f.size;
+  if (skipped) {
+    line('Left out ' + skipped + ' hidden file' + (skipped === 1 ? '' : 's') + ' (names starting with a dot, such as .DS_Store).', 'hint');
+  }
+  for (const { path, file } of files) {
+    total += file.size;
     const li = document.createElement('li');
-    li.textContent = f.name + ' (' + sizeText(f.size) + ')';
+    li.textContent = path + ' (' + sizeText(file.size) + ')';
     fileList.appendChild(li);
-    if (!NAME_OK.test(f.name)) {
-      line(f.name + ': file names may only use letters, digits, ".", "-" and "_", and can\'t start with a dot.', 'error');
+    const problem = pathProblem(path);
+    if (problem) {
+      line(path + ': ' + problem + '.', 'error');
       blocking = true;
     }
   }
-  if (files.length && !files.some(f => f.name === 'index.html')) {
-    line('An app needs an index.html.', 'error');
+  if (files.length > MAX_FILES) {
+    line('These are ' + files.length + ' files; an upload can have at most ' + MAX_FILES + '.', 'error');
     blocking = true;
   }
-  const index = files.find(f => f.name === 'index.html');
+  if (files.length && !files.some(f => f.path === 'index.html')) {
+    line('An app needs an index.html' + (files.some(f => f.path.endsWith('/index.html')) ? ' at the top of its folder' : '') + '.', 'error');
+    blocking = true;
+  }
+  const index = files.find(f => f.path === 'index.html');
   if (index) {
-    const html = await index.text();
-    for (const f of files) {
-      if (f.name === 'index.html') continue;
-      if (/\.(css|js)$/.test(f.name) && !html.includes(f.name)) {
-        line('index.html doesn\'t mention ' + f.name + ', so it may never load.', 'warn');
+    const html = await index.file.text();
+    for (const { path } of files) {
+      if (path === 'index.html') continue;
+      if (/\.(css|js)$/.test(path) && !html.includes(path)) {
+        line('index.html doesn\'t mention ' + path + ', so it may never load.', 'warn');
       }
     }
-    // Scripts and stylesheets index.html loads by a plain relative name
-    // must be in the upload: chassis serves nothing an app didn't ship.
-    const names = new Set(files.map(f => f.name));
-    const loaded = [...html.matchAll(/<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"'\/?#:]+)["']/gi)].map(m => m[1]);
+    // Scripts and stylesheets index.html loads by a relative path must be
+    // in the upload: chassis serves nothing an app didn't ship.
+    const names = new Set(files.map(f => f.path));
+    const loaded = [...html.matchAll(/<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*["'](?!\/|[A-Za-z][A-Za-z0-9+.-]*:)([^"'?#]+)["']/gi)]
+      .map(m => m[1].replace(/^(\.\/)+/, ''));
     const libs = await loadRootLibs();
     for (const name of new Set(loaded)) {
       if (names.has(name)) continue;
-      const lib = libs.get(name);
+      const lib = name.includes('/') ? null : libs.get(name);
       if (!lib) {
         line('index.html loads ' + name + ', which isn\'t among these files, so it won\'t load. Add it to the upload.', 'warn');
         continue;
@@ -173,7 +203,25 @@ async function review() {
   button.disabled = blocking || !nameInput.value.trim();
 }
 
-filesInput.addEventListener('change', review);
+// A folder pick names each file by its path inside the picked folder
+// ('my-app/assets/logo.png'); the app's paths start below that folder.
+function pick(input, fromFolder) {
+  picked = [];
+  skipped = 0;
+  for (const file of input.files) {
+    const path = fromFolder ? file.webkitRelativePath.split('/').slice(1).join('/') : file.name;
+    if (path.split('/').some(segment => segment.startsWith('.'))) {
+      skipped++;
+      continue;
+    }
+    picked.push({ path, file });
+  }
+  // Only one picker counts: clear the other.
+  (fromFolder ? filesInput : folderInput).value = '';
+  review();
+}
+filesInput.addEventListener('change', () => pick(filesInput, false));
+folderInput.addEventListener('change', () => pick(folderInput, true));
 nameInput.addEventListener('input', () => { button.disabled = blocking || !nameInput.value.trim(); });
 
 function base64(file) {
@@ -192,7 +240,7 @@ document.getElementById('uploadForm').addEventListener('submit', async (event) =
   statusLine.className = '';
   statusLine.textContent = 'Uploading...';
   try {
-    const files = await Promise.all([...filesInput.files].map(async f => ({ path: f.name, content_base64: await base64(f) })));
+    const files = await Promise.all(picked.map(async ({ path, file }) => ({ path, content_base64: await base64(file) })));
     for (const lib of added) files.push({ path: lib.name, content_base64: lib.content_base64 });
     const response = await fetch(pathPrefix() + '/upload-app', {
       method: 'POST',

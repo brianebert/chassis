@@ -102,7 +102,7 @@ pub(crate) async fn route_presenter_request(
         return app_collection_entry(store, endpoint, provider_ids, app_hash, "index.html").await;
     }
     if let Some(name) = path.strip_prefix('/') {
-        if !name.is_empty() && !name.contains('/') {
+        if app_file_path_ok(name) {
             if let Ok(response) =
                 app_collection_entry(store, endpoint, provider_ids, app_hash, name).await
             {
@@ -153,6 +153,26 @@ pub(crate) async fn app_collection_entry(
         .await
         .with_context(|| format!("reading app asset {name}"))?;
     Ok(("200 OK", mime_for_name(name), bytes.to_vec()))
+}
+
+/// First folder names an app's files can't use: the chassis routes these
+/// paths itself (`/blob/<hash>`, `/collection/<hash>`, `/documents/<ns>/`,
+/// `/wallet/...`, `/create-app/...`), so a file under one would never be
+/// served.
+pub(crate) const APP_RESERVED_FOLDERS: [&str; 5] = ["blob", "collection", "create-app", "documents", "wallet"];
+
+/// Whether a request path (without its leading `/`) can name a file in an
+/// app's collection: a plain name (`app.js`) or a path in folders
+/// (`assets/logo.png`), with no empty, `.` or `..` segments and not under a
+/// reserved folder.
+pub(crate) fn app_file_path_ok(name: &str) -> bool {
+    if name.is_empty() || name.split('/').any(|segment| segment.is_empty() || segment == "." || segment == "..") {
+        return false;
+    }
+    match name.split_once('/') {
+        Some((folder, _)) => !APP_RESERVED_FOLDERS.contains(&folder),
+        None => true,
+    }
 }
 
 pub(crate) fn collection_hash_by_name(collection: &Collection, name: &str) -> Result<Hash> {

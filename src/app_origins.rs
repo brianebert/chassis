@@ -277,6 +277,30 @@ pub(crate) fn explicit_app_route(info: &ProviderInfo, path: &str, on_app_origin:
     Some((namespace, suffix.to_string()))
 }
 
+/// On an app's own origin, a path in folders (`/assets/logo.png`) is that
+/// app's own file when its collection has one: otherwise a folder sharing a
+/// name with another registered app would be routed, or redirected, to that
+/// app instead.
+pub(crate) async fn own_origin_folder_file(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    provider: &SharedProviderInfo,
+    presence_peers: &SharedPresencePeers,
+    local: &LocalRequest,
+    path: &str,
+) -> Option<(&'static str, &'static str, Vec<u8>)> {
+    let name = path.strip_prefix('/')?;
+    if !name.contains('/') || !app_file_path_ok(name) {
+        return None;
+    }
+    let info = provider_snapshot(provider);
+    let namespace = app_origin_namespace(&info, local)?;
+    let app_hash = resolve_served_app_hash(docs, provider, &namespace).await.ok()?;
+    let provider_ids = provider_ids_for_namespace(&info, presence_peers, &namespace);
+    app_collection_entry(store, endpoint, &provider_ids, app_hash, name).await.ok()
+}
+
 /// Where a top-level navigation should go instead. An app lives at the
 /// root of its own origin, so its old prefixed URLs (`/<name>/x`,
 /// `/documents/<ns>/x`) go to `/x` there - from any host, its own included.

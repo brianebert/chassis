@@ -446,6 +446,13 @@ pub(crate) async fn handle_empty_host_request(
                 .await;
             }
         }
+        if method == "GET" || method == "HEAD" {
+            if let Some((status, content_type, body)) =
+                own_origin_folder_file(&store, &endpoint, &docs, &provider, &presence_peers, local, &path).await
+            {
+                return write_async_http_response(&mut stream, status, content_type, &body).await;
+            }
+        }
         if is_navigation(&method, &headers) {
             let info = provider_snapshot(&provider);
             if let Some(location) = app_origin_redirect(&info, local, &path, &raw_target) {
@@ -1191,13 +1198,13 @@ pub(crate) async fn handle_empty_host_request(
                 }
             };
         }
-        // Any other bare top-level filename is looked up generically in the
-        // app's own app.collection (its own .css/.js under whatever name it
-        // likes, images, etc.) - not a fixed enumeration. If it's not there
-        // (or the app can't be resolved), fall through to the final 404
-        // below rather than failing immediately.
+        // Any other file path is looked up generically in the app's own
+        // app.collection (its own .css/.js under whatever name it likes,
+        // images, files in folders) - not a fixed enumeration. If it's not
+        // there (or the app can't be resolved), fall through to the final
+        // 404 below rather than failing immediately.
         if let Some(name) = document_path.strip_prefix('/') {
-            if !name.is_empty() && !name.contains('/') {
+            if app_file_path_ok(name) {
                 if let Ok(app_hash) = resolve_served_app_hash(&docs, &provider, route_namespace).await {
                     if let Ok((status, content_type, body)) =
                         app_collection_entry(&store, &endpoint, &provider_ids, app_hash, name)
