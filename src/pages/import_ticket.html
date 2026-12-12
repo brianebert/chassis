@@ -1,0 +1,66 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Import app from ticket</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 46rem; }
+  label { display: block; font-weight: 600; margin: 1rem 0 0.3rem; }
+  textarea { font: inherit; box-sizing: border-box; width: 100%; }
+  .hint { color: #555; font-size: 0.9rem; margin: 0.3rem 0; }
+  .error { color: #b00020; }
+  button, .btn-link { background: none; border: none; padding: 0; font: inherit; cursor: pointer; text-transform: lowercase; text-decoration: underline; text-decoration-thickness: 1px; color: inherit; }
+  button:disabled { cursor: default; color: #999; }
+</style>
+</head>
+<body>
+<p><a class="btn-link" id="backLink" href="/">back to apps</a></p>
+<h2>Import app from ticket</h2>
+<p class="hint">Paste an app ticket (an <code>appaaa...</code> string) from a chassis's "read ticket" or "write ticket" button. The app is added to this chassis under Imported apps, and opens once it's here.</p>
+
+<form id="importForm">
+  <label for="ticket">App ticket</label>
+  <textarea id="ticket" rows="6" autocomplete="off" spellcheck="false" required></textarea>
+  <p><button type="submit" id="importButton" disabled>import app</button></p>
+  <p id="status"></p>
+</form>
+
+<script>
+// The page is always mounted at '/import-ticket'; whatever precedes that in
+// the URL is a proxy prefix every request must keep.
+function pathPrefix() {
+  const path = window.location.pathname;
+  const idx = path.indexOf('/import-ticket');
+  return idx > 0 ? path.slice(0, idx) : '';
+}
+document.getElementById('backLink').href = pathPrefix() + '/';
+
+const ticketInput = document.getElementById('ticket');
+const button = document.getElementById('importButton');
+const statusLine = document.getElementById('status');
+ticketInput.addEventListener('input', () => { button.disabled = !ticketInput.value.trim(); });
+
+// POST /doc imports the ticket's document and answers with JSON (it's the
+// same endpoint programmatic callers use); on success, open the app.
+document.getElementById('importForm').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const ticket = ticketInput.value.trim();
+  if (!ticket) return;
+  button.disabled = true;
+  statusLine.className = '';
+  statusLine.textContent = 'Importing...';
+  try {
+    const response = await fetch(pathPrefix() + '/doc?' + new URLSearchParams({ ticket }).toString(), { method: 'POST' });
+    if (!response.ok) throw new Error((await response.text()).trim());
+    const { namespace } = await response.json();
+    window.location.href = pathPrefix() + '/documents/' + namespace + '/';
+  } catch (error) {
+    statusLine.className = 'error';
+    statusLine.textContent = 'Import failed: ' + error.message;
+    button.disabled = !ticketInput.value.trim();
+  }
+});
+</script>
+</body>
+</html>

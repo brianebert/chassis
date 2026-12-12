@@ -311,9 +311,10 @@ pub(crate) fn app_origin_redirect(info: &ProviderInfo, local: &LocalRequest, pat
         let label = app_origin_labels(info).remove(&namespace)?;
         return Some(format!("{}{suffix}{query}", app_origin_url(&label, &local.port)));
     }
-    // The landing page and create-app are admin pages: keep them off app
+    // The landing page, create-app and import-ticket are admin pages: keep them off app
     // origins. (`/` on an app's own origin is that app.)
-    let admin_page = path == "/create-app" || (path == "/" && own_namespace.is_none());
+    let admin_page =
+        path == "/create-app" || path == "/import-ticket" || (path == "/" && own_namespace.is_none());
     (matches!(local.kind, LocalOrigin::App(_)) && admin_page)
         .then(|| format!("http://127.0.0.1{}{raw_target}", local.port))
 }

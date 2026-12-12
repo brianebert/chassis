@@ -268,7 +268,7 @@ also answer on app origins:
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| GET/HEAD | `/` | - | The chassis's landing page (HTML): the network's Published apps (the publishers' apps first, then by latest amount paid, with days left; Publish update, Renew and Withdraw for apps this chassis can write), imported-but-unpublished apps, an add/import form. On an app's own origin, `/` is that app; see below |
+| GET/HEAD | `/` | - | The chassis's landing page (HTML): the network's Published apps (the publishers' apps first, then by latest amount paid, with days left; Publish update, Renew and Withdraw for apps this chassis can write), imported-but-unpublished apps, and links to import an app from a ticket or from files, create an app and open the wallet. On an app's own origin, `/` is that app; see below |
 | GET/HEAD | `/stats.json` | - | Live stats snapshot, including transport byte-rate history. For people, not a stable contract |
 | GET/HEAD | `/stats-chart.html` | - | Live chart of transport rates (HTML) |
 | GET/HEAD | `/root-namespace` | - | `{namespace}`: the root document this chassis joined, or `null` if it runs on its own |
@@ -278,6 +278,7 @@ also answer on app origins:
 | POST | `/imports/<namespace>/delete` | - | `{namespace, forgotten}`. Forgets a not-yet-published namespace on *this chassis only*; no author rule, since it can't affect any other chassis |
 | GET/HEAD | `/upload-app` | - | The Import app from files page (HTML). Only on the bare loopback origin with per-app origins on; 404 elsewhere, including through a proxy |
 | POST | `/upload-app` | `{name, files: [{path, content_base64}]}`. `index.html` is required; at most 50 files, and the request at most 8 MiB. A `path` is a file name, or names joined by `/` for files in folders (`assets/logo.png`): each name uses letters, digits, `.`, `-` and `_`, can't start with a dot, and is at most 100 characters; the whole path is at most 200. A top-level folder can't be named `blob`, `collection`, `create-app`, `documents` or `wallet`. A new name becomes a new app in Imported, with `topics.watch` and a private chat topic as for create-app. An existing Imported app this chassis can write is updated in place. Refused: a read-only import, a document that isn't an app, a published app, and a name another chassis published | `{name, namespace, updated, files, collection}`, or `{error}` with 400 |
+| GET/HEAD | `/import-ticket` | - | The Import app from ticket page (HTML): paste an app ticket and it's imported with `POST /doc?ticket=`, then opened. A navigation to it from an app origin redirects to the bare loopback origin |
 | GET/HEAD | `/create-app` | - | The [Create app](#create-app) chat UI (HTML) |
 | GET/HEAD | `/create-app/whitelist-status` | - | `{mode, endpoint_id, whitelisted}`; see [Create app](#create-app) |
 | GET/HEAD | `/create-app/<id>/status` | - | `{status, preview_url, namespace, name, error, ...}`. `status` is one of `verifying_payment`, `launching`, `ready` (preview up), `publishing`, `published`, `budget_exhausted`, `stopped`, `failed`. 404 for an unknown id |

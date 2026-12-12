@@ -497,8 +497,7 @@ pub(crate) async fn handle_empty_host_request(
     }
 
     // The from-scratch app creation flow (as opposed to importing an
-    // existing app's ticket, which the landing page's "import app" button
-    // already handles) - see the "Create app" comment block above
+    // existing app's ticket, which /import-ticket handles) - see the "Create app" comment block above
     // for the Tenki sandbox architecture this drives.
     if (method == "GET" || method == "HEAD") && path == "/create-app" {
         return write_async_http_response(
@@ -506,6 +505,18 @@ pub(crate) async fn handle_empty_host_request(
             "200 OK",
             "text/html; charset=utf-8",
             CREATE_APP_PAGE.as_bytes(),
+        )
+        .await;
+    }
+
+    // Import an app from its ticket: a page that sends the pasted ticket to
+    // POST /doc. Served wherever the landing page is.
+    if (method == "GET" || method == "HEAD") && path == "/import-ticket" {
+        return write_async_http_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            IMPORT_TICKET_PAGE.as_bytes(),
         )
         .await;
     }

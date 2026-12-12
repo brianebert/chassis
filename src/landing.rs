@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) const IMPORT_TICKET_PAGE: &str = include_str!("pages/import_ticket.html");
+
 /// Scans the root document's `apps/` prefix for every currently-published
 /// entry, keyed by namespace - used by `landing_page` to split known
 /// documents into published ("apps") vs merely locally-known ("Imported").
@@ -329,42 +331,9 @@ pub(crate) async fn landing_page(
   <ul>{app_rows}</ul>
   <h2>Imported apps</h2>
   <ul>{imported_rows}</ul>{publish_note}
-  <form id="importForm">
-    <p><button type="submit" id="importSubmit">Import app from ticket</button></p>
-    <p id="ticketField" hidden>
-      <label for="ticket">App ticket (paste an "appaaa..." string from a "Read ticket"/"Write ticket" button above)</label><br>
-      <textarea id="ticket" name="ticket" rows="6" style="box-sizing:border-box;width:100%;"></textarea>
-    </p>{upload_link}
+  <p><a class="btn-link" id="importTicketLink" href="{prefix}/import-ticket">Import app from ticket</a></p>{upload_link}
     <p><a class="btn-link" id="createAppLink" href="{prefix}/create-app">Create app</a> <span id="createAppStatus"></span></p>{wallet_link}
-  </form>
   <script>
-    const ticketField = document.getElementById('ticketField');
-
-    // POST /doc responds with JSON, not a redirect (it's the same generic
-    // endpoint programmatic callers use), so this form submits via fetch and
-    // navigates on success itself, rather than relying on a native
-    // form-encoded POST + server-side redirect the way this used to work
-    // against the old /import route. First submit just reveals the ticket
-    // field instead of importing anything - that only happens once a
-    // ticket has actually been pasted in.
-    document.getElementById('importForm').addEventListener('submit', async (event) => {{
-      event.preventDefault();
-      if (ticketField.hidden) {{
-        ticketField.hidden = false;
-        return;
-      }}
-      const ticket = document.getElementById('ticket').value.trim();
-      if (!ticket) return;
-      const params = new URLSearchParams({{ ticket }});
-      const response = await fetch('{prefix}/doc?' + params.toString(), {{ method: 'POST' }});
-      if (!response.ok) {{
-        alert('Import failed: ' + (await response.text()));
-        return;
-      }}
-      const {{ namespace }} = await response.json();
-      window.location.href = '{prefix}/documents/' + namespace + '/';
-    }});
-
     // Save only makes sense once the description has actually changed -
     // defaultValue reflects the server-rendered original and is unaffected
     // by user edits, so comparing against it needs no extra bookkeeping.
