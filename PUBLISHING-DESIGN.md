@@ -197,7 +197,10 @@ at. A payment covers one collection, so:
   document, holding a namespace signature over `withdraw, 0, name, 0,
   namespace, 0, tx` (`withdrawal_message`), where `tx` is the app's latest
   payment. Every payment for that app up to and including `tx` stops
-  counting and the name is free. Republishing pays again.
+  counting and the name is free. Republishing pays again: when Publish
+  looks on the ledger for a payment already made for this exact version,
+  it only takes one newer than any payment a publication of the app
+  already names, so a withdrawn (or lapsed) payment isn't picked up again.
 - **Descriptions** come from the app's own document (`app.description`),
   which only its owners can write, so they change without paying and can't
   be altered by anyone else. The publication entry doesn't carry one.

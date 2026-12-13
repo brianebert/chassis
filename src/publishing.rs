@@ -347,6 +347,9 @@ pub(crate) struct HeldName {
 pub(crate) struct DecidedList {
     pub(crate) apps: Vec<PublishedApp>,
     pub(crate) held: Vec<HeldName>,
+    /// Per app, the paging token of the latest payment any valid
+    /// publication names, counted or not (withdrawn, lapsed).
+    pub(crate) recorded_through: HashMap<String, u64>,
 }
 
 /// The Published list, in display order.
@@ -356,6 +359,7 @@ pub(crate) struct PublishedList {
     pub(crate) held: Vec<HeldName>,
     pub(crate) pricing: Option<PublishPricing>,
     pub(crate) publications: iroh_docs::NamespaceId,
+    pub(crate) recorded_through: HashMap<String, u64>,
 }
 
 impl PublishedList {
@@ -375,13 +379,17 @@ impl PublishedList {
         self.held.iter().find(|held| held.namespace == namespace)
     }
 
-    /// The paging token of `namespace`'s latest counted payment, listed or
-    /// in grace: a payment found on the ledger must be newer to count as a
-    /// new one (a renewal of the same version carries the same memo).
+    /// The paging token of the latest payment a publication of `namespace`
+    /// already names - counted, withdrawn or lapsed: a payment found on the
+    /// ledger must be newer to count as a new one (a renewal or a
+    /// republish of the same version carries the same memo, and a
+    /// withdrawn payment never counts again).
     pub(crate) fn latest_token_for(&self, namespace: &str) -> Option<u64> {
-        self.by_namespace(namespace)
+        let listed = self
+            .by_namespace(namespace)
             .and_then(|app| app.latest_token)
-            .or_else(|| self.held_for(namespace).map(|held| held.latest_token))
+            .or_else(|| self.held_for(namespace).map(|held| held.latest_token));
+        listed.max(self.recorded_through.get(namespace).copied())
     }
 }
 
@@ -607,7 +615,7 @@ pub(crate) fn decide_published_list(
         });
     }
     let Some(pricing) = pricing else {
-        return DecidedList { apps, held: Vec::new() };
+        return DecidedList { apps, held: Vec::new(), recorded_through: HashMap::new() };
     };
 
     // Valid claims, one per (namespace, tx); duplicates merge read tickets.
@@ -636,6 +644,12 @@ pub(crate) fn decide_published_list(
         let memo = publication_memo(&entry.name, namespace, collection);
         let Ok(payment) = check_payment(&tx_facts, pricing, &memo) else { continue };
         claims.insert(key, ValidClaim { entry: entry.clone(), collection, payment });
+    }
+
+    let mut recorded_through: HashMap<String, u64> = HashMap::new();
+    for ((namespace, _), claim) in &claims {
+        let through = recorded_through.entry(namespace.clone()).or_insert(0);
+        *through = (*through).max(claim.payment.paging_token);
     }
 
     // Withdrawals: every payment of that app up to and including the named
@@ -755,7 +769,7 @@ pub(crate) fn decide_published_list(
             expires_at: contender.ends.map(|(expires, _)| expires),
         });
     }
-    DecidedList { apps, held }
+    DecidedList { apps, held, recorded_through }
 }
 
 /// Reads and parses each entry's JSON, fetching blobs this chassis doesn't
@@ -1033,7 +1047,7 @@ impl PublicationsWatch {
 
         let inputs = PublicationInputs { grandfathered, publications, withdrawals };
         let cache = &self.tx_cache.facts;
-        let DecidedList { apps, held } =
+        let DecidedList { apps, held, recorded_through } =
             decide_published_list(&inputs, pricing.as_ref(), &|tx| cache.get(tx).cloned(), unix_now());
         self.register(&apps);
         set_published_list(Some(Arc::new(PublishedList {
@@ -1041,6 +1055,7 @@ impl PublicationsWatch {
             held,
             pricing,
             publications: publications_doc.id(),
+            recorded_through,
         })));
     }
 
@@ -1729,6 +1744,30 @@ mod tests {
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].namespace, a.namespace().to_string());
         assert_eq!(apps[0].collection, Some(a2), "the latest payment's version is served");
+    }
+
+    #[test]
+    fn a_withdrawn_payment_is_not_found_again_for_a_republish() {
+        let a = App::new(1);
+        let a1 = Hash::new(b"a1");
+        let mut facts = HashMap::new();
+        facts.insert(tx(1), a.paid("menu", a1, 10, 100, "0.02"));
+        let inputs = PublicationInputs {
+            grandfathered: Vec::new(),
+            publications: vec![a.claim("menu", a1, &tx(1))],
+            withdrawals: vec![a.withdraw("menu", &tx(1))],
+        };
+        let decided = decide_published_list(&inputs, Some(&pricing()), &|tx| facts.get(tx).cloned(), 0);
+        assert!(decided.apps.is_empty());
+        let list = PublishedList {
+            apps: decided.apps,
+            held: decided.held,
+            pricing: None,
+            publications: a.namespace(),
+            recorded_through: decided.recorded_through,
+        };
+        // Republishing must look for a payment newer than the withdrawn one.
+        assert_eq!(list.latest_token_for(&a.namespace().to_string()), Some(100));
     }
 
     #[test]
