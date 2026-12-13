@@ -122,9 +122,64 @@ pub(crate) fn wallet_keychain_key(config: &WalletConfig, create: bool) -> Result
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// iOS: the app's own Keychain, as an item that never leaves this phone
+/// (not synced, not in backups) and is readable only while the phone is
+/// unlocked. One chassis per app, so the item has a fixed name - an iOS
+/// app's data path can change across app updates, so it can't be named
+/// after the wallet directory as on macOS. A key an earlier build left in
+/// a file (the file key store) moves into the Keychain, and the file goes.
+#[cfg(target_os = "ios")]
+pub(crate) fn wallet_keychain_key(config: &WalletConfig, create: bool) -> Result<Option<[u8; 32]>> {
+    use security_framework::access_control::{ProtectionMode, SecAccessControl};
+    use security_framework::passwords::{generic_password, set_generic_password_options, PasswordOptions};
+    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+    const ACCOUNT: &str = "wallet";
+    let options = || {
+        let mut options = PasswordOptions::new_generic_password(WALLET_KEYCHAIN_SERVICE, ACCOUNT);
+        options.set_access_synchronized(Some(false));
+        options
+    };
+    let save = |key: &[u8; 32]| -> Result<()> {
+        let mut options = options();
+        let access = SecAccessControl::create_with_protection(Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly), 0)
+            .map_err(|error| anyhow::anyhow!("making the Keychain access rule: {error}"))?;
+        options.set_access_control(access);
+        set_generic_password_options(key, options)
+            .map_err(|error| anyhow::anyhow!("saving the wallet key to the Keychain: {error}"))
+    };
+    match generic_password(options()) {
+        Ok(bytes) => Ok(Some(bytes.as_slice().try_into().map_err(|_| {
+            anyhow::anyhow!("the Keychain's chassis wallet key is not 32 bytes")
+        })?)),
+        Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => {
+            let file = config.dir.join(WALLET_KEY_FILE);
+            match std::fs::read(&file) {
+                Ok(bytes) => {
+                    let key: [u8; 32] = bytes
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("{} is not a 32-byte key", file.display()))?;
+                    save(&key)?;
+                    std::fs::remove_file(&file).with_context(|| format!("removing {}", file.display()))?;
+                    println!("chassis wallet: moved the wallet key from a file into the Keychain");
+                    Ok(Some(key))
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound && create => {
+                    let key = wallet::generate_entropy()?;
+                    save(&key)?;
+                    Ok(Some(key))
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error).with_context(|| format!("reading {}", file.display())),
+            }
+        }
+        Err(error) => Err(anyhow::anyhow!("reading the wallet key from the Keychain: {error}")),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(crate) fn wallet_keychain_key(_config: &WalletConfig, _create: bool) -> Result<Option<[u8; 32]>> {
-    anyhow::bail!("the Keychain key store is only available on macOS")
+    anyhow::bail!("the Keychain key store is only available on macOS and iOS")
 }
 
 pub(crate) fn wallet_exists(config: &WalletConfig) -> bool {

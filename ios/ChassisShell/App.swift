@@ -25,7 +25,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         setenv("DATA_DIR", dataDir.path, 0)
         setenv("BOTTOM_UP_LISTEN", "127.0.0.1:4929", 0)
         setenv("BOTTOM_UP_APP_ORIGINS", "1", 0)
-        setenv("BOTTOM_UP_WALLET_KEY_STORE", "file", 0)
         if getenv("BOTTOM_UP_ROOT_TICKET") == nil, let ticket = bundled("root_ticket") {
             setenv("BOTTOM_UP_ROOT_TICKET", ticket, 1)
         }

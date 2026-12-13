@@ -137,7 +137,9 @@ as `payment/verify/stellar`, so the receipt is identical.
   on SEP-0005's path, so the same words and passphrase open the same
   account in Freighter.
 - **Where it's stored:** only the 64-byte BIP-39 seed, sealed in
-  `DATA_DIR` under a key in the macOS Keychain. The words and passphrase
+  `DATA_DIR` under a key in the Keychain (on macOS the login Keychain;
+  on iOS the app's own, kept on that device only, readable only while
+  it's unlocked and left out of backups). The words and passphrase
   are never stored, so the words are shown once, at creation, and can't
   be shown again.
 

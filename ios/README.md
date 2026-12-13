@@ -48,10 +48,13 @@ Pick an iPhone simulator in Xcode and press Run. The Simulator shares this Mac's
 network, so the chassis also answers at http://127.0.0.1:4929/ in a Mac
 browser - which also means port 4929 must be free on this Mac.
 
+The wallet's sealing key is in the app's Keychain, on this phone only:
+readable only while the phone is unlocked, not synced and not in backups.
+A backup holds the sealed wallet but not its key, so restoring a phone
+from a backup needs the wallet's recovery words.
+
 ## What it doesn't do
 
-- The wallet uses the file key store (`BOTTOM_UP_WALLET_KEY_STORE=file`):
-  chassis's Keychain store is macOS-only.
 - iOS suspends the app soon after it leaves the foreground; chassis stops
   syncing until it's opened again. No push notifications. iOS also takes
   back chassis's listening sockets while it's suspended, so coming back to

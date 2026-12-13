@@ -42,8 +42,8 @@ pub(crate) const SLEEP_AWARE_SYNC_ENV: &str = "BOTTOM_UP_SLEEP_AWARE_SYNC";
 pub(crate) const APP_ORIGINS_ENV: &str = "BOTTOM_UP_APP_ORIGINS";
 // "0" turns the chassis wallet off even with per-app origins on.
 pub(crate) const WALLET_ENV: &str = "BOTTOM_UP_WALLET";
-// "keychain" (macOS default) or "file" (a 0600 key file in DATA_DIR - no
-// better than DATA_DIR's own protection; for tests and non-macOS).
+// "keychain" (macOS and iOS default) or "file" (a 0600 key file in DATA_DIR - no
+// better than DATA_DIR's own protection; for tests and other systems).
 pub(crate) const WALLET_KEY_STORE_ENV: &str = "BOTTOM_UP_WALLET_KEY_STORE";
 pub(crate) const IDLE_SYNC_TIMEOUT_ENV: &str = "BOTTOM_UP_IDLE_SYNC_TIMEOUT";
 pub(crate) const CLAMSHELL_POLL_INTERVAL: Duration = Duration::from_secs(4);

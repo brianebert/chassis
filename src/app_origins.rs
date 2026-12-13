@@ -57,8 +57,8 @@ pub(crate) fn configure_app_origins(bottom_up_dir: &Path) {
     }
     let key_store = match std::env::var(WALLET_KEY_STORE_ENV).as_deref() {
         Ok("file") => WalletKeyStore::File,
-        Ok("keychain") if cfg!(target_os = "macos") => WalletKeyStore::Keychain,
-        Err(_) if cfg!(target_os = "macos") => WalletKeyStore::Keychain,
+        Ok("keychain") if cfg!(any(target_os = "macos", target_os = "ios")) => WalletKeyStore::Keychain,
+        Err(_) if cfg!(any(target_os = "macos", target_os = "ios")) => WalletKeyStore::Keychain,
         Err(_) => WalletKeyStore::File,
         Ok(other) => {
             eprintln!("chassis wallet: disabled ({WALLET_KEY_STORE_ENV}={other:?} isn't usable here)");
@@ -77,6 +77,7 @@ pub(crate) fn configure_app_origins(bottom_up_dir: &Path) {
         stellar().label,
         horizon_base(),
         match key_store {
+            WalletKeyStore::Keychain if cfg!(target_os = "ios") => "the Keychain, this device only",
             WalletKeyStore::Keychain => "the login Keychain",
             WalletKeyStore::File => "a file in DATA_DIR",
         }
