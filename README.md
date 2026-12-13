@@ -250,6 +250,7 @@ Uploading again under the same name updates that app:
 | `src/` | chassis itself. `main.rs` wires it together; `host.rs` is the HTTP server. |
 | `vendor/` | Patched copies of iroh-docs, iroh-gossip and netdev. [`vendor/README-patch.md`](vendor/README-patch.md) explains each patch. |
 | `install-chassis.sh`, `release/` | The macOS installer and release build. |
+| [`ios/`](ios/README.md) | A minimal iPhone app that runs a chassis in its own process, for testing chassis on iOS. |
 | [`API.md`](API.md) | App developer reference. |
 | [`APP-DATA.md`](APP-DATA.md) | Storing an app's data in documents: where it goes, keys, sharing, trust. |
 | [`FAUXQL.md`](FAUXQL.md) | fauxql: tables and a subset of SQL on a document (`clients/fauxql/`). |

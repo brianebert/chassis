@@ -1,0 +1,8 @@
+Config/
+core/target/
+build/
+DerivedData/
+xcuserdata/
+# core/build-for-xcode.sh links these to chassis's own ../../src on each build
+/core/src/*
+!/core/src/lib.rs

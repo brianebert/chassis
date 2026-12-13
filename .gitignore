@@ -29,3 +29,6 @@
 # Old log archives and macOS clutter
 /.data-*.log.*
 .DS_Store
+
+# iOS cross-build output
+/target-ios/

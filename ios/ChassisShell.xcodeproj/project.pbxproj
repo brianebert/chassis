@@ -1,0 +1,348 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		C1A5000000000000000000B1 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A5000000000000000000F1 /* App.swift */; };
+		C1A5000000000000000000B2 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A5000000000000000000F2 /* Security.framework */; };
+		C1A5000000000000000000B3 /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A5000000000000000000F3 /* SystemConfiguration.framework */; };
+		C1A5000000000000000000B4 /* root_ticket.txt in Resources */ = {isa = PBXBuildFile; fileRef = C1A5000000000000000000F4 /* root_ticket.txt */; };
+		C1A5000000000000000000B5 /* iroh_api_key.txt in Resources */ = {isa = PBXBuildFile; fileRef = C1A5000000000000000000F5 /* iroh_api_key.txt */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		C1A5000000000000000000F0 /* chassis.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = chassis.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		C1A5000000000000000000F1 /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
+		C1A5000000000000000000F2 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		C1A5000000000000000000F3 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
+		C1A5000000000000000000F4 /* root_ticket.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = root_ticket.txt; sourceTree = "<group>"; };
+		C1A5000000000000000000F5 /* iroh_api_key.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = iroh_api_key.txt; sourceTree = "<group>"; };
+		C1A5000000000000000000F6 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		C1A5000000000000000000P2 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C1A5000000000000000000B2 /* Security.framework in Frameworks */,
+				C1A5000000000000000000B3 /* SystemConfiguration.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		C1A5000000000000000000G0 = {
+			isa = PBXGroup;
+			children = (
+				C1A5000000000000000000G1 /* ChassisShell */,
+				C1A5000000000000000000G2 /* Config */,
+				C1A5000000000000000000G3 /* Frameworks */,
+				C1A5000000000000000000G4 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		C1A5000000000000000000G1 /* ChassisShell */ = {
+			isa = PBXGroup;
+			children = (
+				C1A5000000000000000000F1 /* App.swift */,
+				C1A5000000000000000000F6 /* Info.plist */,
+			);
+			path = ChassisShell;
+			sourceTree = "<group>";
+		};
+		C1A5000000000000000000G2 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				C1A5000000000000000000F4 /* root_ticket.txt */,
+				C1A5000000000000000000F5 /* iroh_api_key.txt */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		C1A5000000000000000000G3 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				C1A5000000000000000000F2 /* Security.framework */,
+				C1A5000000000000000000F3 /* SystemConfiguration.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		C1A5000000000000000000G4 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				C1A5000000000000000000F0 /* chassis.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		C1A5000000000000000000T1 /* ChassisShell */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C1A5000000000000000000L2 /* Build configuration list for PBXNativeTarget "ChassisShell" */;
+			buildPhases = (
+				C1A5000000000000000000P0 /* Build chassis library */,
+				C1A5000000000000000000P1 /* Sources */,
+				C1A5000000000000000000P2 /* Frameworks */,
+				C1A5000000000000000000P3 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ChassisShell;
+			productName = chassis;
+			productReference = C1A5000000000000000000F0 /* chassis.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		C1A5000000000000000000R0 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2610;
+				LastUpgradeCheck = 2720;
+				TargetAttributes = {
+					C1A5000000000000000000T1 = {
+						CreatedOnToolsVersion = 26.1;
+					};
+				};
+			};
+			buildConfigurationList = C1A5000000000000000000L1 /* Build configuration list for PBXProject "ChassisShell" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = C1A5000000000000000000G0;
+			productRefGroup = C1A5000000000000000000G4 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				C1A5000000000000000000T1 /* ChassisShell */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		C1A5000000000000000000P3 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C1A5000000000000000000B4 /* root_ticket.txt in Resources */,
+				C1A5000000000000000000B5 /* iroh_api_key.txt in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		C1A5000000000000000000P0 /* Build chassis library */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Build chassis library";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "\"$PROJECT_DIR/core/build-for-xcode.sh\"\n";
+			showEnvVarsInLog = 0;
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		C1A5000000000000000000P1 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C1A5000000000000000000B1 /* App.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		C1A5000000000000000000C1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				DEVELOPMENT_TEAM = 8LZB8WN288;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		C1A5000000000000000000C2 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				DEVELOPMENT_TEAM = 8LZB8WN288;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		C1A5000000000000000000C3 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = ChassisShell/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = chassis;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LIBRARY_SEARCH_PATHS = "";
+				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = "$(PROJECT_DIR)/core/target/aarch64-apple-ios/release";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = "$(PROJECT_DIR)/core/target/aarch64-apple-ios-sim/release";
+				MARKETING_VERSION = 0.0.1;
+				OTHER_LDFLAGS = (
+					"-lchassis_ios",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "engineering.chassis.ios-shell";
+				PRODUCT_NAME = chassis;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		C1A5000000000000000000C4 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = ChassisShell/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = chassis;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LIBRARY_SEARCH_PATHS = "";
+				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = "$(PROJECT_DIR)/core/target/aarch64-apple-ios/release";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = "$(PROJECT_DIR)/core/target/aarch64-apple-ios-sim/release";
+				MARKETING_VERSION = 0.0.1;
+				OTHER_LDFLAGS = (
+					"-lchassis_ios",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "engineering.chassis.ios-shell";
+				PRODUCT_NAME = chassis;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		C1A5000000000000000000L1 /* Build configuration list for PBXProject "ChassisShell" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C1A5000000000000000000C1 /* Debug */,
+				C1A5000000000000000000C2 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C1A5000000000000000000L2 /* Build configuration list for PBXNativeTarget "ChassisShell" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C1A5000000000000000000C3 /* Debug */,
+				C1A5000000000000000000C4 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = C1A5000000000000000000R0 /* Project object */;
+}
