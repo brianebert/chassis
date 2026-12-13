@@ -13,8 +13,9 @@ a WKWebView. For testing chassis on iOS; not for distribution.
   Pull down to reload; swipe from the left edge to go back.
 - `Config/` - `root_ticket.txt` and `iroh_api_key.txt`, bundled into the app
   and not committed. Make it first with `./make-config.sh`, from the values
-  in `../install-chassis.sh`. The root ticket carries write access by design: keep
-  builds of this app on your own devices.
+  in `../install-chassis.sh`: the same read-only root ticket and shared
+  relay key every installer ships (see the main README's "What the
+  installer grants").
 - `ChassisShell.xcodeproj` - its first build phase runs
   `core/build-for-xcode.sh`, which builds `libchassis_ios.a` for the
   platform being built (device or simulator), so Xcode's Run is all it takes.
