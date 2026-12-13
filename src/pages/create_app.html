@@ -13,8 +13,10 @@
   #pay label { display: block; margin: 0.75rem 0 0.25rem; font-weight: 600; font-size: 14px; }
   #pay select { padding: 6px; font: inherit; }
   #pay-status { color: #666; font-size: 14px; min-height: 1.2em; margin-top: 0.75rem; }
+  .back-link { color: inherit; text-transform: lowercase; text-decoration: underline; text-decoration-thickness: 1px; }
   #toast { font-size: 12px; background: #fff3cd; border: 1px solid #e0c46c; border-radius: 4px; padding: 6px 10px; margin-top: 0.75rem; display: none; }
 </style>
+<p><a class="back-link" id="backLink" href="/">back to apps</a></p>
 <h1>Create Yours</h1>
 <p class="subtext">Spend a half hour and a dollar to build your own bespoke app. You can charge users for goods and services and negotiate with in app peer to peer chat.</p>
 <div id="whitelist-status" hidden></div>
@@ -46,6 +48,7 @@ function pathPrefix() {
   const idx = path.indexOf('/create-app');
   return idx > 0 ? path.slice(0, idx) : '';
 }
+document.getElementById('backLink').href = pathPrefix() + '/';
 
 // Checked once on load, not polled - whitelist status doesn't change while
 // this tab is open, and an admin adding this endpoint id happens entirely

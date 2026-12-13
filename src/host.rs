@@ -133,6 +133,33 @@ pub(crate) async fn bind_listen_addresses(
     Ok(listeners)
 }
 
+/// Wakes the host loop to close and reopen its listening sockets.
+pub(crate) fn host_rebind_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Asks the host to reopen its listening sockets. iOS takes back a
+/// suspended app's listening sockets (seen after the screen locks): the
+/// socket stays open in this process but no connection reaches it again,
+/// and accept() never reports an error, so the host can't tell by itself.
+/// An app embedding chassis calls this when it comes back to the
+/// foreground. Connections already accepted are unaffected.
+#[allow(dead_code)] // called by apps that embed chassis, not by the binary
+pub(crate) fn request_host_rebind() {
+    host_rebind_notify().notify_one();
+}
+
+/// Binds every listen address, plus the IPv6 loopback twin.
+async fn bind_host_listeners(
+    listen: &str,
+    addresses: &[std::net::SocketAddr],
+) -> Result<Vec<tokio::net::TcpListener>> {
+    let mut listeners = bind_listen_addresses(listen, addresses).await?;
+    listeners.extend(bind_ipv6_loopback_twin(addresses).await);
+    Ok(listeners)
+}
+
 /// Waits for Ctrl-C (SIGINT) or SIGTERM. SIGTERM is how launchd, systemd
 /// and `kill` stop a process; without a handler it kills chassis on the
 /// spot, and the blob store loses whatever it hasn't committed yet (it
@@ -164,11 +191,10 @@ pub(crate) async fn serve_empty_host_until_ctrl_c(
     listen: &'static str,
     listen_addresses: Vec<std::net::SocketAddr>,
 ) -> Result<()> {
-    let mut listeners = bind_listen_addresses(listen, &listen_addresses).await?;
+    let mut listeners = bind_host_listeners(listen, &listen_addresses).await?;
     for address in &listen_addresses[1..] {
         println!("also listening on http://{address}/");
     }
-    listeners.extend(bind_ipv6_loopback_twin(&listen_addresses).await);
     let connection_limit = Arc::new(Semaphore::new(HOST_MAX_CONCURRENT_CONNECTIONS));
     loop {
         tokio::select! {
@@ -213,6 +239,25 @@ pub(crate) async fn serve_empty_host_until_ctrl_c(
                 break;
             }
             () = self_restart_notify().notified() => break,
+            () = host_rebind_notify().notified() => {
+                // Close the old sockets first: the new ones bind the same
+                // ports. If binding fails (the port taken meanwhile), keep
+                // trying for a while rather than serving nothing.
+                listeners.clear();
+                let mut attempt = 0;
+                listeners = loop {
+                    match bind_host_listeners(listen, &listen_addresses).await {
+                        Ok(listeners) => break listeners,
+                        Err(error) if attempt < 30 => {
+                            attempt += 1;
+                            eprintln!("host: reopening listening sockets failed, retrying: {error:#}");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                        Err(error) => return Err(error.context("reopening the host's listening sockets")),
+                    }
+                };
+                println!("host: reopened listening sockets on http://{listen}/");
+            }
         }
     }
     Ok(())
@@ -1593,6 +1638,16 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains(&address.to_string()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn host_listeners_reopen_on_the_same_port() {
+        let first = bind_host_listeners("127.0.0.1:0", &[socket("127.0.0.1:0")]).await.unwrap();
+        let address = first[0].local_addr().unwrap();
+        drop(first);
+        let again = bind_host_listeners("127.0.0.1:0", &[address]).await.unwrap();
+        let _client = tokio::net::TcpStream::connect(address).await.unwrap();
+        assert!(accept_any(&again).await.is_ok(), "{address}");
     }
 
     #[tokio::test]

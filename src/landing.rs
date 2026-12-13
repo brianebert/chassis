@@ -321,16 +321,16 @@ pub(crate) async fn landing_page(
     .ticket-out {{ background: #f4f4f4; padding: 0.5rem; overflow-wrap: anywhere; white-space: pre-wrap; }}
     .desc-input, .publish-desc {{ border: 1px solid #ccc; }}
     .desc-input:focus, .publish-desc:focus {{ outline: none; border-color: #ccc; }}
-    button, .btn-link {{ background: none; border: none; padding: 0; font: inherit; cursor: pointer; text-transform: lowercase; text-decoration: underline; text-decoration-thickness: 1px; }}
-    button:disabled {{ cursor: default; }}
+    button, .btn-link {{ background: none; border: none; padding: 0; font: inherit; cursor: pointer; text-transform: lowercase; text-decoration: underline; text-decoration-thickness: 1px; color: inherit; }}
+    button:disabled {{ cursor: default; color: #999; }}
     .btn-link {{ color: inherit; display: inline-block; }}
   </style>
 </head>
 <body>
   <h2>Published apps</h2>
-  <ul>{app_rows}</ul>
+  <ul id="publishedList">{app_rows}</ul>
   <h2>Imported apps</h2>
-  <ul>{imported_rows}</ul>{publish_note}
+  <ul id="importedList">{imported_rows}</ul>{publish_note}
   <p><a class="btn-link" id="importTicketLink" href="{prefix}/import-ticket">Import app from ticket</a></p>{upload_link}
     <p><a class="btn-link" id="createAppLink" href="{prefix}/create-app">Create app</a> <span id="createAppStatus"></span></p>{wallet_link}
   <script>
@@ -481,6 +481,40 @@ pub(crate) async fn landing_page(
       }}
       window.location.href = link.href;
     }});
+
+    // Keep both lists current: apps published elsewhere arrive by sync
+    // after this page was drawn. Every 10s, fetch this page again and swap
+    // in its lists when they changed - but not while someone is using a
+    // row (typing, a ticket shown, a publish under way), so nothing they
+    // are doing disappears under them; the next check catches up.
+    (() => {{
+      const ids = ['publishedList', 'importedList'];
+      const listsHtml = (doc) => ids.map((id) => doc.getElementById(id).innerHTML).join('\n');
+      let shown = listsHtml(document);
+      const busy = () => {{
+        const lists = ids.map((id) => document.getElementById(id));
+        if (lists.some((list) => list.contains(document.activeElement))) return true;
+        return lists.some((list) =>
+          [...list.querySelectorAll('.ticket-out')].some((out) => !out.hidden)
+          || [...list.querySelectorAll('input')].some((input) => input.value !== input.defaultValue)
+          || [...list.querySelectorAll('button')].some((btn) => btn.textContent === 'publishing'));
+      }};
+      setInterval(async () => {{
+        if (document.hidden || busy()) return;
+        try {{
+          const response = await fetch(location.href, {{ cache: 'no-store' }});
+          if (!response.ok) return;
+          const fresh = new DOMParser().parseFromString(await response.text(), 'text/html');
+          if (!ids.every((id) => fresh.getElementById(id))) return;
+          const next = listsHtml(fresh);
+          if (next === shown || busy()) return;
+          for (const id of ids) document.getElementById(id).innerHTML = fresh.getElementById(id).innerHTML;
+          shown = next;
+        }} catch (err) {{
+          // chassis not answering right now; try again next time
+        }}
+      }}, 10000);
+    }})();
   </script>
 </body>
 </html>
