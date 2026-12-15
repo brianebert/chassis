@@ -117,7 +117,12 @@ as `payment/verify/stellar`, so the receipt is identical.
 
 - **How it pays:** from its own USDC when that covers the price,
   otherwise with XLM converted on Stellar's exchange, so the destination
-  receives exactly the priced USDC either way.
+  receives exactly the priced USDC either way. Before paying in XLM it
+  checks the XLM it can spend: its balance less Stellar's minimum balance
+  (0.5 XLM per base reserve and per trustline or other entry) and XLM held
+  by open offers. If that won't cover the exchange and the fee, it refuses
+  and says how much USDC or XLM to add, instead of submitting a
+  transaction Stellar would reject.
 - **Funding on testnet:** every new wallet is funded by Friendbot and
   trusts Circle's testnet USDC (`GBBD47IF…LLFLA5`). The wallet page's
   "Get 10 test USDC" button swaps the wallet's own XLM for 10 USDC on the

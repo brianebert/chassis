@@ -356,15 +356,29 @@ pub(crate) async fn landing_page(
         if (!response.ok) throw new Error(await response.text());
         return response.json();
       }};
-      let result = await post(body);
-      if (result.status !== 'approve') return result;
+      // Open the wallet window now, while this is still the owner's click:
+      // opened after a round trip to the chassis, a browser (Brave above
+      // all) blocks it as a pop-up. It starts empty and gets the approve
+      // page once there is one; closed if no payment is needed.
+      const approveWindow = window.open('', 'chassis-wallet-approve', 'width=520,height=760');
+      let result;
+      try {{
+        result = await post(body);
+      }} catch (error) {{
+        if (approveWindow) approveWindow.close();
+        throw error;
+      }}
+      if (result.status !== 'approve') {{
+        if (approveWindow) approveWindow.close();
+        return result;
+      }}
       const wallet = 'http://wallet.localhost' + (location.port ? ':' + location.port : '');
       const approveUrl = result.approve_url || wallet + '/approve/' + result.request_id;
-      // Opened after a round trip, so a browser may block it as a pop-up,
-      // and a window left open from an earlier approval can sit behind
-      // this one: bring it forward, and say where to approve with a link.
-      const approveWindow = window.open(approveUrl, 'chassis-wallet-approve', 'width=520,height=760');
-      if (approveWindow) approveWindow.focus();
+      if (approveWindow) {{
+        approveWindow.location.href = approveUrl;
+        approveWindow.focus();
+      }}
+      // Blocked anyway, or behind this window: say where to approve.
       if (row) {{
         let note = row.querySelector('.approve-note');
         if (!note) {{

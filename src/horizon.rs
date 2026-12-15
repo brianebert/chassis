@@ -257,6 +257,23 @@ pub(crate) async fn quote_xlm_for_usdc(http: &reqwest::Client, amount_usd: f64) 
         .context("there is no direct XLM->USDC market on Stellar testnet for this amount right now")
 }
 
+/// XLM the account can spend, in stroops: its balance less Stellar's
+/// minimum balance (two base reserves of 0.5 XLM, one more per subentry
+/// and per entry it sponsors, one fewer per entry sponsored for it) and
+/// XLM already promised to open offers.
+pub(crate) fn spendable_xlm_stroops(account: &serde_json::Value) -> i64 {
+    let Some(native) = account["balances"]
+        .as_array()
+        .and_then(|balances| balances.iter().find(|b| b["asset_type"] == "native"))
+    else {
+        return 0;
+    };
+    let amount = |key: &str| native[key].as_str().and_then(|text| stroops_from_decimal(text).ok()).unwrap_or(0);
+    let count = |key: &str| account[key].as_i64().unwrap_or(0);
+    let reserves = 2 + count("subentry_count") + count("num_sponsoring") - count("num_sponsored");
+    (amount("balance") - reserves * 5_000_000 - amount("selling_liabilities")).max(0)
+}
+
 /// Whether the wallet's own USDC covers `amount_usd`; if not, it pays in XLM
 /// converted on the exchange instead.
 pub(crate) fn usdc_covers(account: &serde_json::Value, amount_usd: f64) -> bool {
@@ -290,9 +307,23 @@ pub(crate) async fn pay_from_wallet(
         }
     } else {
         let quote = quote_xlm_for_usdc(&http, request.amount_usd).await?;
+        let send_max_stroops = wallet::to_stroops(quote * WALLET_SLIPPAGE)?;
+        // Stellar would refuse it (op_underfunded); say why, and what to add.
+        let spendable = spendable_xlm_stroops(&account.ledger);
+        if spendable < send_max_stroops + i64::from(WALLET_MAX_FEE_STROOPS) {
+            let usdc = usdc_balance(&account.ledger).unwrap_or_else(|| "0".to_string());
+            anyhow::bail!(
+                "the wallet has {} USDC and {:.4} XLM it can spend; this needs {} USDC, or about {:.2} XLM to exchange for it. Add USDC or XLM to {}",
+                usdc.trim_end_matches('0').trim_end_matches('.'),
+                spendable as f64 / 1e7,
+                request.amount_usd,
+                (send_max_stroops + i64::from(WALLET_MAX_FEE_STROOPS)) as f64 / 1e7,
+                account.account_id
+            );
+        }
         wallet::StellarOperation::PathPaymentStrictReceive {
             send_asset: wallet::StellarAsset::Native,
-            send_max_stroops: wallet::to_stroops(quote * WALLET_SLIPPAGE)?,
+            send_max_stroops,
             destination: request.destination.clone(),
             dest_asset: wallet_usdc_asset(),
             dest_amount_stroops: amount_stroops,
@@ -395,6 +426,27 @@ pub(crate) async fn send_xlm(
 
 #[cfg(test)]
 mod send_tests {
+    #[test]
+    fn spendable_xlm_leaves_the_minimum_balance() {
+        // The 4950 wallet that failed with op_underfunded: one trustline.
+        let account = serde_json::json!({
+            "subentry_count": 1,
+            "balances": [
+                {"asset_type": "credit_alphanum4", "asset_code": "USDC", "balance": "0.0000000"},
+                {"asset_type": "native", "balance": "1.5136948", "selling_liabilities": "0.0000000"}
+            ]
+        });
+        assert_eq!(super::spendable_xlm_stroops(&account), 136_948);
+        // An open offer's XLM and a sponsored entry change it; never below zero.
+        let account = serde_json::json!({
+            "subentry_count": 2, "num_sponsored": 1,
+            "balances": [{"asset_type": "native", "balance": "3.0000000", "selling_liabilities": "0.2500000"}]
+        });
+        assert_eq!(super::spendable_xlm_stroops(&account), 12_500_000);
+        let account = serde_json::json!({"subentry_count": 3, "balances": [{"asset_type": "native", "balance": "1.0000000"}]});
+        assert_eq!(super::spendable_xlm_stroops(&account), 0);
+    }
+
     use super::*;
 
     // Checked before anything touches the seed or Horizon.
