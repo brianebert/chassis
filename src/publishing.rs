@@ -807,6 +807,7 @@ struct PublicationsWatch {
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     presence_peers: SharedPresencePeers,
     provider: SharedProviderInfo,
     topics_watch: SharedTopicsWatchConfig,
@@ -829,6 +830,7 @@ pub(crate) async fn supervise_publications(
     store: FsStore,
     endpoint: Endpoint,
     docs: Docs,
+    gossip: Gossip,
     presence_peers: SharedPresencePeers,
     provider: SharedProviderInfo,
     topics_watch: SharedTopicsWatchConfig,
@@ -846,6 +848,7 @@ pub(crate) async fn supervise_publications(
         store,
         endpoint,
         docs,
+        gossip,
         presence_peers,
         provider,
         topics_watch,
@@ -879,6 +882,7 @@ impl PublicationsWatch {
         let mut root_events = root_doc.subscribe().await.context("subscribing to the root")?;
         let mut publication_events = None;
         let mut rebuild = tokio::time::interval(PUBLICATIONS_REBUILD_INTERVAL);
+        let mut empty_neighbor_ticks = 0u32;
         loop {
             if publication_events.is_none() {
                 if let Some(doc) = self.join_publications(&root_doc).await {
@@ -889,28 +893,69 @@ impl PublicationsWatch {
             self.rebuild(&root_doc).await;
             // Wait for a change (or the timer), then let a burst of changes
             // settle before rebuilding.
-            let changed = async {
+            let (changed, timer) = async {
                 match publication_events.as_mut() {
                     Some(events) => {
                         tokio::select! {
-                            event = root_events.next() => event.is_some(),
-                            event = events.next() => event.is_some(),
-                            _ = rebuild.tick() => true,
+                            event = root_events.next() => (event.is_some(), false),
+                            event = events.next() => (event.is_some(), false),
+                            _ = rebuild.tick() => (true, true),
                         }
                     }
                     None => {
                         tokio::select! {
-                            event = root_events.next() => event.is_some(),
-                            _ = rebuild.tick() => true,
+                            event = root_events.next() => (event.is_some(), false),
+                            _ = rebuild.tick() => (true, true),
                         }
                     }
                 }
-            };
-            if !changed.await {
+            }
+            .await;
+            if !changed {
                 anyhow::bail!("document event stream ended");
+            }
+            if timer && self.publications_lost_its_neighbors(&mut empty_neighbor_ticks).await {
+                // Joined once and never reconnected otherwise: a chassis that
+                // lost every gossip neighbor here (a sleep, a network blip,
+                // an iOS suspend) kept a stale Published list until restart.
+                if let Some(doc) = self.publications_doc.take() {
+                    if let Err(error) = doc.leave().await {
+                        eprintln!("publications: leaving the publications document to rejoin failed: {error:#}");
+                    }
+                }
+                publication_events = None;
+                empty_neighbor_ticks = 0;
+                continue;
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+    }
+
+    /// Counts consecutive timer ticks on which the publications document has
+    /// no gossip neighbors while presence knows other chassis; true on the
+    /// second, when it's time to rejoin. Not while the lid is closed.
+    async fn publications_lost_its_neighbors(&self, empty_neighbor_ticks: &mut u32) -> bool {
+        let Some(doc) = &self.publications_doc else { return false };
+        if is_sleep_paused() || presence_candidate_ids(&self.presence_peers, &[]).is_empty() {
+            *empty_neighbor_ticks = 0;
+            return false;
+        }
+        match current_gossip_neighbors(&self.gossip, doc.id()).await {
+            Ok(neighbors) if neighbors.is_empty() => {
+                *empty_neighbor_ticks += 1;
+                eprintln!(
+                    "publications: zero gossip neighbors for {} ({empty_neighbor_ticks} consecutive tick(s))",
+                    doc.id()
+                );
+                if *empty_neighbor_ticks >= 2 {
+                    println!("publications: rejoining {} after {empty_neighbor_ticks} ticks with no neighbors", doc.id());
+                    return true;
+                }
+            }
+            Ok(_) => *empty_neighbor_ticks = 0,
+            Err(error) => eprintln!("publications: neighbor check failed: {error:#}"),
+        }
+        false
     }
 
     /// Joins the publications document the root names (with the write

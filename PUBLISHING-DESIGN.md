@@ -146,6 +146,13 @@ Every chassis rebuilds the list every minute from:
 - **`withdrawn/` in the publications document**, which ends claims (see
   [Withdrawal](#names-withdrawal-and-descriptions)).
 
+It also rebuilds on any change to either document. On the minute timer it
+checks that the publications document still has gossip neighbors. After
+two checks in a row with none, while presence knows other chassis and the
+lid is open, it leaves the document and joins it again. Otherwise a chassis
+that lost them (a sleep, a network blip, an iOS suspend) would keep a stale
+list, missing new publications and withdrawals, until it restarted.
+
 Horizon's answers are cached on disk by transaction hash
 (`.publication-transactions.json`), so each chassis asks about a payment
 once, and a chassis that can't reach Horizon keeps the list it last built.

@@ -346,7 +346,7 @@ pub(crate) async fn landing_page(
     // POST /apps. On a root where publishing is paid, the first answer is
     // a wallet pay request: the owner approves it in the wallet's window,
     // and asking again with its id records the publication once paid.
-    async function publishApp(body) {{
+    async function publishApp(body, row) {{
       const post = async (payload) => {{
         const response = await fetch('{prefix}/apps', {{
           method: 'POST',
@@ -359,7 +359,21 @@ pub(crate) async fn landing_page(
       let result = await post(body);
       if (result.status !== 'approve') return result;
       const wallet = 'http://wallet.localhost' + (location.port ? ':' + location.port : '');
-      window.open(result.approve_url || wallet + '/approve/' + result.request_id, 'chassis-wallet-approve', 'width=520,height=760');
+      const approveUrl = result.approve_url || wallet + '/approve/' + result.request_id;
+      // Opened after a round trip, so a browser may block it as a pop-up,
+      // and a window left open from an earlier approval can sit behind
+      // this one: bring it forward, and say where to approve with a link.
+      const approveWindow = window.open(approveUrl, 'chassis-wallet-approve', 'width=520,height=760');
+      if (approveWindow) approveWindow.focus();
+      if (row) {{
+        let note = row.querySelector('.approve-note');
+        if (!note) {{
+          note = document.createElement('p');
+          note.className = 'approve-note';
+          row.appendChild(note);
+        }}
+        note.innerHTML = 'Approve the payment in the wallet window. <a target="chassis-wallet-approve" href="' + approveUrl + '">Open it</a>';
+      }}
       const payload = Object.assign({{}}, body, {{ request_id: result.request_id }});
       for (;;) {{
         await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -445,11 +459,13 @@ pub(crate) async fn landing_page(
         const label = btn.textContent;
         btn.textContent = 'publishing';
         try {{
-          const result = await publishApp({{ namespace, name, description, amount, renew }});
+          const result = await publishApp({{ namespace, name, description, amount, renew }}, row);
           if (result && result.note) alert(result.note);
           window.location.reload();
         }} catch (error) {{
           alert('Publish failed: ' + error.message);
+          const note = row.querySelector('.approve-note');
+          if (note) note.remove();
           btn.disabled = false;
           btn.textContent = label;
         }}

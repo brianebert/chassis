@@ -524,6 +524,7 @@ async fn serve_document_host(
             store.clone(),
             endpoint.clone(),
             docs.clone(),
+            gossip.clone(),
             presence_peers.clone(),
             provider.clone(),
             topics_watch.clone(),
