@@ -61,6 +61,13 @@ root names, and reads presence from both that document and the root's own
 `presence/` entries. A root that names no presence document (a private or
 test root) holds presence itself.
 
+A chassis that can write the root (a publisher's) can list the whole
+network at `/documents/<root>/network` (`network.html` for a page): every
+chassis with a heartbeat in either document, when it was last seen, whether
+it's a gossip neighbor and, with `probe=1`, whether it answers a connection
+now. A phone that iOS has suspended keeps its last heartbeat, so it shows as
+last seen rather than vanishing. See API.md.
+
 **Root keys:**
 
 | Key | Value |

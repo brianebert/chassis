@@ -308,6 +308,19 @@ pub(crate) async fn own_origin_folder_file(
 pub(crate) fn app_origin_redirect(info: &ProviderInfo, local: &LocalRequest, path: &str, raw_target: &str) -> Option<String> {
     let query = raw_target.split_once('?').map(|(_, query)| format!("?{query}")).unwrap_or_default();
     let own_namespace = app_origin_namespace(info, local);
+    // The network view is an admin page, answered only on the bare origin
+    // (src/presence.rs): keep it there even when the root has an app
+    // origin of its own, and send it there from an app origin.
+    let is_network = |suffix: &str| suffix == "/network" || suffix == "/network.html";
+    let network_target = match explicit_app_route(info, path, own_namespace.is_some()) {
+        Some((namespace, suffix)) if is_network(&suffix) => Some((namespace, suffix)),
+        None if is_network(path) => own_namespace.clone().map(|namespace| (namespace, path.to_string())),
+        _ => None,
+    };
+    if let Some((namespace, suffix)) = network_target {
+        return matches!(local.kind, LocalOrigin::App(_))
+            .then(|| format!("http://127.0.0.1{}/documents/{namespace}{suffix}{query}", local.port));
+    }
     if let Some((namespace, suffix)) = explicit_app_route(info, path, own_namespace.is_some()) {
         let label = app_origin_labels(info).remove(&namespace)?;
         return Some(format!("{}{suffix}{query}", app_origin_url(&label, &local.port)));

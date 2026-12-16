@@ -401,6 +401,7 @@ pub(crate) async fn handle_generic_ticket(
     docs: &Docs,
     provider: &SharedProviderInfo,
     namespace_text: &str,
+    include_write: bool,
 ) -> Result<Vec<u8>> {
     let namespace =
         iroh_docs::NamespaceId::from_str(namespace_text).bad_request("parsing document namespace")?;
@@ -424,11 +425,15 @@ pub(crate) async fn handle_generic_ticket(
     // "read-only" (rather than trusting a caller-supplied can_write flag
     // sourced from ProviderInfo) means a write-capable replica's ticket
     // stays recoverable even if ProviderInfo doesn't yet know about it.
-    let write_ticket = doc
-        .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
-        .await
-        .ok()
-        .map(|ticket| AppTicket::from_doc_ticket(&ticket, name.clone()).to_string());
+    // Left out unless the caller is the owner (see the /ticket route).
+    let write_ticket = if include_write {
+        doc.share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+            .await
+            .ok()
+            .map(|ticket| AppTicket::from_doc_ticket(&ticket, name.clone()).to_string())
+    } else {
+        None
+    };
     let read_ticket = AppTicket::from_doc_ticket(&read_ticket, name.clone()).to_string();
     serde_json::to_vec_pretty(&TicketResponse {
         name,

@@ -70,7 +70,11 @@ Read this first. Several things that look like holes are deliberate.
    What it does not limit:
    - **Junk and spoofed presence.** A writer can add arbitrary entries to
      either document, or fake `presence/` entries that make chassis dial
-     addresses that don't answer. Nothing caps their size.
+     addresses that don't answer. Nothing caps their size. The network
+     view (`/documents/<root>/network`, API.md) lists those fake entries
+     too, and its probe dials them; it answers only on the bare loopback
+     origin of a chassis that can write the root, so only a publisher
+     sees or triggers it.
    - **Revocation.** Write capabilities can't be revoked in iroh-docs; the
      remedy is a new document named from the root.
 
@@ -140,6 +144,14 @@ Read this first. Several things that look like holes are deliberate.
   storage. POSTs with a foreign `Origin` are refused, and admin routes
   refuse any app origin. This closes most of the old "stored script calls
   a mutating route" problem for local installs.
+- **Write tickets go only to the owner.** `GET .../ticket` includes
+  `write_ticket` only on the bare loopback origin, or on an app's own
+  origin for that app's own document; never on another app's origin,
+  through a proxy or on an unknown host (`src/host.rs`). Before
+  2026-12-16 any app could fetch the write ticket of every document its
+  chassis could write, the root's included on a publisher's chassis.
+  A ticket fetched that way can't be revoked; the remedy is rotating the
+  document.
 - **The wallet** is never active behind a reverse proxy (any `Forwarded` or
   `X-Forwarded-*` header) or on a non-loopback `Host`, its approval page
   is on its own origin (`wallet.localhost`), and apps never see keys.

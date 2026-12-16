@@ -947,6 +947,38 @@ pub(crate) async fn handle_empty_host_request(
     };
     let route_namespace = route_namespace.as_str();
     let document_path = document_path.as_str();
+    // The network view (src/presence.rs): every chassis in the root
+    // network. Only on the bare loopback origin, never on an app origin or
+    // through a proxy, since it lists the network's members and the probe
+    // makes this chassis dial each one; handle_network_request also
+    // requires root write.
+    if (method == "GET" || method == "HEAD")
+        && (document_path == "/network" || document_path == "/network.html")
+    {
+        let bare = local.as_ref().is_some_and(|local| local.kind == LocalOrigin::Bare);
+        if !bare {
+            return write_async_http_response(
+                &mut stream,
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                format!(
+                    "the network view answers only on this chassis's own address with per-app origins on: \
+                     http://127.0.0.1{}/documents/{route_namespace}/network.html\n",
+                    local.as_ref().map(|local| local.port.as_str()).unwrap_or(":<port>")
+                )
+                .as_bytes(),
+            )
+            .await;
+        }
+        let probe = document_path == "/network" && query_value(&query, "probe").is_some_and(|value| value != "0");
+        let (status, content_type, body) =
+            handle_network_request(&store, &endpoint, &docs, &gossip, root_namespace, route_namespace, probe).await;
+        if document_path == "/network.html" && status == "200 OK" {
+            return write_async_http_response(&mut stream, status, "text/html; charset=utf-8", NETWORK_PAGE.as_bytes())
+                .await;
+        }
+        return write_async_http_response(&mut stream, status, content_type, &body).await;
+    }
     // Navigate-triggered sync: every namespace-scoped route passes through
     // here, so this is the one place that needs to both mark the namespace
     // as recently requested and reactivate its live-sync task if the idle
@@ -1139,7 +1171,25 @@ pub(crate) async fn handle_empty_host_request(
         };
     }
     if (method == "GET" || method == "HEAD") && document_path == "/ticket" {
-        let response = handle_generic_ticket(&docs, &provider, route_namespace).await;
+        // A write ticket is the document's write key, and write access can't
+        // be revoked. Hand it out only to the owner: the bare loopback
+        // origin, or an app's own origin for that app's own document. Never
+        // through a proxy, nor to an app origin asking about another
+        // document (the root's included). With per-app origins off every
+        // app shares one origin anyway (HARDENING.md, open issue 1).
+        let include_write = if headers.forwarded {
+            false
+        } else {
+            match &local {
+                Some(local) => match &local.kind {
+                    LocalOrigin::Bare => true,
+                    LocalOrigin::App(_) => app_namespace.as_deref() == Some(route_namespace),
+                    LocalOrigin::Wallet => false,
+                },
+                None => !APP_ORIGINS_ENABLED.load(Ordering::Relaxed),
+            }
+        };
+        let response = handle_generic_ticket(&docs, &provider, route_namespace, include_write).await;
         return match response {
             Ok(body) => {
                 write_async_http_response(&mut stream, "200 OK", "application/json", &body).await

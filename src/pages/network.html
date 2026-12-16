@@ -1,0 +1,120 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Network</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 60rem; }
+  .hint { color: #555; font-size: 0.9rem; margin: 0.3rem 0; }
+  .error { color: #b00020; }
+  button, .btn-link { background: none; border: none; padding: 0; font: inherit; cursor: pointer; text-transform: lowercase; text-decoration: underline; text-decoration-thickness: 1px; color: inherit; }
+  button:disabled { cursor: default; color: #999; }
+  table { border-collapse: collapse; margin-top: 1rem; width: 100%; }
+  th, td { text-align: left; padding: 4px 10px 4px 0; border-bottom: 1px solid #eee; vertical-align: top; }
+  th { font-weight: 600; }
+  .mono { font-family: ui-monospace, Menlo, monospace; font-size: 0.85rem; word-break: break-all; }
+  .yes { color: #1b7a1b; }
+  .no { color: #999; }
+</style>
+</head>
+<body>
+<p><a class="btn-link" href="/">back to apps</a></p>
+<h2>Network</h2>
+<p class="hint">Every chassis that has written a heartbeat to this root network, from the presence entries every chassis holds. A chassis writes one every few minutes while it runs, so a phone that's asleep shows when it was last awake. <b>Neighbor</b>: connected to this chassis by gossip now. <b>Answering</b>: accepted a connection when you last checked.</p>
+<p class="hint mono" id="root"></p>
+<p><button type="button" id="probe">check who's answering</button> <span id="status" class="hint"></span></p>
+<table>
+  <thead><tr><th>Endpoint ID</th><th>Last seen</th><th>Neighbor</th><th>Answering</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<script>
+// Served at /documents/<root>/network.html; the data is next to it.
+const DATA_URL = 'network';
+const rows = document.getElementById('rows');
+const statusLine = document.getElementById('status');
+const probeButton = document.getElementById('probe');
+let answering = null; // endpoint id -> bool from the last probe
+
+function ago(ms) {
+  const seconds = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (seconds < 90) return seconds + 's ago';
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 90) return minutes + ' min ago';
+  const hours = Math.round(minutes / 60);
+  if (hours < 36) return hours + ' h ago';
+  return Math.round(hours / 24) + ' days ago';
+}
+
+function cell(text, cls) {
+  const td = document.createElement('td');
+  if (cls) td.className = cls;
+  td.textContent = text;
+  return td;
+}
+
+function flag(value) {
+  if (value === undefined || value === null) return cell('-', 'no');
+  return cell(value ? 'yes' : 'no', value ? 'yes' : 'no');
+}
+
+function render(data) {
+  document.getElementById('root').textContent = 'root ' + data.namespace;
+  rows.replaceChildren();
+  for (const c of data.chassis) {
+    const tr = document.createElement('tr');
+    tr.append(cell(c.endpoint_id + (c.self ? '  (this chassis)' : ''), 'mono'));
+    const seen = cell(ago(c.last_seen_ms));
+    seen.title = new Date(c.last_seen_ms).toLocaleString();
+    tr.append(seen);
+    tr.append(c.self ? flag(null) : flag(c.neighbor));
+    const answered = c.answering !== undefined ? c.answering : (answering ? answering[c.endpoint_id] : undefined);
+    tr.append(flag(answered));
+    rows.append(tr);
+  }
+}
+
+async function load(probe) {
+  const response = await fetch(DATA_URL + (probe ? '?probe=1' : ''), { cache: 'no-store' });
+  const text = await response.text();
+  if (!response.ok) throw new Error(text.trim() || response.status);
+  return JSON.parse(text);
+}
+
+async function refresh() {
+  try {
+    const data = await load(false);
+    render(data);
+    statusLine.textContent = data.chassis.length + ' chassis';
+    statusLine.className = 'hint';
+  } catch (error) {
+    statusLine.textContent = String(error.message || error);
+    statusLine.className = 'error';
+  }
+}
+
+probeButton.addEventListener('click', async () => {
+  probeButton.disabled = true;
+  statusLine.textContent = 'checking...';
+  statusLine.className = 'hint';
+  try {
+    const data = await load(true);
+    answering = {};
+    for (const c of data.chassis) answering[c.endpoint_id] = c.answering;
+    render(data);
+    const up = data.chassis.filter((c) => c.answering).length;
+    statusLine.textContent = up + ' of ' + data.chassis.length + ' answering, checked ' + new Date().toLocaleTimeString();
+  } catch (error) {
+    statusLine.textContent = String(error.message || error);
+    statusLine.className = 'error';
+  } finally {
+    probeButton.disabled = false;
+  }
+});
+
+refresh();
+setInterval(refresh, 30000);
+</script>
+</body>
+</html>

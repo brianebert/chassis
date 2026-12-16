@@ -982,3 +982,173 @@ pub(crate) async fn run_presence_once(
         }
     }
 }
+
+/// The network view page, at `/documents/<root>/network.html`.
+pub(crate) const NETWORK_PAGE: &str = include_str!("pages/network.html");
+
+/// How long `GET /documents/<root>/network?probe=1` waits on each chassis's
+/// connection attempt. All are tried at once, so this bounds the request.
+const NETWORK_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Serialize)]
+struct NetworkChassis {
+    endpoint_id: String,
+    /// This chassis itself.
+    #[serde(rename = "self")]
+    is_self: bool,
+    /// The chassis's own last heartbeat time (ms since the epoch).
+    last_seen_ms: u64,
+    /// A current gossip neighbor on the root or the presence document.
+    neighbor: bool,
+    /// With `probe=1` only: whether it accepted a connection just now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answering: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct NetworkResponse {
+    namespace: String,
+    endpoint_id: String,
+    chassis: Vec<NetworkChassis>,
+}
+
+/// Every `presence/<id>` heartbeat in `doc`, newest per id, merged into
+/// `seen`. Reads only what's local. The heartbeat's own `last_seen_ms` when
+/// its content is here, otherwise the entry's write time (the same moment,
+/// by the writer's clock).
+async fn collect_presence_heartbeats(store: &FsStore, doc: &iroh_docs::api::Doc, seen: &mut HashMap<EndpointId, u64>) {
+    let Ok(entries) = doc
+        .get_many(Query::single_latest_per_key().key_prefix(PRESENCE_KEY_PREFIX))
+        .await
+    else {
+        return;
+    };
+    tokio::pin!(entries);
+    while let Some(Ok(entry)) = entries.next().await {
+        let Some(id) = entry
+            .key()
+            .strip_prefix(PRESENCE_KEY_PREFIX.as_bytes())
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| EndpointId::from_str(text).ok())
+        else {
+            continue;
+        };
+        let last_seen_ms = match store.get_bytes(entry.content_hash()).await {
+            Ok(bytes) => serde_json::from_slice::<PresenceEntry>(&bytes)
+                .map(|parsed| parsed.last_seen_ms)
+                .unwrap_or(entry.timestamp() / 1000),
+            Err(_) => entry.timestamp() / 1000,
+        };
+        let known = seen.entry(id).or_insert(last_seen_ms);
+        *known = (*known).max(last_seen_ms);
+    }
+}
+
+/// `GET /documents/<root>/network[?probe=1]`: every chassis in this
+/// chassis's root network, from the `presence/` heartbeats in the root and
+/// in the presence document it names. Only for a chassis that can write the
+/// root (the publishers'); the caller checks the origin. Returns the HTTP
+/// status, content type and body.
+pub(crate) async fn handle_network_request(
+    store: &FsStore,
+    endpoint: &Endpoint,
+    docs: &Docs,
+    gossip: &Gossip,
+    root_namespace: Option<iroh_docs::NamespaceId>,
+    route_namespace: &str,
+    probe: bool,
+) -> (&'static str, &'static str, Vec<u8>) {
+    let text = |status, message: String| (status, "text/plain; charset=utf-8", format!("{message}\n").into_bytes());
+    let Some(root) = root_namespace else {
+        return text("404 Not Found", "this chassis hasn't joined a root document".to_string());
+    };
+    if route_namespace != root.to_string() {
+        return text("404 Not Found", format!("{route_namespace} isn't this chassis's root document ({root})"));
+    }
+    let root_doc = match docs.open(root).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => return text("500 Internal Server Error", format!("root document {root} isn't here")),
+        Err(error) => return text("500 Internal Server Error", format!("opening the root document: {error:#}")),
+    };
+    // Exporting the write secret is the only way iroh-docs tells whether
+    // this chassis holds it. Its start_sync side effect is a no-op: the
+    // root always syncs.
+    if root_doc.share(ShareMode::Write, AddrInfoOptions::Id).await.is_err() {
+        return text(
+            "403 Forbidden",
+            "the network view needs write access to the root document; this chassis can only read it".to_string(),
+        );
+    }
+
+    let mut seen: HashMap<EndpointId, u64> = HashMap::new();
+    collect_presence_heartbeats(store, &root_doc, &mut seen).await;
+    let mut gossip_namespaces = vec![root];
+    if let Ok(Some(entry)) = root_doc
+        .get_one(Query::single_latest_per_key().key_exact(PRESENCE_TICKET_KEY))
+        .await
+    {
+        if let Some(ticket) = match store.get_bytes(entry.content_hash()).await {
+            Ok(bytes) => parse_presence_ticket(&bytes),
+            Err(_) => None,
+        } {
+            let presence_namespace = ticket.capability.id();
+            if let Ok(Some(presence_doc)) = docs.open(presence_namespace).await {
+                collect_presence_heartbeats(store, &presence_doc, &mut seen).await;
+                gossip_namespaces.push(presence_namespace);
+            }
+        }
+    }
+
+    let mut neighbors: HashSet<EndpointId> = HashSet::new();
+    for namespace in gossip_namespaces {
+        if let Ok(ids) = current_gossip_neighbors(gossip, namespace).await {
+            neighbors.extend(ids);
+        }
+    }
+
+    let self_id = endpoint.id();
+    let mut answering: HashMap<EndpointId, bool> = HashMap::new();
+    if probe {
+        let mut dials = JoinSet::new();
+        for &id in seen.keys().filter(|&&id| id != self_id) {
+            let endpoint = endpoint.clone();
+            dials.spawn(async move {
+                let reached = matches!(
+                    timeout(NETWORK_PROBE_TIMEOUT, endpoint.connect(EndpointAddr::new(id), DOCS_ALPN)).await,
+                    Ok(Ok(_))
+                );
+                (id, reached)
+            });
+        }
+        while let Some(Ok((id, reached))) = dials.join_next().await {
+            answering.insert(id, reached);
+        }
+        answering.insert(self_id, true);
+    }
+
+    let mut chassis: Vec<NetworkChassis> = seen
+        .into_iter()
+        .map(|(id, last_seen_ms)| NetworkChassis {
+            endpoint_id: id.to_string(),
+            is_self: id == self_id,
+            last_seen_ms,
+            neighbor: neighbors.contains(&id),
+            answering: probe.then(|| answering.get(&id).copied().unwrap_or(false)),
+        })
+        .collect();
+    // This chassis first, then those answering, then by latest heartbeat.
+    chassis.sort_by(|a, b| {
+        b.is_self
+            .cmp(&a.is_self)
+            .then(b.answering.unwrap_or(false).cmp(&a.answering.unwrap_or(false)))
+            .then(b.last_seen_ms.cmp(&a.last_seen_ms))
+    });
+    match serde_json::to_vec_pretty(&NetworkResponse {
+        namespace: root.to_string(),
+        endpoint_id: self_id.to_string(),
+        chassis,
+    }) {
+        Ok(body) => ("200 OK", "application/json", body),
+        Err(error) => text("500 Internal Server Error", format!("encoding network response: {error:#}")),
+    }
+}
