@@ -54,7 +54,14 @@ How swaps are implemented, for anyone changing the code, is in
   (`BOTTOM_UP_BITCOIN_RPC_PEER`, see [bitcoind over iroh](#bitcoind-over-iroh)).
   Chassis installed with `install-chassis.sh` get `BOTTOM_UP_BITCOIN_RPC_PEER`
   set to the project's bitcoind chassis by default (and `--update` adds it
-  to existing installs that don't set `BOTTOM_UP_BITCOIN_RPC_URL`). The
+  to existing installs that don't set `BOTTOM_UP_BITCOIN_RPC_URL`). A
+  chassis whose job sets neither, such as the iPhone app, asks in the
+  wallet's Bitcoin card: the endpoint id of a chassis that serves bitcoind
+  (the card shows this chassis's own id, for that chassis's access list),
+  or a bitcoind URL and its `user:password`. chassis tries the choice,
+  saves it only if it answers on the wallet's network, and uses it from
+  the next lookup, with no restart. The job's settings win when it has
+  any, and the card can't change them. The
   wallet checks each block's filter, or the whole block where the
   bitcoind keeps no filters, against its own addresses itself, so the
   bitcoind never learns which addresses are the wallet's. There is no
@@ -86,7 +93,7 @@ How swaps are implemented, for anyone changing the code, is in
 | Variable | Meaning |
 |---|---|
 | `BOTTOM_UP_BITCOIN_NETWORK` | `mainnet`, `signet`, `testnet4` or `regtest`, until the owner picks a network on the wallet page; unset, `mainnet` on a mainnet chassis and `testnet4` otherwise |
-| `BOTTOM_UP_BITCOIN_RPC_URL` | A bitcoind's JSON-RPC URL, e.g. `http://127.0.0.1:18443` (regtest's default port). Bitcoin needs either this or `BOTTOM_UP_BITCOIN_RPC_PEER`; without one, it's off |
+| `BOTTOM_UP_BITCOIN_RPC_URL` | A bitcoind's JSON-RPC URL, e.g. `http://127.0.0.1:18443` (regtest's default port). Bitcoin needs either this or `BOTTOM_UP_BITCOIN_RPC_PEER`; without one, the wallet's Bitcoin card asks for one |
 | `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A file holding `user:password` for that bitcoind. bitcoind's own `.cookie` file works as is. The credential never goes in a plist or a command line |
 | `BOTTOM_UP_BITCOIN_RPC_PEER` | The endpoint id of a chassis that serves its bitcoind. Used instead of a URL; set one or the other |
 | `BOTTOM_UP_BITCOIN_RPC_SERVE` | A file listing the bitcoinds this chassis serves to other chassis over iroh, each network with its own access list (see below). Reread when it changes. Unset serves nobody |
@@ -101,9 +108,12 @@ a file with one line per network served: the network, its bitcoind's URL,
 that bitcoind's auth file (`user:password`, or its `.cookie`), and who may
 use it, `any` or a comma-separated list of endpoint ids. `#` starts a
 comment. A line missing any of the four is an error, so no network is
-served without an access list:
+served without an access list. An optional `contact` line says whom to ask
+for access: a chassis that isn't on a list is told that contact and its
+own endpoint id, in full, to send.
 
 ```
+contact anybody@example.com
 # network  bitcoind URL            auth file                access
 regtest    http://127.0.0.1:18443  /path/regtest-rpc.auth   any
 testnet4   http://127.0.0.1:48332  /path/testnet4-rpc.auth  <endpoint id>,<endpoint id>
@@ -113,6 +123,12 @@ The file is checked on each request and reread when its modification time
 changes, so adding or removing a chassis takes effect on the next request,
 with no restart. An edit that doesn't parse (or names an unreadable auth
 file) is logged, and the last good version stays in use.
+
+The log notes the first request from each chassis for each network, served
+or refused, with its endpoint id: `bitcoind serving: testnet4 to <id> (on
+the list)` or `bitcoind serving: refused mainnet to <id> (not on the
+list)`. Only the id, network and outcome are logged, never what a wallet
+asks about.
 
 Each client sets `BOTTOM_UP_BITCOIN_RPC_PEER` to the server's endpoint id;
 its requests name its own `BOTTOM_UP_BITCOIN_NETWORK`. Calls travel on the

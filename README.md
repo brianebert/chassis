@@ -190,7 +190,7 @@ Useful settings, all environment variables:
 | `BOTTOM_UP_STELLAR_HORIZON_URL` | Another Horizon server for the same network. Default: SDF's. |
 | `BOTTOM_UP_CREATE_APP_STELLAR_DESTINATION` | Where create-app sessions are paid, instead of the built-in address for the network. |
 | `BOTTOM_UP_BITCOIN_NETWORK` | `mainnet`, `signet`, `testnet4` or `regtest`, until the owner picks a network on the wallet page. Must match the Stellar network: mainnet with mainnet, a test network with testnet. Unset, it follows Stellar: `mainnet` or `testnet4`. |
-| `BOTTOM_UP_BITCOIN_RPC_URL`, `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A bitcoind JSON-RPC endpoint and its `user:password` file. Bitcoin needs a bitcoind: this, or a peer. |
+| `BOTTOM_UP_BITCOIN_RPC_URL`, `BOTTOM_UP_BITCOIN_RPC_AUTH_FILE` | A bitcoind JSON-RPC endpoint and its `user:password` file. Bitcoin needs a bitcoind: this, a peer, or one chosen in the wallet's Bitcoin card when the job sets neither. |
 | `BOTTOM_UP_BITCOIN_RPC_PEER`, `BOTTOM_UP_BITCOIN_RPC_SERVE` | Use another chassis's bitcoind over iroh (the installer sets the project's by default; when it doesn't answer, bitcoin waits for it), or serve bitcoinds (one access list per network) to other chassis. See [SWAPS.md](SWAPS.md#bitcoind-over-iroh). |
 | `BOTTOM_UP_SWAP_WINDOW_SECS` | Default swap window, in seconds; a maker can pick another per offer. See [SWAPS.md](SWAPS.md#the-bitcoin-wallet) for these settings and their security implications. |
 

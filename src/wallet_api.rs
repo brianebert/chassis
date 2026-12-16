@@ -379,7 +379,16 @@ pub(crate) async fn wallet_api(
         }
         "bitcoin" => {
             let seed = load_wallet_seed(config).await?;
-            bitcoin_status(&seed).await
+            let mut status = bitcoin_status(&seed).await?;
+            status["bitcoind"] = bitcoind_summary(endpoint.id());
+            Ok(status)
+        }
+        "bitcoin/bitcoind" => {
+            if request.as_object().is_none_or(|fields| fields.is_empty()) {
+                Ok(bitcoind_summary(endpoint.id()))
+            } else {
+                set_bitcoind(endpoint.id(), request).await
+            }
         }
         "bitcoin/birthday" => {
             let since = request.get("since").and_then(|v| v.as_u64()).context("pick the date this wallet was first used")?;

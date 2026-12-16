@@ -59,6 +59,7 @@ from a backup needs the wallet's recovery words.
   syncing until it's opened again. No push notifications. iOS also takes
   back chassis's listening sockets while it's suspended, so coming back to
   the foreground the app calls `chassis_ios_resumed()` and then checks that
-  chassis answers.
+  chassis answers, once a second for up to 10 seconds, reloading the page
+  when it does; only after that does it say chassis stopped answering.
 - No installer, self-update or launchd supervision; chassis turns off its
   zero-neighbor self-restart by itself.

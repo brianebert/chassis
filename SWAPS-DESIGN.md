@@ -678,7 +678,13 @@ loaded the saved state and caught up on the blocks since.
   per request with two in flight (`RPC_IROH_IN_FLIGHT`). A serving chassis can serve several
   networks: `BOTTOM_UP_BITCOIN_RPC_SERVE` names a file
   (`parse_serve_file`) with one line per network, giving its bitcoind's
-  URL, auth file and access list (`any` or endpoint ids, never left out).
+  URL, auth file and access list (`any` or endpoint ids, never left out),
+  plus an optional `contact` line that a refusal repeats, with the refused
+  chassis's endpoint id, so it knows whom to ask and what to send.
+  `note_client` logs each chassis's first request per network, served or
+  refused (endpoint id, network and outcome only, never the blocks,
+  transactions or outpoints asked about), again if the outcome changes,
+  and starts over past `RPC_SERVE_LOGGED_CLIENTS` (4096) records.
   `served_networks` rereads it when its modification time changes, keeping
   the last good version if an edit doesn't parse, so access changes need
   no restart. `serve_rpc_request` finds the named network, checks its access
@@ -754,6 +760,25 @@ the raw bytes. The client restores the hex, so nothing past
 `post_over_iroh` changed. Older serving chassis ignore the field and
 answer in JSON, which `decode_reply` still reads. Blocks cross the link at
 half the size.
+
+**Chosen on the wallet page** (`saved_bitcoind`, `set_bitcoind`). When
+the job names no bitcoind, `BitcoinRpc::from_settings` falls back to the
+one saved from the Bitcoin card, so the iPhone app, which has no job to
+edit, can have one. The card posts `bitcoin/bitcoind` on the wallet
+origin (refused from any other origin, as every wallet route is) with
+`{"peer"}`, `{"url", "auth"}` or `{"forget": true}`; with no fields it
+returns the current choice, its source (`job`, `saved` or `none`) and this
+chassis's endpoint id. `set_bitcoind` refuses while the job names one,
+refuses this chassis's own id, then tries the choice through
+`checked_backend` (the serving chassis answers within
+`BITCOIN_PEER_PROBE_TIMEOUT`, the bitcoind reports this wallet's chain)
+and saves only on success. The choice goes in the wallet folder as
+`bitcoind.json` (`{"kind": "peer", "peer"}` or `{"kind": "url", "url"}`)
+and a URL's `user:password` in `bitcoind-auth`, both 0600 and each
+replaced in one rename. Every lookup reads the settings afresh, so the
+next one uses the new bitcoind. The card shows the choice collapsed under
+the balance, with the form to change or forget it, and offers the form
+again when a lookup fails.
 
 The calls swaps make: `getblockchaininfo` (tip height and median time
 past), `getblockhash` and `getblock` (scanning for the lock's spender),
@@ -1179,6 +1204,10 @@ and windows too short for median-time-past lag on public networks.
 The redeem and refund are now replaced with a higher fee until they
 confirm (Bitcoin fee bumps, above).
 
+- **A bitcoind chosen by URL covers one network.** It's saved per wallet
+  folder, not per network, so after a network switch the card reports
+  that it runs another chain until a matching one is chosen. A serving
+  chassis has no such limit.
 - **Without a filter index, mainnet scans are bound by the uplink.** A
   bitcoind without `blockfilterindex=1`, or a serving chassis older than
   v17, sends every block whole (about 1.6 MB on mainnet as raw bytes,

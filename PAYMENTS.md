@@ -177,8 +177,10 @@ and takes effect at the next start.
 - **A job that names its own bitcoind** (`BOTTOM_UP_BITCOIN_RPC_URL`)
   reaches one chain only, and chassis can't edit its job's settings. The
   picker says so beforehand, and the bitcoin card says why bitcoin is off
-  on another network. A bitcoind chassis (`BOTTOM_UP_BITCOIN_RPC_PEER`)
-  can serve several.
+  on another network. A bitcoind chosen by URL in the Bitcoin card is the
+  same: one chain, until another is chosen. A bitcoind chassis
+  (`BOTTOM_UP_BITCOIN_RPC_PEER`, or chosen by endpoint id in the card) can
+  serve several.
 
 **Apps loaded before a switch** still show the old network until they
 reload. `payment-widget.js` sends the network its page loaded with on

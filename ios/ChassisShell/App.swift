@@ -160,16 +160,29 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate, WKNavigationDelegate {
         guard chassisStarted else { return }
         // Have chassis reopen its listening sockets, then check it answers.
         chassis_ios_resumed()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.checkChassisAnswers() }
+        // The page to put back if it failed to load while the sockets reopened.
+        let page = web.url?.scheme == "http" ? web.url! : base
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.checkChassisAnswers(page: page, tries: 10, failed: false) }
     }
 
-    func checkChassisAnswers() {
+    // Reopening can take a few seconds (chassis retries binding once a
+    // second), so check again each second, up to `tries` times, before
+    // saying chassis stopped answering. If it answers after failing, reload
+    // the page, which may be showing a load error from the gap.
+    func checkChassisAnswers(page: URL, tries: Int, failed: Bool) {
         var request = URLRequest(url: base.appendingPathComponent("stats.json"))
-        request.timeoutInterval = 5
+        request.timeoutInterval = 2
         URLSession.shared.dataTask(with: request) { _, response, error in
             let ok = (response as? HTTPURLResponse)?.statusCode == 200
-            print("chassis-ios: foreground check: chassis \(ok ? "answers" : "does not answer (\(error?.localizedDescription ?? "no response"))")")
-            guard !ok else { return }
+            print("chassis-ios: foreground check: chassis \(ok ? "answers" : "does not answer (\(error?.localizedDescription ?? "no response"))"), \(tries - 1) check(s) left")
+            if ok {
+                if failed { DispatchQueue.main.async { self.web.load(URLRequest(url: page)) } }
+                return
+            }
+            if tries > 1 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.checkChassisAnswers(page: page, tries: tries - 1, failed: true) }
+                return
+            }
             DispatchQueue.main.async {
                 self.web.loadHTMLString("""
                     <meta name=viewport content='width=device-width'>

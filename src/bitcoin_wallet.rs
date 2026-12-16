@@ -277,14 +277,24 @@ const BITCOIN_PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// None configured, or the serving chassis away or busy: an error the
 /// bitcoin card shows, and the next look tries again.
 pub(crate) async fn bitcoin_backend(net: &BitcoinNetwork) -> Result<BitcoinRpc> {
-    let rpc = BitcoinRpc::from_settings()?.with_context(|| {
-        format!("bitcoin is off: this chassis has no bitcoind. Set {BITCOIN_RPC_PEER_ENV} to a chassis that serves one, or {BITCOIN_RPC_URL_ENV} and {BITCOIN_RPC_AUTH_FILE_ENV} for your own")
-    })?;
+    let rpc = BitcoinRpc::from_settings()?.context(
+        "bitcoin is off: this chassis has no bitcoind yet. Choose one in the wallet's Bitcoin card: a chassis that serves one, or your own",
+    )?;
+    checked_backend(rpc, net).await
+}
+
+/// `rpc`, once it has answered and is on `net`.
+async fn checked_backend(rpc: BitcoinRpc, net: &BitcoinNetwork) -> Result<BitcoinRpc> {
     let chain = if rpc.is_peer() {
         match tokio::time::timeout(BITCOIN_PEER_PROBE_TIMEOUT, rpc.chain()).await {
             // A refusal is an answer, not an absence: say it as it is.
             Ok(chain) => chain.map_err(|error| {
-                if format!("{error:#}").contains("refused") { error } else { error.context("waiting for the bitcoind chassis") }
+                let text = format!("{error:#}");
+                if text.contains("refused") || text.contains("doesn't serve bitcoin") {
+                    error
+                } else {
+                    error.context("waiting for the bitcoind chassis")
+                }
             })?,
             Err(_) => anyhow::bail!(
                 "waiting for the bitcoind chassis: it didn't answer within {}s",
@@ -295,9 +305,96 @@ pub(crate) async fn bitcoin_backend(net: &BitcoinNetwork) -> Result<BitcoinRpc> 
         rpc.chain().await?
     };
     if chain != net.rpc_chain {
-        anyhow::bail!("{BITCOIN_RPC_URL_ENV} is a {chain} bitcoind, but this chassis is on bitcoin {}: point the job at a {} bitcoind, or switch the wallet's network back", net.name, net.name);
+        if bitcoind_set_by_job() {
+            anyhow::bail!("{BITCOIN_RPC_URL_ENV} is a {chain} bitcoind, but this chassis is on bitcoin {}: point the job at a {} bitcoind, or switch the wallet's network back", net.name, net.name);
+        }
+        anyhow::bail!("that bitcoind runs {chain}, but this wallet is on bitcoin {}: choose a {} bitcoind, or switch the wallet's network", net.name, net.name);
     }
     Ok(rpc)
+}
+
+/// The bitcoind the Bitcoin card shows and changes: where it comes from
+/// (`job`, `saved` or `none`), what it is, and this chassis's own endpoint
+/// id, which a serving chassis's owner adds to its access list.
+pub(crate) fn bitcoind_summary(endpoint_id: EndpointId) -> serde_json::Value {
+    let mut summary = serde_json::json!({
+        "endpoint_id": endpoint_id.to_string(),
+        "network": bitcoin_network().map(|net| net.name).ok(),
+    });
+    if bitcoind_set_by_job() {
+        summary["source"] = "job".into();
+        if let Ok(peer) = std::env::var(BITCOIN_RPC_PEER_ENV) {
+            summary["peer"] = peer.trim().into();
+        }
+        return summary;
+    }
+    match saved_bitcoind() {
+        Some(SavedBitcoind::Peer { peer }) => {
+            summary["source"] = "saved".into();
+            summary["peer"] = peer.into();
+        }
+        Some(SavedBitcoind::Url { url }) => {
+            summary["source"] = "saved".into();
+            summary["url"] = url.into();
+        }
+        None => summary["source"] = "none".into(),
+    }
+    summary
+}
+
+/// Choose the wallet's bitcoind from the page: `{"peer"}` (a chassis that
+/// serves one), `{"url", "auth"}` (your own, with its `user:password`), or
+/// `{"forget": true}`. The choice is tried first and saved only if it
+/// answers on this wallet's network; the next lookup uses it, no restart.
+/// Refused when the job names a bitcoind: change it there.
+pub(crate) async fn set_bitcoind(endpoint_id: EndpointId, request: &serde_json::Value) -> Result<serde_json::Value> {
+    if bitcoind_set_by_job() {
+        anyhow::bail!("this chassis's job names its bitcoind ({BITCOIN_RPC_URL_ENV} or {BITCOIN_RPC_PEER_ENV}): change it there");
+    }
+    let text = |key: &str| request.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty());
+    let net = bitcoin_network()?;
+    if request.get("forget").and_then(|v| v.as_bool()) == Some(true) {
+        save_bitcoind(None, None)?;
+        note_problem(net.name, None);
+        println!("chassis wallet: the wallet page forgot its bitcoind");
+        return Ok(bitcoind_summary(endpoint_id));
+    }
+    let (saved, auth) = match (text("peer"), text("url")) {
+        (Some(peer), None) => {
+            let id: EndpointId = peer.parse().context("that isn't a chassis endpoint id (64 hex characters)")?;
+            if id == endpoint_id {
+                anyhow::bail!("that's this chassis's own endpoint id: enter the id of the chassis that serves bitcoind");
+            }
+            (SavedBitcoind::Peer { peer: id.to_string() }, None)
+        }
+        (None, Some(url)) => {
+            let parsed = reqwest::Url::parse(url).context("enter the bitcoind's URL, e.g. http://192.168.1.20:8332")?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+                anyhow::bail!("enter the bitcoind's URL, e.g. http://192.168.1.20:8332");
+            }
+            let auth = text("auth").context("enter the bitcoind's user:password (or its .cookie file's contents)")?;
+            if !auth.contains(':') || auth.contains('\n') {
+                anyhow::bail!("the credentials must be one line of user:password (a .cookie file holds exactly that)");
+            }
+            (SavedBitcoind::Url { url: url.to_string() }, Some(auth))
+        }
+        _ => anyhow::bail!("enter a chassis endpoint id, or a bitcoind URL and its user:password"),
+    };
+    let rpc = match (&saved, auth) {
+        (SavedBitcoind::Url { url }, Some(auth)) => {
+            let (user, password) = auth.split_once(':').expect("checked above");
+            BitcoinRpc::http_with(url, user, password)?
+        }
+        _ => BitcoinRpc::from_saved(&saved)?,
+    };
+    checked_backend(rpc, &net).await.context("not saved")?;
+    save_bitcoind(Some(&saved), auth)?;
+    note_problem(net.name, None);
+    println!("chassis wallet: the wallet page chose a bitcoind ({})", match &saved {
+        SavedBitcoind::Peer { peer } => format!("chassis {}", &peer[..8]),
+        SavedBitcoind::Url { .. } => "its own, by URL".to_string(),
+    });
+    Ok(bitcoind_summary(endpoint_id))
 }
 
 async fn fee_rate_sat_vb(rpc: &BitcoinRpc) -> f64 {
@@ -787,6 +884,14 @@ pub(crate) async fn bitcoin_status(seed: &wallet::Seed) -> Result<serde_json::Va
 }
 
 async fn bitcoin_status_now(seed: &wallet::Seed, net: BitcoinNetwork) -> Result<serde_json::Value> {
+    // No bitcoind yet: the card offers to choose one.
+    if BitcoinRpc::from_settings()?.is_none() {
+        return Ok(serde_json::json!({
+            "network": net.name,
+            "needs_bitcoind": true,
+            "test_money": net.test_money,
+        }));
+    }
     let mut state = bitcoin_state().lock().await;
     if needs_birthday(&state, &net) {
         let suggested = wallet_config().and_then(wallet_created_at);

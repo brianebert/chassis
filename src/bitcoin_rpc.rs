@@ -78,6 +78,80 @@ const RPC_SERVE_CONCURRENCY: usize = 4;
 
 static RPC_ENDPOINT: OnceLock<Endpoint> = OnceLock::new();
 
+// A bitcoind saved from the wallet page, for a chassis whose job names none
+// (the phone has no job to edit): in the wallet folder, the choice in
+// bitcoind.json and, for a URL, its `user:password` in bitcoind-auth (0600),
+// so the credential never sits next to anything else. The job's settings,
+// when it has any, win and the page can't change them.
+pub(crate) const SAVED_BITCOIND_FILE: &str = "bitcoind.json";
+pub(crate) const SAVED_BITCOIND_AUTH_FILE: &str = "bitcoind-auth";
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub(crate) enum SavedBitcoind {
+    Peer { peer: String },
+    Url { url: String },
+}
+
+/// Outer None: not read from disk yet.
+static SAVED_BITCOIND: std::sync::Mutex<Option<Option<SavedBitcoind>>> = std::sync::Mutex::new(None);
+
+pub(crate) fn saved_bitcoind_path(name: &str) -> Option<PathBuf> {
+    wallet_config().map(|config| config.dir.join(name))
+}
+
+/// Whether the job (launchd, systemd, the environment) names a bitcoind.
+pub(crate) fn bitcoind_set_by_job() -> bool {
+    [BITCOIN_RPC_URL_ENV, BITCOIN_RPC_PEER_ENV]
+        .iter()
+        .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+}
+
+pub(crate) fn saved_bitcoind() -> Option<SavedBitcoind> {
+    let mut saved = SAVED_BITCOIND.lock().expect("saved bitcoind lock poisoned");
+    saved
+        .get_or_insert_with(|| {
+            let path = saved_bitcoind_path(SAVED_BITCOIND_FILE)?;
+            let bytes = std::fs::read(&path).ok()?;
+            serde_json::from_slice(&bytes)
+                .map_err(|error| eprintln!("chassis wallet: ignoring {}: {error}", path.display()))
+                .ok()
+        })
+        .clone()
+}
+
+/// Replace a private file's contents in one step (a temporary file, then a
+/// rename), or remove it.
+fn replace_private_file(path: &Path, contents: Option<&[u8]>) -> Result<()> {
+    let Some(contents) = contents else {
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error).with_context(|| format!("removing {}", path.display())),
+            _ => Ok(()),
+        };
+    };
+    let temporary = path.with_extension("new");
+    let _ = std::fs::remove_file(&temporary);
+    write_private_file(&temporary, contents)?;
+    std::fs::rename(&temporary, path).with_context(|| format!("saving {}", path.display()))
+}
+
+/// Save (or, with None, forget) the wallet page's bitcoind. `auth` is the
+/// URL's `user:password`.
+pub(crate) fn save_bitcoind(saved: Option<&SavedBitcoind>, auth: Option<&str>) -> Result<()> {
+    let file = saved_bitcoind_path(SAVED_BITCOIND_FILE).context("this chassis has no wallet folder")?;
+    let auth_file = saved_bitcoind_path(SAVED_BITCOIND_AUTH_FILE).context("this chassis has no wallet folder")?;
+    if let Some(dir) = file.parent() {
+        use std::os::unix::fs::DirBuilderExt;
+        // The wallet folder, private as when a wallet is made in it.
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut current = SAVED_BITCOIND.lock().expect("saved bitcoind lock poisoned");
+    replace_private_file(&auth_file, auth.map(str::as_bytes))?;
+    replace_private_file(&file, saved.map(serde_json::to_vec).transpose()?.as_deref())?;
+    *current = Some(saved.cloned());
+    Ok(())
+}
+
 /// Called once at startup, so the iroh transport can dial out.
 pub(crate) fn set_bitcoin_rpc_endpoint(endpoint: &Endpoint) {
     let _ = RPC_ENDPOINT.set(endpoint.clone());
@@ -112,7 +186,8 @@ impl BitcoinRpc {
     }
 
     /// The configured bitcoind: BOTTOM_UP_BITCOIN_RPC_URL directly, or
-    /// BOTTOM_UP_BITCOIN_RPC_PEER through another chassis over iroh.
+    /// BOTTOM_UP_BITCOIN_RPC_PEER through another chassis over iroh. When the
+    /// job names neither, the one saved from the wallet page, if any.
     pub(crate) fn from_settings() -> Result<Option<Self>> {
         let url = std::env::var(BITCOIN_RPC_URL_ENV).ok().filter(|u| !u.trim().is_empty());
         let peer = std::env::var(BITCOIN_RPC_PEER_ENV).ok().filter(|p| !p.trim().is_empty());
@@ -125,10 +200,28 @@ impl BitcoinRpc {
             return Ok(Some(Self { transport: RpcTransport::Iroh { peer, network } }));
         }
         let Some(url) = url else {
-            return Ok(None);
+            return match saved_bitcoind() {
+                Some(saved) => Self::from_saved(&saved).map(Some),
+                None => Ok(None),
+            };
         };
         let path = std::env::var(BITCOIN_RPC_AUTH_FILE_ENV).ok().filter(|p| !p.trim().is_empty());
         Self::http(&url, path.as_deref(), BITCOIN_RPC_URL_ENV, BITCOIN_RPC_AUTH_FILE_ENV).map(Some)
+    }
+
+    /// A client for a bitcoind saved from the wallet page: a serving chassis,
+    /// or a URL whose `user:password` sits in the private credentials file.
+    pub(crate) fn from_saved(saved: &SavedBitcoind) -> Result<Self> {
+        match saved {
+            SavedBitcoind::Peer { peer } => {
+                let peer: EndpointId = peer.trim().parse().context("that isn't a chassis endpoint id")?;
+                Ok(Self { transport: RpcTransport::Iroh { peer, network: bitcoin_network()?.name } })
+            }
+            SavedBitcoind::Url { url } => {
+                let path = saved_bitcoind_path(SAVED_BITCOIND_AUTH_FILE).context("this chassis has no wallet folder")?;
+                Self::http(url, path.to_str(), "the saved bitcoind URL", "the saved bitcoind credentials")
+            }
+        }
     }
 
     /// A direct client for `url`, with `user:password` (or bitcoind's
@@ -140,17 +233,19 @@ impl BitcoinRpc {
             .trim()
             .split_once(':')
             .with_context(|| format!("{path} must hold user:password"))?;
+        Self::http_with(url, user, password)
+    }
+
+    /// A direct bitcoind client with credentials in hand.
+    pub(crate) fn http_with(url: &str, user: &str, password: &str) -> Result<Self> {
         let http = reqwest::Client::builder().timeout(RPC_TIMEOUT).build().context("building the bitcoind client")?;
-        Ok(Self {
-            transport: RpcTransport::Http { url: url.trim().to_string(), user: user.to_string(), password: password.to_string(), http },
-        })
+        Ok(Self { transport: RpcTransport::Http { url: url.trim().to_string(), user: user.to_string(), password: password.to_string(), http } })
     }
 
     /// A direct bitcoind client for tests against a local node.
     #[cfg(test)]
     pub(crate) fn http_for_test(url: &str, user: &str, password: &str) -> Self {
-        let http = reqwest::Client::builder().timeout(RPC_TIMEOUT).build().unwrap();
-        Self { transport: RpcTransport::Http { url: url.to_string(), user: user.to_string(), password: password.to_string(), http } }
+        Self::http_with(url, user, password).unwrap()
     }
 
     pub(crate) fn batch_size(&self) -> usize {
@@ -174,7 +269,7 @@ impl BitcoinRpc {
             .context("reaching bitcoind")?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            anyhow::bail!("bitcoind refused the credentials in {BITCOIN_RPC_AUTH_FILE_ENV}");
+            anyhow::bail!("bitcoind refused the credentials (user:password)");
         }
         // bitcoind answers RPC errors with 500 and a JSON body; keep it.
         response.json().await.with_context(|| format!("bitcoind answered {status} with no JSON"))
@@ -687,6 +782,11 @@ async fn post_over_iroh(peer: EndpointId, network: &str, body: &serde_json::Valu
     };
     let reply = decode_reply(&bytes)?;
     if let Some(error) = reply.get("chassis_error").and_then(|e| e.as_str()) {
+        // An access refusal reads as a sentence about that chassis; any
+        // other refusal is quoted after "refused:".
+        if error.starts_with("doesn't serve") {
+            anyhow::bail!("the bitcoind chassis {} {error}", peer.fmt_short());
+        }
         anyhow::bail!("the bitcoind chassis {} refused: {error}", peer.fmt_short());
     }
     Ok(reply)
@@ -722,11 +822,22 @@ pub(crate) struct ServeEntry {
 /// served, `<network> <bitcoind url> <auth file> <access>`, where access is
 /// `any` or a comma-separated list of endpoint ids. `#` starts a comment.
 /// Every network needs all four, so none is served without an access list.
-pub(crate) fn parse_serve_file(text: &str) -> Result<Vec<ServeEntry>> {
+/// An optional `contact <text>` line is added to every refusal, so a chassis
+/// that isn't on a list learns whom to ask.
+pub(crate) fn parse_serve_file(text: &str) -> Result<(Vec<ServeEntry>, Option<String>)> {
     let mut entries: Vec<ServeEntry> = Vec::new();
+    let mut contact: Option<String> = None;
     for (number, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
         if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("contact").filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
+            let rest = rest.trim();
+            if rest.is_empty() || contact.is_some() {
+                anyhow::bail!("line {}: contact needs text, once (who to ask for access)", number + 1);
+            }
+            contact = Some(rest.to_string());
             continue;
         }
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -757,12 +868,14 @@ pub(crate) fn parse_serve_file(text: &str) -> Result<Vec<ServeEntry>> {
         };
         entries.push(ServeEntry { network: net.name, url: url.to_string(), auth_file: auth_file.to_string(), access });
     }
-    Ok(entries)
+    Ok((entries, contact))
 }
 
 struct ServedNetwork {
     net: BitcoinNetwork,
     access: RpcAccess,
+    /// The serve file's contact line, told to a chassis it refuses.
+    contact: Option<String>,
     rpc: BitcoinRpc,
     /// Set once bitcoind has said it's on this network.
     chain_checked: tokio::sync::OnceCell<()>,
@@ -770,14 +883,14 @@ struct ServedNetwork {
 
 fn build_served(path: &str) -> Result<Vec<ServedNetwork>> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {BITCOIN_RPC_SERVE_ENV} ({path})"))?;
-    parse_serve_file(&text)
-        .with_context(|| format!("{BITCOIN_RPC_SERVE_ENV} ({path})"))?
+    let (entries, contact) = parse_serve_file(&text).with_context(|| format!("{BITCOIN_RPC_SERVE_ENV} ({path})"))?;
+    entries
         .into_iter()
         .map(|entry| {
             let net = bitcoin_network_named(entry.network).expect("parsed network");
             let what = format!("{BITCOIN_RPC_SERVE_ENV}'s {} bitcoind", net.name);
             let rpc = BitcoinRpc::http(&entry.url, Some(&entry.auth_file), &what, &format!("{what}'s auth file"))?;
-            Ok(ServedNetwork { net, access: entry.access, rpc, chain_checked: tokio::sync::OnceCell::new() })
+            Ok(ServedNetwork { net, access: entry.access, contact: contact.clone(), rpc, chain_checked: tokio::sync::OnceCell::new() })
         })
         .collect()
 }
@@ -950,6 +1063,30 @@ fn rate_limited(peer: EndpointId, calls: usize) -> bool {
     *count > RPC_SERVE_CALLS_PER_PEER_PER_MINUTE
 }
 
+/// Logs the first request from each chassis for each network, served or
+/// refused, so the log shows who reached this chassis. Only the endpoint id,
+/// network and outcome: never which blocks, transactions or outpoints a
+/// wallet asks about. A chassis is logged again if its outcome changes (an
+/// access list edit) or after this chassis restarts; past
+/// `RPC_SERVE_LOGGED_CLIENTS` the record starts over.
+fn note_client(peer: EndpointId, network: &'static str, allowed: bool) {
+    static SEEN: OnceLock<std::sync::Mutex<HashSet<(EndpointId, &'static str, bool)>>> = OnceLock::new();
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= RPC_SERVE_LOGGED_CLIENTS {
+        seen.clear();
+    }
+    if seen.insert((peer, network, allowed)) {
+        if allowed {
+            println!("bitcoind serving: {network} to {peer} (on the list)");
+        } else {
+            println!("bitcoind serving: refused {network} to {peer} (not on the list)");
+        }
+    }
+}
+
+/// How many (chassis, network, outcome) records `note_client` keeps.
+const RPC_SERVE_LOGGED_CLIENTS: usize = 4096;
+
 /// The reply's bytes: JSON, or the binary form when the client asked.
 async fn serve_rpc_request(peer: EndpointId, bytes: &[u8], v1: bool) -> Result<Vec<u8>> {
     let envelope: serde_json::Value = serde_json::from_slice(bytes).context("not JSON")?;
@@ -960,8 +1097,15 @@ async fn serve_rpc_request(peer: EndpointId, bytes: &[u8], v1: bool) -> Result<V
         .iter()
         .find(|s| s.net.name == network)
         .with_context(|| format!("this chassis doesn't serve a bitcoin {network} bitcoind"))?;
-    if !served.access.allows(&peer) {
-        anyhow::bail!("this chassis doesn't serve bitcoin {network} to you");
+    let allowed = served.access.allows(&peer);
+    note_client(peer, served.net.name, allowed);
+    if !allowed {
+        match &served.contact {
+            Some(contact) => {
+                anyhow::bail!("doesn't serve bitcoin {network} to you, write to {contact} to request access for your endpoint id\n{peer}")
+            }
+            None => anyhow::bail!("doesn't serve bitcoin {network} to you"),
+        }
     }
     let (request, calls) = sanitize_rpc_request(envelope.get("request").context("the request has no JSON-RPC body")?)?;
     if rate_limited(peer, calls) {
@@ -1021,6 +1165,32 @@ impl iroh::protocol::ProtocolHandler for BitcoinRpcProtocol {
 #[cfg(test)]
 mod rpc_serve_tests {
     use super::*;
+
+    #[test]
+    fn saved_bitcoind_file_shape() {
+        let peer = SavedBitcoind::Peer { peer: "dd676b1d".into() };
+        assert_eq!(serde_json::to_value(&peer).unwrap(), serde_json::json!({ "kind": "peer", "peer": "dd676b1d" }));
+        let url: SavedBitcoind = serde_json::from_str(r#"{"kind":"url","url":"http://127.0.0.1:18443"}"#).unwrap();
+        assert_eq!(url, SavedBitcoind::Url { url: "http://127.0.0.1:18443".into() });
+        // The credential never goes in this file.
+        assert!(serde_json::from_str::<SavedBitcoind>(r#"{"kind":"url"}"#).is_err());
+    }
+
+    #[test]
+    fn private_file_replace_and_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("chassis-bitcoind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SAVED_BITCOIND_AUTH_FILE);
+        replace_private_file(&path, Some(b"user:one")).unwrap();
+        replace_private_file(&path, Some(b"user:two")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "user:two");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        replace_private_file(&path, None).unwrap();
+        assert!(!path.exists());
+        replace_private_file(&path, None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn binary_replies_round_trip() {
@@ -1158,13 +1328,14 @@ mod rpc_serve_tests {
     fn serve_file_parses() {
         let a = iroh::SecretKey::generate().public();
         let b = iroh::SecretKey::generate().public();
-        assert!(parse_serve_file("").unwrap().is_empty());
-        assert!(parse_serve_file("# nothing served\n\n").unwrap().is_empty());
+        assert!(parse_serve_file("").unwrap().0.is_empty());
+        assert!(parse_serve_file("# nothing served\n\n").unwrap().0.is_empty());
         let text = format!(
             "# network url auth access\nregtest http://127.0.0.1:18440 /r.auth ANY\n  testnet4  http://127.0.0.1:18542  /t.auth  {a},{b}  # two chassis\n"
         );
-        let entries = parse_serve_file(&text).unwrap();
+        let (entries, contact) = parse_serve_file(&text).unwrap();
         assert_eq!(entries.len(), 2);
+        assert_eq!(contact, None);
         assert_eq!(entries[0], ServeEntry { network: "regtest", url: "http://127.0.0.1:18440".into(), auth_file: "/r.auth".into(), access: RpcAccess::Any });
         assert_eq!(entries[1].network, "testnet4");
         assert!(entries[1].access.allows(&a) && entries[1].access.allows(&b));
@@ -1177,5 +1348,11 @@ mod rpc_serve_tests {
         assert!(parse_serve_file("regtest u /a any\nregtest u /a any").is_err());
         assert!(parse_serve_file("pubnet u /a any").is_err());
         assert!(parse_serve_file("regtest u /a not-an-id").is_err());
+        // An optional contact line, once, with text.
+        let (entries, contact) = parse_serve_file("contact  anybody@example.com # who to ask\nregtest u /a any").unwrap();
+        assert_eq!((entries.len(), contact.as_deref()), (1, Some("anybody@example.com")));
+        assert!(parse_serve_file("contact").is_err());
+        assert!(parse_serve_file("contact a\ncontact b").is_err());
+        assert!(parse_serve_file("contacts u /a any").is_err());
     }
 }
