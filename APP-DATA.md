@@ -240,6 +240,13 @@ edit. If that matters, store each change as its own key
   so on a published app, everyone. Treat every entry as untrusted input:
   check its shape and size, and escape it before putting it in the page
   (`textContent`, never `innerHTML`).
+- **A later write can hide an earlier one.** A listing shows the latest
+  entry for each key, so in a document many chassis write, anyone can
+  write over a key someone else used and the original drops out of
+  sight. It isn't gone: each author's entry stays, and only its author
+  can delete it. Read with `authors=all` to get every author's entry for
+  each key; then a vandal can add entries next to real ones but can't
+  hide them. Check each entry's `author` against what it claims.
 - **Names are self-asserted.** `{name: "Alice"}` is whatever the writer
   typed. `author` on an entry is real (it is the writing chassis's signing
   key), but it identifies a chassis, not a person, and a public site's

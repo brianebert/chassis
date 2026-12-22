@@ -3,10 +3,21 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Chassis wallet</title>
 <style>
-  :root { color-scheme: light dark; --muted: #666; --line: #ccc; --ok: #1a7f37; --bad: #b42318; }
-  @media (prefers-color-scheme: dark) { :root { --muted: #aaa; --line: #444; --ok: #4ac26b; --bad: #ff7b72; } }
+  /* Night blueprint, like the root page: the icon's blue taken toward black. */
+  :root { color-scheme: dark; --muted: #97a3c6; --line: #2a3760; --ok: #4ac26b; --bad: #ff8a8a; }
+  html, body { background: #0e1733; color: #e3e8f6; }
+  a { color: #9db4ff; }
+  input, textarea, select { background: #121c40; color: #e3e8f6; border: 1px solid var(--line); border-radius: 3px; }
+  input:focus, textarea:focus, select:focus { outline: none; border-color: var(--muted); }
+  button { background: #1b2650; color: #e3e8f6; border: 1px solid var(--line); border-radius: 4px; }
+  button:hover:not(:disabled) { background: #24315f; }
+  button:disabled { color: #5f6b91; cursor: default; }
+  .card { background: rgba(255, 255, 255, 0.02); }
   body { font-family: system-ui, sans-serif; max-width: 540px; margin: 2rem auto; padding: 0 1rem; line-height: 1.45; }
   h1 { font-size: 1.3rem; margin: 0 0 0.25rem; }
+  h1 { display: flex; align-items: center; gap: 0.6rem; }
+  .home { display: inline-flex; border-radius: 0.4rem; flex: none; }
+  .home img { width: 2.2rem; height: 2.2rem; border-radius: 0.4rem; display: block; }
   .net { color: var(--muted); font-size: 0.85rem; margin: 0 0 1.5rem; }
   .card { border: 1px solid var(--line); border-radius: 8px; padding: 1rem; margin: 0 0 1rem; }
   .muted { color: var(--muted); font-size: 0.9rem; }
@@ -28,7 +39,7 @@
   .netpick select { font: inherit; padding: 2px 4px; }
   [hidden] { display: none !important; }
 </style>
-<h1>Chassis wallet</h1>
+<h1><a class="home" id="home" href="/" title="this chassis's home page"><img alt="chassis home" src="data:image/jpeg;base64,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"></a>Chassis wallet</h1>
 <p class="net" id="net">Keys stay inside this chassis.</p>
 <div class="netpick" id="netpick" hidden></div>
 <div id="main"><p class="muted">Loading...</p></div>
@@ -37,6 +48,14 @@
 const main = document.getElementById('main');
 const approveId = (location.pathname.match(/^\/approve\/([0-9a-f]+)$/) || [])[1];
 let decided = false;
+// The icon links to this chassis's home page, served only on the bare
+// loopback origin (this page is on wallet.localhost). In the approval
+// window it stays a plain picture: leaving that window rejects the request.
+(() => {
+  const home = document.getElementById('home');
+  if (approveId) { home.removeAttribute('href'); home.removeAttribute('title'); return; }
+  if (location.hostname.endsWith('.localhost')) home.href = location.protocol + '//127.0.0.1' + (location.port ? ':' + location.port : '') + '/';
+})();
 
 async function api(route, body) {
   const response = await fetch('/api/' + route, {
@@ -312,44 +331,60 @@ function stellarCard(s) {
       status.textContent = 'Asking Friendbot for test XLM...';
       try { await api('fund'); walletHome(); } catch (e) { fail(status, e); }
     } }, 'Get test XLM'),
-    s.funded ? sendXlm(s) : '',
+    s.funded ? sendStellar(s) : '',
     status);
 }
 
-// Sends XLM. To an address with no account yet, chassis opens it with
+// Sends XLM or USDC. XLM to an address with no account yet opens it with
 // Create Account instead (a plain payment would fail), which takes at
-// least 1 XLM, or 2 for an account that will hold USDC.
-function sendXlm(s) {
+// least 1 XLM, or 2 for an account that will hold USDC. USDC only goes to
+// an open account that trusts USDC.
+function sendStellar(s) {
   const field = 'width:100%;box-sizing:border-box;padding:6px;font:inherit;margin-top:0.5rem';
+  const trusted = s.usdc_balance !== null && s.usdc_balance !== undefined;
   const to = el('input', { type: 'text', autocomplete: 'off', placeholder: 'Send to (a Stellar address, G...)', style: field });
-  const amount = el('input', { type: 'number', min: '0.0000001', step: 'any', placeholder: 'Amount in XLM', style: field });
+  const token = el('select', { 'aria-label': 'Token', style: 'padding:6px;font:inherit;flex:none' },
+    el('option', { value: 'XLM' }, 'XLM'),
+    trusted ? el('option', { value: 'USDC' }, 'USDC') : el('option', { value: 'USDC', disabled: true }, 'USDC (add USDC first)'));
+  const amount = el('input', { type: 'number', min: '0.0000001', step: 'any', placeholder: 'Amount', style: 'flex:1;min-width:0;padding:6px;font:inherit' });
+  const amountLine = el('div', { style: 'display:flex;gap:0.5rem;margin-top:0.5rem' }, token, amount);
   const memo = el('input', { type: 'text', autocomplete: 'off', maxlength: '28', placeholder: 'Memo (optional; exchanges often need one)', style: field });
+  const hint = el('p', { class: 'muted' });
   const status = el('p', { class: 'muted status-line' });
   let armed = false;
+  const label = () => 'Send ' + token.value;
+  const reset = () => { armed = false; send.textContent = label(); };
+  const showHint = () => {
+    hint.textContent = token.value === 'XLM'
+      ? 'To a new address, this opens its account (at least 1 XLM; 2 if it will hold USDC).'
+      : 'USDC goes only to an open account that already trusts USDC. Balance: ' + s.usdc_balance + ' USDC.';
+  };
   const send = el('button', { onclick: async () => {
-    const xlm = Number(amount.value);
-    if (!to.value.trim() || !(xlm > 0)) { status.textContent = 'Enter an address and an amount of XLM.'; return; }
+    const asset = token.value;
+    const n = Number(amount.value);
+    if (!to.value.trim() || !(n > 0)) { status.textContent = 'Enter an address and an amount of ' + asset + '.'; return; }
     // Two clicks, so one stray click can't send.
     if (!armed) {
       armed = true;
-      send.textContent = 'Confirm: send ' + xlm + ' XLM' + (s.test_money ? '' : ' (real money)');
+      send.textContent = 'Confirm: send ' + n + ' ' + asset + (s.test_money ? '' : ' (real money)');
       return;
     }
     send.disabled = true;
     status.textContent = 'Sending...';
     try {
-      const r = await api('send', { destination: to.value.trim(), xlm, memo: memo.value, real_money: !s.test_money });
+      const r = await api('send', { destination: to.value.trim(), asset, amount: n, memo: memo.value, real_money: !s.test_money });
       to.value = amount.value = memo.value = '';
-      status.textContent = (r.opened ? 'Opened that account with ' : 'Sent ') + xlm + ' XLM. Transaction ' + r.hash;
+      status.textContent = (r.opened ? 'Opened that account with ' : 'Sent ') + n + ' ' + asset + '. Transaction ' + r.hash;
       setTimeout(walletHome, 3000);
     } catch (e) { fail(status, e); }
-    armed = false; send.disabled = false; send.textContent = 'Send XLM';
+    send.disabled = false; reset();
   } }, 'Send XLM');
-  [to, amount, memo].forEach((input) => input.addEventListener('input', () => { armed = false; send.textContent = 'Send XLM'; }));
+  token.addEventListener('change', () => { showHint(); reset(); });
+  [to, amount, memo].forEach((input) => input.addEventListener('input', reset));
+  showHint();
   return el('details', { style: 'margin-top:0.75rem' },
-    el('summary', {}, 'Send XLM'),
-    el('p', { class: 'muted' }, 'To a new address, this opens its account (at least 1 XLM; 2 if it will hold USDC).'),
-    to, amount, memo, el('p', {}, send), status);
+    el('summary', {}, 'Send XLM or USDC'),
+    hint, to, amountLine, memo, el('p', {}, send), status);
 }
 
 function appsCard(s) {
@@ -821,6 +856,7 @@ async function approvePage() {
     r.description ? el('p', {}, r.description) : '',
     el('p', { class: 'muted' }, 'For item ', el('code', {}, r.item_id), ', to'),
     el('p', { class: 'mono address' }, r.destination),
+    r.memo_hash ? el('p', { class: 'muted' }, 'With memo ', el('code', {}, r.memo_hash.slice(0, 16) + '…')) : '',
     el('p', { class: 'muted' }, cost),
     r.connected ? '' : el('label', {}, connect, ' Allow ', el('strong', {}, r.app_name), ' to request payments from this wallet. You will still approve each one.'),
     approve, reject, status));

@@ -424,6 +424,83 @@ pub(crate) async fn send_xlm(
     Ok(serde_json::json!({ "hash": hash, "opened": opening, "network": stellar().key }))
 }
 
+/// Sends USDC to an open account that already trusts Circle's USDC. Unlike
+/// XLM, USDC can't open an account or reach one without the trustline.
+pub(crate) async fn send_usdc(
+    http: &reqwest::Client,
+    seed: &wallet::Seed,
+    destination: &str,
+    amount_stroops: i64,
+    memo: Option<&str>,
+) -> Result<serde_json::Value> {
+    let destination = destination.trim();
+    wallet::decode_stellar_account_id(destination).context("that isn't a Stellar address (they start with G)")?;
+    if amount_stroops <= 0 {
+        anyhow::bail!("enter an amount of USDC");
+    }
+    let memo = memo.map(str::trim).filter(|memo| !memo.is_empty());
+    if memo.is_some_and(|memo| memo.len() > 28) {
+        anyhow::bail!("a Stellar text memo holds at most 28 bytes");
+    }
+    let _guard = wallet_lock().lock().await;
+    let account = WalletAccount::load(http, seed).await?;
+    if destination == account.account_id {
+        anyhow::bail!("that's this wallet's own address");
+    }
+    if usdc_balance(&account.ledger).is_none() {
+        anyhow::bail!("this wallet can't hold USDC yet: add USDC first");
+    }
+    match stellar_account(http, destination).await? {
+        None => anyhow::bail!("{destination} isn't open yet; open it by sending it XLM first (at least 2 XLM to hold USDC)"),
+        Some(ledger) if usdc_balance(&ledger).is_none() => {
+            anyhow::bail!("{destination} can't receive USDC: it has no USDC trustline (its owner adds one first)")
+        }
+        Some(_) => {}
+    }
+    let sequence: i64 = account.ledger["sequence"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .context("Horizon account has no sequence number")?;
+    let tx = wallet::StellarMultiTx {
+        source_public: account.public,
+        fee_stroops: WALLET_MAX_FEE_STROOPS,
+        sequence: sequence + 1,
+        min_time: 0,
+        max_time: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() + WALLET_TX_VALID_SECS,
+        min_seq_num: None,
+        min_seq_age: 0,
+        min_ledger: 0,
+        max_ledger: 0,
+        extra_signer: None,
+        memo_text: memo.map(str::to_string),
+        operations: vec![(
+            None,
+            wallet::StellarOp::Payment { destination: destination.to_string(), asset: wallet_usdc_asset(), amount_stroops },
+        )],
+    };
+    let xdr = tx.envelope_base64(stellar().passphrase, &[wallet::StellarSignature::Ed25519(&account.secret)])?;
+    let hash = submit_stellar_transaction(http, &xdr).await.map_err(|error| {
+        let text = format!("{error:#}");
+        if text.contains("op_underfunded") {
+            anyhow::anyhow!("this wallet doesn't have that much USDC")
+        } else if text.contains("op_no_trust") || text.contains("op_not_authorized") {
+            anyhow::anyhow!("{destination} can't receive USDC: it has no USDC trustline")
+        } else if text.contains("op_line_full") {
+            anyhow::anyhow!("{destination} can't hold that much more USDC")
+        } else if text.contains("tx_insufficient_balance") {
+            anyhow::anyhow!("this wallet doesn't have enough XLM for the fee")
+        } else {
+            error
+        }
+    })?;
+    println!(
+        "chassis wallet {} paid {destination} {} USDC: {hash}",
+        account.account_id,
+        amount_stroops as f64 / 10_000_000.0
+    );
+    Ok(serde_json::json!({ "hash": hash, "opened": false, "network": stellar().key }))
+}
+
 #[cfg(test)]
 mod send_tests {
     #[test]

@@ -35,7 +35,7 @@ pub(crate) const WALLET_ACCOUNT_SETTLE: Duration = Duration::from_secs(10);
 pub(crate) const WALLET_STATUS_SETTLE: Duration = Duration::from_secs(2);
 // Friendbot waits for its transaction to close, normally ~5s.
 pub(crate) const FRIENDBOT_TIMEOUT: Duration = Duration::from_secs(60);
-pub(crate) const WALLET_ORIGIN_SECURITY_HEADERS: &str = "content-security-policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nx-frame-options: DENY\r\ncross-origin-opener-policy: same-origin\r\nreferrer-policy: no-referrer\r\ncache-control: no-store\r\n";
+pub(crate) const WALLET_ORIGIN_SECURITY_HEADERS: &str = "content-security-policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nx-frame-options: DENY\r\ncross-origin-opener-policy: same-origin\r\nreferrer-policy: no-referrer\r\ncache-control: no-store\r\n";
 
 /// Set only when the wallet is enabled - `None` means "no wallet here".
 pub(crate) static WALLET_CONFIG: OnceLock<WalletConfig> = OnceLock::new();
@@ -273,10 +273,14 @@ pub(crate) struct WalletPayRequest {
     /// The sandbox session a paid /create-app request was redeemed for, so
     /// one payment can only ever start one session.
     pub(crate) create_app_session: Option<String>,
-    /// Set for a publication payment (PUBLISHING-DESIGN.md): the hash memo
-    /// naming the app, name and version paid for. Like /create-app, it's
-    /// chassis's own page asking, so it needs no connected app.
+    /// A hash memo to put on the transaction: for a publication payment
+    /// (PUBLISHING-DESIGN.md), the app, name and version paid for; for an
+    /// app's pay request, whatever the app sent, so it can tie the payment
+    /// to something of its own.
     pub(crate) memo_hash: Option<[u8; 32]>,
+    /// Chassis's own page is asking (/create-app, publishing), not an app,
+    /// so no connected app is needed - only the per-payment approval.
+    pub(crate) chassis_page: bool,
 }
 
 pub(crate) fn wallet_requests() -> std::sync::MutexGuard<'static, HashMap<String, WalletPayRequest>> {

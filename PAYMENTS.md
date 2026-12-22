@@ -123,6 +123,16 @@ as `payment/verify/stellar`, so the receipt is identical.
   by open offers. If that won't cover the exchange and the fee, it refuses
   and says how much USDC or XLM to add, instead of submitting a
   transaction Stellar would reject.
+- **Tying a payment to something of the app's:** the request body may
+  carry `memo_hash`, 64 hex digits, which goes on the transaction as a
+  Stellar hash memo. Anyone checking the payment on Horizon then sees
+  which of the app's things it paid for (an app usually hashes a name and
+  a namespace). `wallet/available` answers `memo_hash: true` on a
+  chassis that supports it; an older one ignores the field and pays
+  without a memo, so an app that depends on it should check first. The
+  approval page shows the memo's start. A memo changes
+  nothing about permission: the app still has to be allowed to request
+  payments, and the owner still approves each one.
 - **Funding on testnet:** every new wallet is funded by Friendbot and
   trusts Circle's testnet USDC (`GBBD47IF…LLFLA5`). The wallet page's
   "Get 10 test USDC" button swaps the wallet's own XLM for 10 USDC on the
@@ -134,10 +144,13 @@ as `payment/verify/stellar`, so the receipt is identical.
   then "Add USDC" adds the trustline for Circle's USDC
   (`GA5ZSEJY…K4KZVN`) and USDC can be sent to it. A mainnet wallet is a
   hot wallet: keep only spending money in it.
-- **Sending XLM:** the Stellar card's Send XLM sends to any address, with
-  an optional text memo (exchanges often need one to credit a deposit).
-  To an address with no account yet, it opens the account with Create
-  Account instead, which takes at least 1 XLM (2 if it will hold USDC).
+- **Sending XLM or USDC:** the Stellar card's Send XLM or USDC picks the
+  token beside the amount and sends to any address, with an optional
+  text memo (exchanges often need one to credit a deposit). XLM to an
+  address with no account yet opens the account with Create Account
+  instead, which takes at least 1 XLM (2 if it will hold USDC). USDC
+  goes only to an open account that already trusts USDC; the wallet
+  says so before sending otherwise.
 - **Keys:** a 24-word BIP-39 phrase plus an optional BIP-39 passphrase,
   on SEP-0005's path, so the same words and passphrase open the same
   account in Freighter.
@@ -199,7 +212,7 @@ A Stellar account doesn't exist until someone sends it XLM with a
 takes at least 1 XLM, its own minimum balance, and holding USDC adds 0.5
 XLM for the trustline, so send at least 2 XLM. Many wallets switch to
 Create Account on their own for a new address; some exchanges can't send
-to one at all. Another chassis can open it with Send XLM.
+to one at all. Another chassis can open it by sending it XLM from its wallet page.
 
 `payment-widget.js` already does all of this and offers the wallet first
 when available. `/create-app` offers it first too, through
@@ -225,8 +238,8 @@ Namespace-scoped, mounted like the routes in
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `payment/verify/stellar/<item-id>` | Body `{xdr, destination?, min_amount?}`. Submits and verifies a Stellar USDC payment against this namespace's own `pricing/<item-id>`. Returns the receipt ([above](#paying-from-an-external-wallet)) |
-| GET | `wallet/available` | Whether the chassis wallet can pay for this app: `{available, wallet_origin?, networks?}`, `networks` being the payment network key, e.g. `["stellar-testnet"]`. Answers only on the app's own origin (per-app origins on) |
-| POST | `wallet/pay/<item-id>` | Ask the chassis wallet to pay this app's own `pricing/<item-id>` (Stellar destination required). Body `{network?}`: the network key the page loaded with; `409` if the chassis has since [switched networks](#switching-networks). Must carry the app's own `Origin`. Returns `{request_id, approve_url, status_path}`; the user approves at `approve_url` |
+| GET | `wallet/available` | Whether the chassis wallet can pay for this app: `{available, wallet_origin?, networks?, memo_hash?}`, `networks` being the payment network key, e.g. `["stellar-testnet"]`, and `memo_hash: true` where `wallet/pay` accepts a memo. Answers only on the app's own origin (per-app origins on) |
+| POST | `wallet/pay/<item-id>` | Ask the chassis wallet to pay this app's own `pricing/<item-id>` (Stellar destination required). Body `{network?, memo_hash?}`: the network key the page loaded with, and an optional hash memo (64 hex digits) to put on the transaction; `409` if the chassis has since [switched networks](#switching-networks). Must carry the app's own `Origin`. Returns `{request_id, approve_url, status_path}`; the user approves at `approve_url` |
 | GET | `wallet/requests/<id>` | That pay request's state: `pending`, `processing`, `paid` (with `receipt`, same shape as `payment/verify`), `rejected` or `failed` (with `error`) |
 | GET/HEAD | `pricing` | Form for setting `pricing/<item-id>` - the same `blob` + `doc` writes as above, served regardless of write access (read-only message if this chassis lacks it) |
 
@@ -248,7 +261,7 @@ are in [SWAPS.md](SWAPS.md#routes).
 | `restore` | `{phrase, passphrase?, since?}` (`since`: Unix time the words were first used, where the bitcoin scan starts) | As `create`, without `phrase` |
 | `fund` | `{}` | `{funded, usdc_trusted}`: opens the account with Friendbot (testnet) and adds the USDC trustline ("Add USDC" on mainnet, once the account is open) |
 | `topup` | `{}` | `{usdc_added, hash}`: swaps the wallet's XLM for test USDC. Testnet only |
-| `send` | `{destination, xlm, memo?, real_money?}` (`memo`: text, at most 28 bytes; on mainnet `real_money: true` is required) | `{hash, opened, network}`; `opened` is true when the destination had no account and the payment opened it ([Opening a mainnet account](#opening-a-mainnet-account)) |
+| `send` | `{destination, asset?, amount, memo?, real_money?}`: `asset` is `XLM` (the default) or `USDC`; `{destination, xlm}` still sends XLM. `memo`: text, at most 28 bytes; on mainnet `real_money: true` is required. USDC goes only to an open account that trusts USDC, from a wallet that holds it | `{hash, opened, network}`; `opened` is true when XLM went to an address with no account and the payment opened it ([Opening a mainnet account](#opening-a-mainnet-account)); always false for USDC |
 | `disconnect` | `{namespace}` | `{disconnected}`: the app may no longer request payments without asking again |
 | `request/<id>` | `{}` | A pay request for the approval window: its state as `wallet/requests/<id>`, plus `request_id`, `app_name`, `app_origin`, `item_id`, `description`, `amount_usd`, `asset`, `destination`, `connected`, `wallet_exists`, `network_label`, `test_money`, `usdc_balance`, `pays_with` (`USDC` or `XLM`) and, paying with XLM, `quote_xlm` and `max_xlm` (or `quote_error`) |
 | `request/<id>/approve` | `{connect?}` (`connect: true` also allows the app to request payments from now on; needed the first time) | `{status: "processing"}`; the result shows in `request/<id>` |

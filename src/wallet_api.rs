@@ -48,6 +48,8 @@ pub(crate) async fn handle_app_wallet_request(
                 "available": true,
                 "wallet_origin": wallet_origin_url(&local.port),
                 "networks": [stellar().key],
+                // Pay requests may carry `memo_hash` (older chassis ignore it).
+                "memo_hash": true,
             })),
         );
     }
@@ -93,6 +95,10 @@ pub(crate) async fn handle_app_wallet_request(
         if wallet::decode_stellar_account_id(&destination).is_err() {
             return json_error("400 Bad Request", format!("pricing/{item_id}'s Stellar destination is not a valid account"));
         }
+        let memo_hash = match pay_request_memo_hash(body) {
+            Ok(memo_hash) => memo_hash,
+            Err(error) => return json_error("400 Bad Request", error),
+        };
         let id = match wallet::generate_entropy() {
             Ok(bytes) => hex::encode(&bytes[..16]),
             Err(error) => return json_error("500 Internal Server Error", format!("{error:#}")),
@@ -116,7 +122,8 @@ pub(crate) async fn handle_app_wallet_request(
                 state: WalletRequestState::Pending,
                 create_app: false,
                 create_app_session: None,
-                memo_hash: None,
+                memo_hash,
+                chassis_page: false,
             },
         );
         return (
@@ -136,6 +143,22 @@ pub(crate) async fn handle_app_wallet_request(
 /// before the owner switched networks is refused instead of paying on a
 /// network its user didn't see. Requests without `network` (older widgets,
 /// hand-written pages) are still served.
+/// The optional `memo_hash` of an app's pay request: 64 hex digits, put on
+/// the transaction as a hash memo.
+fn pay_request_memo_hash(body: &[u8]) -> Result<Option<[u8; 32]>, String> {
+    let request: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    match request.get("memo_hash") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) => {
+            let mut memo = [0u8; 32];
+            hex::decode_to_slice(text, &mut memo)
+                .map_err(|_| "memo_hash must be 64 hex digits (32 bytes)".to_string())?;
+            Ok(Some(memo))
+        }
+        Some(_) => Err("memo_hash must be a string of 64 hex digits".to_string()),
+    }
+}
+
 pub(crate) fn pay_network_refusal(body: &[u8]) -> Option<String> {
     if NETWORK_SWITCHING.load(Ordering::Relaxed) {
         return Some("this chassis is restarting onto another network; reload the page to pay".to_string());
@@ -396,13 +419,30 @@ pub(crate) async fn wallet_api(
         }
         "send" => {
             let destination = request.get("destination").and_then(|v| v.as_str()).unwrap_or_default();
-            let xlm = request.get("xlm").and_then(|v| v.as_f64()).context("enter an amount of XLM")?;
+            // `asset` is "XLM" (the default) or "USDC"; the amount is `amount`,
+            // or `xlm` as before for XLM.
+            let asset = request.get("asset").and_then(|v| v.as_str()).unwrap_or("XLM");
+            let amount = request
+                .get("amount")
+                .or_else(|| if asset == "XLM" { request.get("xlm") } else { None })
+                .and_then(|v| v.as_f64());
             let memo = request.get("memo").and_then(|v| v.as_str());
             if !stellar().test_money && request.get("real_money").and_then(|v| v.as_bool()) != Some(true) {
                 anyhow::bail!("sending on mainnet needs confirming");
             }
-            let seed = load_wallet_seed(config).await?;
-            send_xlm(&http, &seed, destination, wallet::to_stroops(xlm)?, memo).await
+            match asset {
+                "XLM" => {
+                    let amount = amount.context("enter an amount of XLM")?;
+                    let seed = load_wallet_seed(config).await?;
+                    send_xlm(&http, &seed, destination, wallet::to_stroops(amount)?, memo).await
+                }
+                "USDC" => {
+                    let amount = amount.context("enter an amount of USDC")?;
+                    let seed = load_wallet_seed(config).await?;
+                    send_usdc(&http, &seed, destination, wallet::to_stroops(amount)?, memo).await
+                }
+                other => anyhow::bail!("can't send {other}: pick XLM or USDC"),
+            }
         }
         "bitcoin/send" => {
             let to = request.get("address").and_then(|v| v.as_str()).unwrap_or_default();
@@ -470,8 +510,7 @@ pub(crate) async fn wallet_api(
                 .context("no such pay request (they expire after 15 minutes, and don't survive chassis restarting or switching networks)")?;
             // /create-app is chassis's own page, not an app, so it needs no
             // standing permission - only the per-payment approval.
-            let connected = request_snapshot.create_app
-                || request_snapshot.memo_hash.is_some()
+            let connected = request_snapshot.chassis_page
                 || load_connected_apps(config).contains_key(&request_snapshot.namespace);
             match action {
                 "" => {
@@ -489,6 +528,7 @@ pub(crate) async fn wallet_api(
                     value["amount_usd"] = request_snapshot.amount_usd.into();
                     value["asset"] = "USDC".into();
                     value["destination"] = request_snapshot.destination.clone().into();
+                    value["memo_hash"] = request_snapshot.memo_hash.map(hex::encode).into();
                     value["connected"] = connected.into();
                     value["wallet_exists"] = wallet_exists(config).into();
                     // The approval page says which network the money is on.
@@ -622,5 +662,20 @@ mod tests {
         let names: Vec<_> = current["choices"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect();
         assert_eq!(names, ["mainnet", "testnet4", "regtest"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pay_request_memo_hash_parses() {
+        assert_eq!(super::pay_request_memo_hash(b"{}"), Ok(None));
+        assert_eq!(super::pay_request_memo_hash(b""), Ok(None));
+        assert_eq!(super::pay_request_memo_hash(br#"{"memo_hash":null}"#), Ok(None));
+        let hex = "ab".repeat(32);
+        let body = format!(r#"{{"memo_hash":"{hex}","network":"testnet"}}"#);
+        assert_eq!(super::pay_request_memo_hash(body.as_bytes()), Ok(Some([0xab; 32])));
+        assert_eq!(super::pay_request_memo_hash(format!(r#"{{"memo_hash":"{}"}}"#, "AB".repeat(32)).as_bytes()), Ok(Some([0xab; 32])));
+        assert!(super::pay_request_memo_hash(br#"{"memo_hash":"abcd"}"#).is_err());
+        assert!(super::pay_request_memo_hash(format!(r#"{{"memo_hash":"{}"}}"#, "zz".repeat(32)).as_bytes()).is_err());
+        assert!(super::pay_request_memo_hash(format!(r#"{{"memo_hash":"{}"}}"#, "ab".repeat(33)).as_bytes()).is_err());
+        assert!(super::pay_request_memo_hash(br#"{"memo_hash":12}"#).is_err());
     }
 }

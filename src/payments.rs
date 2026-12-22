@@ -441,6 +441,7 @@ pub(crate) fn handle_create_app_wallet(
                 create_app: true,
                 create_app_session: None,
                 memo_hash: None,
+                chassis_page: true,
             },
         );
         return (

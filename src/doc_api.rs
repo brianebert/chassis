@@ -145,6 +145,11 @@ pub(crate) struct TicketResponse {
     pub(crate) read_ticket: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) write_ticket: Option<String>,
+    /// This chassis's own author id - the `author` on every entry it
+    /// writes, in any document - so a page can tell its own entries apart
+    /// before writing anything. Owner requests only, like `write_ticket`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) author: Option<String>,
 }
 
 /// Generic, app-agnostic blob store: any writer with a namespace's write ticket
@@ -435,11 +440,17 @@ pub(crate) async fn handle_generic_ticket(
         None
     };
     let read_ticket = AppTicket::from_doc_ticket(&read_ticket, name.clone()).to_string();
+    let author = if include_write {
+        docs.author_default().await.ok().map(|author| author.to_string())
+    } else {
+        None
+    };
     serde_json::to_vec_pretty(&TicketResponse {
         name,
         namespace: namespace.to_string(),
         read_ticket,
         write_ticket,
+        author,
     })
     .context("encoding ticket response")
 }
@@ -752,6 +763,7 @@ pub(crate) async fn handle_generic_doc_list(
     after: Option<&str>,
     before: Option<&str>,
     last: Option<usize>,
+    all_authors: bool,
 ) -> Result<Vec<u8>> {
     let namespace =
         iroh_docs::NamespaceId::from_str(namespace_text).bad_request("parsing document namespace")?;
@@ -763,7 +775,16 @@ pub(crate) async fn handle_generic_doc_list(
     // `after`/`before` rely on: keys like `msg/<Date.now()>-<rand>` sort in
     // time order because the epoch-millis segment is a fixed width (until
     // some time in the year 2286, when it gains a 14th digit).
-    let query = Query::single_latest_per_key().key_prefix(prefix).build();
+    //
+    // `authors=all` lists every author's entry for each key instead of only
+    // the latest: in a document many chassis write, a later entry under the
+    // same key can't hide an earlier author's (the same query the root's
+    // publications use). Sorted by key, then author.
+    let query = if all_authors {
+        Query::key_prefix(prefix).build()
+    } else {
+        Query::single_latest_per_key().key_prefix(prefix).build()
+    };
     let entries = doc.get_many(query).await.context("listing doc entries")?;
     tokio::pin!(entries);
     let after = after.map(str::as_bytes);

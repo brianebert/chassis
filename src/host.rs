@@ -1212,6 +1212,7 @@ pub(crate) async fn handle_empty_host_request(
         let after = query_value(&query, "after");
         let before = query_value(&query, "before");
         let last = query_value(&query, "last").and_then(|v| v.parse::<usize>().ok());
+        let all_authors = query_value(&query, "authors").as_deref() == Some("all");
         let response = handle_generic_doc_list(
             &store,
             &endpoint,
@@ -1223,6 +1224,7 @@ pub(crate) async fn handle_empty_host_request(
             after.as_deref(),
             before.as_deref(),
             last,
+            all_authors,
         )
         .await;
         return match response {

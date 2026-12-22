@@ -1409,6 +1409,7 @@ pub(crate) async fn handle_paid_publish(
                 create_app: false,
                 create_app_session: None,
                 memo_hash: Some(memo),
+                chassis_page: true,
             },
         );
         let mut answer = serde_json::json!({ "status": "approve", "request_id": id, "amount": amount });

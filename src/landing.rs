@@ -2,6 +2,10 @@ use super::*;
 
 pub(crate) const IMPORT_TICKET_PAGE: &str = include_str!("pages/import_ticket.html");
 
+/// The chassis icon (the blueprint chassis, turned on its side), 88px JPEG
+/// as base64, for the landing page's title line.
+const CHASSIS_ICON_JPEG_BASE64: &str = include_str!("pages/chassis_icon.jpg.b64");
+
 /// Scans the root document's `apps/` prefix for every currently-published
 /// entry, keyed by namespace - used by `landing_page` to split known
 /// documents into published ("apps") vs merely locally-known ("Imported").
@@ -209,8 +213,7 @@ pub(crate) async fn landing_page(
                 format!(
                     r#"<li data-name="{name}">
 <p>{name_line}{amount_html}</p>
-{update_html}{renew_html}<p><code>{ns}</code></p>
-<p>{ticket_buttons}{delete_html}</p>
+{update_html}{renew_html}<p>{ticket_buttons}{delete_html}</p>
 <pre class="ticket-out" hidden></pre></li>"#
                 ),
             ));
@@ -236,7 +239,6 @@ pub(crate) async fn landing_page(
             imported_rows.push_str(&format!(
                 r#"<li data-name="{name}">
 <p>{name_line}</p>{held_html}
-<p><code>{ns}</code></p>
 <p>{ticket_buttons} <button class="forget-btn" data-name="{name}" data-namespace="{ns}">Delete</button></p>
 <pre class="ticket-out" hidden></pre></li>"#
             ));
@@ -306,13 +308,14 @@ pub(crate) async fn landing_page(
     } else {
         String::new()
     };
+    let icon = CHASSIS_ICON_JPEG_BASE64.trim();
     format!(
         r#"<!doctype html>
 <html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>bottom_up apps</title>
+  <title>chassis</title>
   <style>
     body {{ font-family: system-ui, sans-serif; margin: 2rem; max-width: 70rem; }}
     li {{ margin: 0 0 1rem; }}
@@ -324,9 +327,22 @@ pub(crate) async fn landing_page(
     button, .btn-link {{ background: none; border: none; padding: 0; font: inherit; cursor: pointer; text-transform: lowercase; text-decoration: underline; text-decoration-thickness: 1px; color: inherit; }}
     button:disabled {{ cursor: default; color: #999; }}
     .btn-link {{ color: inherit; display: inline-block; }}
+    .title {{ display: flex; align-items: center; gap: 0.6rem; margin: 0 0 1.5rem; }}
+    .title img {{ width: 2.6rem; height: 2.6rem; border-radius: 0.45rem; display: block; }}
+    /* Night blueprint: the icon's blue taken toward black. */
+    :root {{ color-scheme: dark; }}
+    body {{ background: #0e1733; color: #e3e8f6; }}
+    a {{ color: #9db4ff; }}
+    .btn-link {{ color: inherit; }}
+    button:disabled {{ color: #5f6b91; }}
+    .ticket-out {{ background: #16214a; }}
+    input {{ background: #121c40; color: #e3e8f6; }}
+    .desc-input, .publish-desc, input {{ border: 1px solid #2a3760; }}
+    .desc-input:focus, .publish-desc:focus, input:focus {{ outline: none; border-color: #97a3c6; }}
   </style>
 </head>
 <body>
+  <h1 class="title"><img alt="" src="data:image/jpeg;base64,{icon}">chassis</h1>
   <h2>Published apps</h2>
   <ul id="publishedList">{app_rows}</ul>
   <h2>Imported apps</h2>
