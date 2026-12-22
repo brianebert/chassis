@@ -129,6 +129,8 @@ fn main() -> Result<()> {
 }
 
 async fn real_main() -> Result<()> {
+    // First line of every log, so a log says which build wrote it.
+    println!("chassis {}", env!("CARGO_PKG_VERSION"));
     // Settles the Stellar network first (the wallet page's saved choice,
     // else BOTTOM_UP_STELLAR_NETWORK), so a bad setting stops startup
     // instead of a later request.

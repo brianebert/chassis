@@ -2,6 +2,8 @@ use super::*;
 
 #[derive(Serialize)]
 pub(crate) struct StatsSnapshot {
+    /// This build's version (Cargo.toml's), e.g. "0.0.25".
+    pub(crate) version: &'static str,
     pub(crate) endpoint_id: String,
     pub(crate) uptime_ms: u64,
     pub(crate) started_at_unix_ms: u64,
@@ -304,6 +306,7 @@ impl AppStats {
             downloaded_bytes.saturating_mul(1000) / download_duration_ms
         };
         StatsSnapshot {
+            version: env!("CARGO_PKG_VERSION"),
             endpoint_id: self.endpoint_id.clone(),
             uptime_ms: self.started.elapsed().as_millis() as u64,
             started_at_unix_ms: self.started_at_unix_ms,

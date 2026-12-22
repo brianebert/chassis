@@ -269,7 +269,7 @@ also answer on app origins:
 | Method | Path | Request | Response |
 |---|---|---|---|
 | GET/HEAD | `/` | - | The chassis's landing page (HTML): the network's Published apps (the publishers' apps first, then by latest amount paid, with days left; Publish update, Renew and Withdraw for apps this chassis can write), imported-but-unpublished apps, and links to import an app from a ticket or from files, create an app and open the wallet. The open page fetches itself every 10s and updates both lists when they change, except while a row is in use (typing, a ticket shown, a publish under way). On an app's own origin, `/` is that app; see below |
-| GET/HEAD | `/stats.json` | - | Live stats snapshot, including transport byte-rate history. For people, not a stable contract |
+| GET/HEAD | `/stats.json` | - | Live stats snapshot: `version` (this chassis's build, e.g. `0.0.24`), then counters including transport byte-rate history. `version` is stable; the rest is for people, not a stable contract |
 | GET/HEAD | `/stats-chart.html` | - | Live chart of transport rates (HTML) |
 | GET/HEAD | `/root-namespace` | - | `{namespace}`: the root document this chassis joined, or `null` if it runs on its own |
 | POST | `/doc?name=&ticket=&listed=&skip_shape_detection=` | Query only. With `ticket` (a doc ticket or an app ticket), imports that document (read or write) under `name`; without, creates a new empty one. `listed` defaults to true (shown on the landing page); pass `listed=0` to keep it off. `skip_shape_detection` (any value) skips waiting to see whether an imported document is an app, which takes several seconds for one that isn't; set it when you know it isn't (a chat topic, a data document) | `{name, namespace, read_ticket, write_ticket?}` |
