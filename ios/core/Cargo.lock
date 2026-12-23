@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "chassis_ios"
-version = "0.0.21"
+version = "0.0.25"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
