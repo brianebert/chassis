@@ -289,7 +289,7 @@
 				LIBRARY_SEARCH_PATHS = "";
 				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = "$(PROJECT_DIR)/core/target/aarch64-apple-ios/release";
 				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = "$(PROJECT_DIR)/core/target/aarch64-apple-ios-sim/release";
-				MARKETING_VERSION = 0.0.1;
+				MARKETING_VERSION = 0.0.25;
 				OTHER_LDFLAGS = (
 					"-lchassis_ios",
 					"-lresolv",
@@ -318,7 +318,7 @@
 				LIBRARY_SEARCH_PATHS = "";
 				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = "$(PROJECT_DIR)/core/target/aarch64-apple-ios/release";
 				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = "$(PROJECT_DIR)/core/target/aarch64-apple-ios-sim/release";
-				MARKETING_VERSION = 0.0.1;
+				MARKETING_VERSION = 0.0.25;
 				OTHER_LDFLAGS = (
 					"-lchassis_ios",
 					"-lresolv",
